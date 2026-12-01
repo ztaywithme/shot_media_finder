@@ -1,0 +1,268 @@
+"""State of one shot: the clock, the step lock, lane budgets and candidates.
+
+The clock counts working seconds, not wall time: the run time of every command in full, plus the pause between two
+commands up to time.max_gap_s. A VM restart in the middle of a shot therefore costs at most max_gap_s of its limit.
+"""
+from __future__ import annotations
+
+import os
+import time
+
+from . import common as C
+
+VIDEO, IMAGE = 'video', 'image'
+EXIT_ERROR, EXIT_NO_SHOT, EXIT_STEP_RUNNING, EXIT_NO_TIME, EXIT_BUSY = 1, 2, 3, 4, 5
+
+KEEP_SHOT_KEYS = (
+    'shot_id', 'narration', 'line_meaning', 'takeaway', 'subject', 'shot_idea', 'framing', 'composition',
+    'motion_intent', 'truth_class', 'connection', 'allowed_sources', 'hard_constraints', 'soft_prefs', 'search_hints',
+    'doc_query', 'doc_quote', 'identity', 'forbidden_literals', 'must_show', 'wish', 'dur', 'target_s', 'tier',
+    'narrative_function', 'line_mode', 'evidence_contract')
+
+
+def shot_dir(sid):
+    d = C.state_dir() / 'shots' / C.safe_name(sid)
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _active_path():
+    return C.state_dir() / 'active.json'
+
+
+def active():
+    return C.read_json(_active_path())
+
+
+def set_active(sid):
+    C.write_json(_active_path(), {'shot_id': sid, 'heartbeat': time.time()})
+
+
+def clear_active(sid=None):
+    a = active()
+    if a and (sid is None or a.get('shot_id') == sid):
+        try:
+            os.remove(_active_path())
+        except OSError:
+            pass
+
+
+def active_is_fresh(cfg=None):
+    """True while some shot is being worked on (used by begin and by update.py apply)."""
+    a = active()
+    if not a:
+        return None
+    stale = (cfg or C.config())['time']['active_stale_s']
+    return a if time.time() - float(a.get('heartbeat') or 0) < stale else None
+
+
+def lanes_for(shot, cfg):
+    allowed = set(shot.get('allowed_sources') or [])
+    return [lane for lane in (VIDEO, IMAGE) if allowed & set(cfg['lanes'][lane])]
+
+
+def limits_for(tier, lanes, cfg, override=None):
+    t = cfg['time']
+    tier = tier if tier in t['limits_s'] else 'standard'
+    kind = 'both' if len(lanes) == 2 else lanes[0]
+    limit = float(override) if override else float(t['limits_s'][tier][kind])
+    if kind == 'both':
+        default = float(t['limits_s'][tier]['both'])
+        cap = float(t['video_cap_s'][tier]) * (limit / default)
+    elif kind == VIDEO:
+        cap = limit
+    else:
+        cap = 0.0
+    return limit, round(cap, 1)
+
+
+def new_state(shot, unit_context, exclude, lanes, limit, cap):
+    return {
+        'shot_id': shot['shot_id'], 'status': 'running', 'created': time.time(),
+        'shot': {k: shot[k] for k in KEEP_SHOT_KEYS if k in shot},
+        'unit_context': unit_context or {}, 'exclude_media': list(exclude or []),
+        'tier': 'hero' if shot.get('tier') == 'hero' else 'standard',
+        'lanes_allowed': lanes, 'limit_s': limit, 'video_cap_s': cap,
+        'used_s': 0.0, 'last_event': time.time(), 'running': None, 'steps': [],
+        'lanes': {lane: {'rounds_done': 0, 'rounds_total': 0, 'blocked': False, 'no_time': False, 'started': False}
+                  for lane in lanes},
+        'cands': {}, 'seq': {'v': 0, 'i': 0}, 'seen_keys': [], 'result': None,
+    }
+
+
+class Step:
+    """One guarded step. Use as a context manager; it frees the step lock and charges the clock on exit."""
+
+    def __init__(self, shot, name, lane, timeout):
+        self.shot, self.name, self.lane = shot, name, lane
+        self.timeout = float(timeout)
+        self.deadline = time.monotonic() + self.timeout
+        self.note = None
+        self.t0 = time.monotonic()
+
+    def left(self, margin=0.0):
+        return max(0.0, self.deadline - time.monotonic() - margin)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, et, ev, tb):
+        ok = et is None or (et is SystemExit and getattr(ev, 'code', 0) in (0, None))
+        s = self.shot
+        s.d['running'] = None
+        s.d['steps'].append({'step': self.name, 'lane': self.lane, 'ok': bool(ok),
+                             'dur': round(time.monotonic() - self.t0, 2), 'note': self.note})
+        if et is not None and et is not SystemExit:
+            self.note = f'{et.__name__}: {ev}'
+            s.d['steps'][-1]['note'] = self.note[:300]
+            s.emit({'ok': False, 'error': 'step_failed', 'step': self.name, 'detail': C.scrub(self.note)[:400]},
+                   code=EXIT_ERROR)
+        s.save()
+        return False
+
+
+class Shot:
+    def __init__(self, sid, d):
+        self.sid, self.d = sid, d
+        self.dir = shot_dir(sid)
+        self.cfg = C.config()
+        self._t0 = time.monotonic()
+        self._charged = False
+
+    # ---------------------------------------------------------------- persistence
+    def save(self):
+        C.write_json(self.dir / 'state.json', self.d)
+
+    def sub(self, *parts):
+        d = self.dir.joinpath(*parts)
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    # ---------------------------------------------------------------- clock
+    def tick(self):
+        """Start of a command: charge the pause since the previous command, capped."""
+        now = time.time()
+        gap = max(0.0, now - float(self.d.get('last_event') or now))
+        run = self.d.get('running')
+        if run and not self._step_alive(run):
+            self.d['running'] = None           # a killed step: its time is inside the capped gap
+        self.d['used_s'] = round(float(self.d.get('used_s') or 0) + min(gap, self.cfg['time']['max_gap_s']), 2)
+        self.d['last_event'] = now
+
+    def charge(self):
+        """End of a command: charge its own run time in full."""
+        el = time.monotonic() - self._t0
+        self._t0 = time.monotonic()
+        self.d['used_s'] = round(float(self.d['used_s']) + el, 2)
+        self.d['last_event'] = time.time()
+
+    def used(self):
+        return float(self.d['used_s']) + (time.monotonic() - self._t0)
+
+    def remaining(self, lane=None):
+        """Seconds left for work in a lane (the last finalize_reserve_s are kept for writing the result)."""
+        rem = float(self.d['limit_s']) - float(self.cfg['time']['finalize_reserve_s']) - self.used()
+        if lane == VIDEO and IMAGE in self.d['lanes_allowed']:
+            rem = min(rem, float(self.d['video_cap_s']) - self.used())
+        return rem
+
+    def clock(self):
+        c = {'limit_s': self.d['limit_s'], 'used_s': round(self.used(), 1),
+             'remaining_s': round(float(self.d['limit_s']) - self.used(), 1)}
+        for lane in self.d['lanes_allowed']:
+            c[f'{lane}_remaining_s'] = round(self.remaining(lane), 1)
+        return c
+
+    # ---------------------------------------------------------------- steps
+    def _step_alive(self, run):
+        return C.pid_alive(run.get('pid')) and time.time() - float(run.get('started') or 0) < float(
+            run.get('timeout_s') or 0) + 30
+
+    def step(self, name, lane):
+        """→ Step, or answers with a refusal (step_running / no_time / lane_not_allowed / shot_done) and exits."""
+        if self.d['status'] == 'done':
+            self.emit({'ok': False, 'error': 'shot_done', 'hint': 'This shot already has a result. Run shot.py finish to print it.'},
+                      code=EXIT_ERROR)
+        if lane not in self.d['lanes_allowed']:
+            self.emit({'ok': False, 'error': 'lane_not_allowed', 'lane': lane,
+                       'hint': 'allowed_sources of this shot has no source for this lane.'}, code=EXIT_ERROR)
+        run = self.d.get('running')
+        if run and self._step_alive(run):
+            self.emit({'ok': False, 'error': 'step_running', 'running': {k: run.get(k) for k in ('step', 'lane', 'started')},
+                       'hint': 'Wait for the running step to return its result. Do not start another step.'},
+                      code=EXIT_STEP_RUNNING)
+        self.d['running'] = None
+        t = self.cfg['time']
+        cost, rem = float(t['step_cost_s'].get(name, 15)), self.remaining(lane)
+        if rem < cost:
+            self.d['lanes'][lane]['no_time'] = True
+            hint = ('The video lane is out of time. Go to the image lane (search.py --lane image) or run shot.py finish.'
+                    if lane == VIDEO and IMAGE in self.d['lanes_allowed'] else 'Out of time. Run shot.py finish now.')
+            self.emit({'ok': False, 'error': 'no_time', 'step': name, 'needs_s': cost, 'hint': hint}, code=EXIT_NO_TIME)
+        timeout = min(float(t['step_timeout_s'].get(name, 60)), rem)
+        self.d['lanes'][lane]['started'] = True
+        self.d['running'] = {'step': name, 'lane': lane, 'pid': os.getpid(), 'started': time.time(), 'timeout_s': timeout}
+        self.save()
+        return Step(self, name, lane, timeout)
+
+    # ---------------------------------------------------------------- candidates
+    def new_cand(self, lane, **fields):
+        p = 'v' if lane == VIDEO else 'i'
+        self.d['seq'][p] += 1
+        cid = f"{p}{self.d['seq'][p]:02d}"
+        self.d['cands'][cid] = dict(fields, cand_id=cid, lane=lane, state='new')
+        return cid
+
+    def cand(self, cid):
+        c = self.d['cands'].get(cid)
+        if not c:
+            self.emit({'ok': False, 'error': 'unknown_candidate', 'cand': cid,
+                       'known': sorted(self.d['cands'])[:60]}, code=EXIT_ERROR)
+        return c
+
+    def cands(self, lane=None, state=None):
+        out = []
+        for c in self.d['cands'].values():
+            if lane and c['lane'] != lane:
+                continue
+            if state and c.get('state') not in (state if isinstance(state, (list, tuple, set)) else (state,)):
+                continue
+            out.append(c)
+        return out
+
+    def ready(self, lane=None):
+        """Candidates that passed the judge and have their media file on disk, best first."""
+        return sorted(self.cands(lane, 'ready'), key=lambda c: -float((c.get('verdict') or {}).get('score') or 0))
+
+    def should_stop(self, lane):
+        best = self.ready(lane)
+        return bool(best) and float(best[0]['verdict']['score']) >= float(self.cfg['scoring']['early_stop_score'])
+
+    # ---------------------------------------------------------------- output
+    def emit(self, payload, code=0):
+        if not self._charged:
+            self.charge()
+            self._charged = True
+        if self.d.get('status') == 'running':
+            set_active(self.sid)
+        self.save()
+        out = {'shot_id': self.sid}
+        out.update(payload)
+        out['clock'] = self.clock()
+        C.emit(out, code)
+
+
+def load(sid=None, tick=True):
+    """The shot to work on: the given id, else the active one."""
+    if not sid:
+        a = active()
+        sid = a.get('shot_id') if a else None
+    if not sid:
+        C.emit({'ok': False, 'error': 'no_active_shot', 'hint': 'Start with: shot.py begin --shot <file>'}, EXIT_NO_SHOT)
+    d = C.read_json(shot_dir(sid) / 'state.json')
+    if not d:
+        C.emit({'ok': False, 'error': 'unknown_shot', 'shot_id': sid}, EXIT_NO_SHOT)
+    s = Shot(sid, d)
+    if tick and d.get('status') == 'running':
+        s.tick()
+    return s

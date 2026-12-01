@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.write-lock
+# machine-specific files never belong in the repository
+cookies.txt
+proxies.txt
+config.local.yml

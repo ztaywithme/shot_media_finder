@@ -1,0 +1,198 @@
+"""Shared helpers: paths, config, JSON I/O, child processes and HTTP, all with hard timeouts."""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+SKILL_DIR = pathlib.Path(__file__).resolve().parents[2]
+UA = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) '
+      'Chrome/126.0 Safari/537.36')
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding='utf-8')
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ------------------------------------------------------------------ paths
+def _dir(env, default):
+    d = pathlib.Path(os.path.expanduser(os.environ.get(env) or default))
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def state_dir():
+    """Everything that belongs to this machine: caches, shot states, secrets, the installed commit."""
+    return _dir('SMF_STATE', '~/workspace/shotfinder-state')
+
+
+def out_dir():
+    return _dir('SMF_OUT', '~/workspace/shotfinder-out')
+
+
+def cache_dir(*parts):
+    d = state_dir().joinpath('cache', *parts)
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def safe_name(s, n=80):
+    return re.sub(r'[^A-Za-z0-9._-]+', '_', str(s)).strip('_')[:n] or 'x'
+
+
+# ------------------------------------------------------------------ config
+def deep_merge(a, b):
+    out = dict(a or {})
+    for k, v in (b or {}).items():
+        out[k] = deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+_CFG = None
+
+
+def config(reload=False):
+    """thresholds.yml + engines.yml (+ blocklist under 'blocklist'), then <state>/config.local.yml on top."""
+    global _CFG
+    if _CFG is not None and not reload:
+        return _CFG
+    import yaml
+    cfg = {}
+    for name in ('thresholds', 'engines'):
+        with open(SKILL_DIR / 'config' / f'{name}.yml', encoding='utf-8') as f:
+            cfg = deep_merge(cfg, yaml.safe_load(f) or {})
+    with open(SKILL_DIR / 'config' / 'blocklist.yml', encoding='utf-8') as f:
+        cfg['blocklist'] = yaml.safe_load(f) or {}
+    local = state_dir() / 'config.local.yml'
+    if local.exists():
+        with open(local, encoding='utf-8') as f:
+            cfg = deep_merge(cfg, yaml.safe_load(f) or {})
+    measured = read_json(state_dir() / 'measured.json') or {}
+    for step, sec in (measured.get('step_cost_s') or {}).items():
+        if step in cfg['time']['step_cost_s'] and isinstance(sec, (int, float)) and sec > 0:
+            cfg['time']['step_cost_s'][step] = round(max(5.0, float(sec) * 1.3), 1)
+    _CFG = cfg
+    return cfg
+
+
+def searxng_env(cfg=None):
+    """Environment for install/searxng_start.sh: the folder and port come from the config, the one place they are set."""
+    sx = (cfg or config())['searxng']
+    port = urllib.parse.urlsplit(sx['url']).port or 8888
+    return dict(os.environ, SMF_SEARXNG_DIR=str(pathlib.Path(os.path.expanduser(sx['dir']))), SMF_SEARXNG_PORT=str(port))
+
+
+# ------------------------------------------------------------------ JSON
+def read_json(path, default=None):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, obj):
+    """Written aside, then renamed: a reader never sees half a file."""
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f'.tmp{os.getpid()}')
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def emit(obj, code=0):
+    """Every script answers with one JSON object on stdout."""
+    print(json.dumps(obj, ensure_ascii=False, indent=1))
+    sys.exit(code)
+
+
+# ------------------------------------------------------------------ processes
+def run(cmd, timeout, cwd=None, env=None):
+    """Run a child with a hard timeout. The whole process group is killed when it runs over.
+    → {'rc', 'out', 'err', 'timed_out', 'dur'}"""
+    t0 = time.monotonic()
+    kw = {'start_new_session': True} if os.name != 'nt' else {}
+    try:
+        p = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             encoding='utf-8', errors='replace', cwd=cwd, env=env, **kw)
+    except OSError as e:
+        return {'rc': 127, 'out': '', 'err': f'{type(e).__name__}: {e}', 'timed_out': False, 'dur': 0.0}
+    try:
+        out, err = p.communicate(timeout=max(1.0, float(timeout)))
+        timed_out = False
+    except subprocess.TimeoutExpired:
+        try:
+            if os.name != 'nt':
+                os.killpg(p.pid, signal.SIGKILL)
+            else:
+                p.kill()
+        except OSError:
+            pass
+        out, err = p.communicate()
+        timed_out = True
+    return {'rc': p.returncode, 'out': out or '', 'err': err or '', 'timed_out': timed_out,
+            'dur': round(time.monotonic() - t0, 2)}
+
+
+def which(name):
+    return shutil.which(name)
+
+
+def pid_alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == 'nt':
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, pid)
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return code.value == 259
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+# ------------------------------------------------------------------ HTTP
+def http_get(url, timeout=15, max_bytes=5_000_000, headers=None):
+    """→ (bytes, final_url, content_type). Raises on any error; never reads more than max_bytes."""
+    h = {'User-Agent': UA, 'Accept': '*/*'}
+    h.update(headers or {})
+    req = urllib.request.Request(url, headers=h)
+    with urllib.request.urlopen(req, timeout=max(1.0, float(timeout))) as r:
+        data = r.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f'response larger than {max_bytes} bytes')
+        return data, r.geturl(), (r.headers.get('Content-Type') or '').lower()
+
+
+def tail(text, n=300):
+    text = (text or '').strip()
+    return text[-n:]
+
+
+def scrub(text):
+    """Proxy credentials never leave the machine."""
+    return re.sub(r'://[^/@\s:]+:[^/@\s]+@', '://***@', text or '')

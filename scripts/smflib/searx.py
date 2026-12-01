@@ -1,0 +1,266 @@
+"""SearXNG queries and what happens to their results: canonical keys, blocklist, duplicates, per-engine caps."""
+from __future__ import annotations
+
+import collections
+import hashlib
+import json
+import re
+import time
+import urllib.parse
+
+from . import common as C
+
+YT_ID = re.compile(r'(?:[?&]v=|youtu\.be/|/embed/|/shorts/|/live/)([A-Za-z0-9_-]{11})')
+IMG_EXT = ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.tif', '.tiff', '.bmp', '.avif')
+IA_STOP = {'video', 'videos', 'footage', 'photo', 'photos', 'photograph', 'picture', 'pictures', 'image', 'images',
+           'stock', 'vintage', 'retro', 'old', 'the', 'a', 'an', 'of', 'in', 'on', 'at', 'and', 'with', 'for', 'clip',
+           'film', 'archive', 'archival', 'historic', 'historical'}
+
+
+def host_of(url):
+    try:
+        h = urllib.parse.urlsplit(url if '://' in url else 'https:' + url).hostname or ''
+    except ValueError:
+        return ''
+    h = h.lower()
+    return h[4:] if h.startswith('www.') else h
+
+
+def host_in(host, suffixes):
+    return any(host == s or host.endswith('.' + s) for s in suffixes or [])
+
+
+def video_key(url):
+    """→ (key, host). YouTube videos share one key whatever the URL form."""
+    host = host_of(url)
+    if host_in(host, ('youtube.com', 'youtu.be', 'youtube-nocookie.com')):
+        m = YT_ID.search(url)
+        if m:
+            return f'yt:{m.group(1)}', 'youtube.com'
+    p = urllib.parse.urlsplit(url)
+    return f'url:{host}{p.path.rstrip("/")}' + (f'?{p.query}' if p.query and host != 'archive.org' else ''), host
+
+
+def image_key(src):
+    if src.startswith('ia:'):
+        return src
+    p = urllib.parse.urlsplit(src if '://' in src else 'https:' + src)
+    path = p.path
+    q = '' if path.lower().endswith(IMG_EXT) else ('?' + p.query if p.query else '')
+    return f'img:{(p.hostname or "").lower()}{path}{q}'
+
+
+def parse_len(v):
+    """SearXNG 'length': seconds, 'm:ss' or 'h:mm:ss' → seconds or None."""
+    if v is None or v == '':
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip()
+    try:
+        if ':' in s:
+            parts = [float(x) for x in s.split(':')]
+            sec = 0.0
+            for x in parts:
+                sec = sec * 60 + x
+            return sec
+        return float(s)
+    except ValueError:
+        return None
+
+
+def parse_res(v):
+    m = re.search(r'(\d{2,5})\s*[x×]\s*(\d{2,5})', str(v or ''))
+    return (int(m.group(1)), int(m.group(2))) if m else (None, None)
+
+
+def excluded(key, url, exclude):
+    for e in exclude or []:
+        e = str(e)
+        if not e:
+            continue
+        if e == key or e == url or (e.startswith('yt:') and key.startswith(e.split('@')[0])):
+            return True
+    return False
+
+
+def process(results, lane, per_engine, blocklist, exclude, seen, allowed_hosts=None, shot_dur=None, limits=None):
+    """Raw SearXNG results → (kept candidates, kept per engine, dropped per reason). `seen` is updated in place.
+    The engine cap is applied after the blocklist and the duplicate filter, so junk does not use up an engine's quota."""
+    limits = limits or {}
+    domains = blocklist.get('domains') or []
+    channels = {str(c).strip().lower() for c in blocklist.get('youtube_channels') or []}
+    words = [str(w).lower() for w in blocklist.get('title_keywords') or [] if str(w).strip()]
+    kept, count, dropped = [], collections.Counter(), collections.Counter()
+    for r in results or []:
+        eng = r.get('engine') or (r.get('engines') or ['?'])[0]
+        title = str(r.get('title') or '')
+        page = str(r.get('url') or '')
+        if lane == 'video':
+            if not page.startswith('http'):
+                dropped['no_url'] += 1
+                continue
+            key, host = video_key(page)
+            media_url = f'https://www.youtube.com/watch?v={key[3:]}' if key.startswith('yt:') else page
+            if '/shorts/' in page:
+                dropped['vertical_short'] += 1
+                continue
+            if allowed_hosts and not host_in(host, allowed_hosts):
+                dropped['host_not_allowed'] += 1
+                continue
+        else:
+            src = str(r.get('img_src') or '')
+            if src.startswith('//'):
+                src = 'https:' + src
+            if not (src.startswith('http') or src.startswith('ia:')):
+                dropped['no_img_src'] += 1
+                continue
+            key, host, media_url = image_key(src), ('archive.org' if src.startswith('ia:') else host_of(src)), src
+        author = str(r.get('author') or r.get('source') or '')
+        if host_in(host, domains) or host_in(host_of(page), domains):
+            dropped['blocklist_domain'] += 1
+            continue
+        if author.strip().lower() in channels:
+            dropped['blocklist_channel'] += 1
+            continue
+        if any(w in title.lower() for w in words):
+            dropped['blocklist_title'] += 1
+            continue
+        if key in seen:
+            dropped['duplicate'] += 1
+            continue
+        if excluded(key, media_url, exclude):
+            dropped['excluded_media'] += 1
+            continue
+        cand = {'key': key, 'url': media_url, 'page_url': page, 'title': title[:200], 'author': author[:120],
+                'host': host, 'engine': eng, 'engines': list(r.get('engines') or [eng])}
+        if lane == 'video':
+            length = parse_len(r.get('length'))
+            if length is not None:
+                if shot_dur and length < float(shot_dur):
+                    dropped['too_short'] += 1
+                    continue
+                if limits.get('max_duration_s') and length > limits['max_duration_s']:
+                    dropped['too_long'] += 1
+                    continue
+            cand.update(length_s=length, thumbnail=r.get('thumbnail') or r.get('thumbnail_src'),
+                        published=str(r.get('publishedDate') or '')[:10] or None,
+                        content=str(r.get('content') or '')[:240])
+        else:
+            w, h = parse_res(r.get('resolution'))
+            if w and h and limits.get('min_short') and min(w, h) < limits['min_short']:
+                dropped['declared_too_small'] += 1
+                continue
+            thumb = str(r.get('thumbnail_src') or r.get('thumbnail') or '')
+            if thumb.startswith('//'):
+                thumb = 'https:' + thumb
+            cand.update(img_src=media_url, thumbnail_src=thumb if thumb.startswith('http') else None,
+                        declared_w=w, declared_h=h, content=str(r.get('content') or '')[:240])
+        if count[eng] >= per_engine:
+            dropped['engine_cap'] += 1
+            continue
+        count[eng] += 1
+        seen.add(key)
+        kept.append(cand)
+    return kept, dict(count), dict(dropped)
+
+
+def rank_videos(cands, terms):
+    """Order for deep reading: title words shared with the shot, several engines agreeing, sane length."""
+    terms = {t for t in terms if len(t) >= 3}
+
+    def score(c):
+        words = set(re.findall(r'[a-z0-9]+', (c.get('title') or '').lower()))
+        s = len(words & terms) + 0.5 * (len(c.get('engines') or []) - 1)
+        length = c.get('length_s')
+        if length and length > 1800:
+            s -= 1.0
+        return -s
+    return sorted(cands, key=score)
+
+
+def tokens(*texts):
+    out = set()
+    for t in texts:
+        out |= set(re.findall(r'[a-z0-9]+', str(t or '').lower()))
+    return out
+
+
+# ------------------------------------------------------------------ network
+def query(base_url, q, category, engines=None, timeout=20):
+    """One SearXNG request → response dict. Raises on connection / HTTP / JSON errors."""
+    params = {'q': q, 'categories': category, 'format': 'json', 'safesearch': 0, 'pageno': 1}
+    if engines:
+        params['engines'] = ','.join(engines)
+    url = base_url.rstrip('/') + '/search?' + urllib.parse.urlencode(params)
+    data, _u, _ct = C.http_get(url, timeout=timeout, max_bytes=20_000_000, headers={'Accept': 'application/json'})
+    return json.loads(data.decode('utf-8', 'replace'))
+
+
+def cached_query(base_url, q, category, engines, timeout, ttl):
+    """The same question is not sent twice within ttl (answers with results only)."""
+    h = hashlib.sha1(json.dumps([q, category, sorted(engines or [])]).encode()).hexdigest()[:20]
+    path = C.cache_dir('search') / f'{h}.json'
+    hit = C.read_json(path)
+    if hit and time.time() - float(hit.get('t') or 0) < ttl:
+        hit['resp']['_cached'] = True
+        return hit['resp']
+    resp = query(base_url, q, category, engines, timeout)
+    slim = {'results': resp.get('results') or [], 'unresponsive_engines': resp.get('unresponsive_engines') or []}
+    if slim['results']:
+        C.write_json(path, {'t': time.time(), 'q': q, 'resp': slim})
+    return slim
+
+
+def ia_terms(q, k=4):
+    words = [w for w in re.findall(r'[A-Za-z0-9]+', q) if w.lower() not in IA_STOP and len(w) > 1]
+    return words[:k]
+
+
+def ia_search(q, mediatype, rows=8, timeout=15):
+    """archive.org advanced search → results shaped like SearXNG ones (engine 'archive.org')."""
+    terms = ia_terms(q)
+    if not terms:
+        return []
+    params = [('q', f"({' AND '.join(terms)}) AND mediatype:{mediatype}"), ('rows', rows), ('page', 1), ('output', 'json')]
+    params += [('fl[]', f) for f in ('identifier', 'title', 'creator', 'year', 'description')]
+    data, _u, _ct = C.http_get('https://archive.org/advancedsearch.php?' + urllib.parse.urlencode(params),
+                               timeout=timeout, max_bytes=3_000_000)
+    docs = ((json.loads(data.decode('utf-8', 'replace')).get('response') or {}).get('docs')) or []
+    out = []
+    for d in docs:
+        ident = d.get('identifier')
+        if not ident:
+            continue
+        creator = d.get('creator')
+        desc = d.get('description')
+        r = {'engine': 'archive.org', 'engines': ['archive.org'], 'url': f'https://archive.org/details/{ident}',
+             'title': str(d.get('title') or ident), 'author': ', '.join(creator) if isinstance(creator, list) else (creator or ''),
+             'content': re.sub(r'<[^>]+>', ' ', ' '.join(desc) if isinstance(desc, list) else str(desc or ''))[:240],
+             'publishedDate': str(d.get('year') or '')}
+        thumb = f'https://archive.org/services/img/{ident}'
+        if mediatype == 'image':
+            r.update(img_src=f'ia:{ident}', thumbnail_src=thumb)
+        else:
+            r.update(thumbnail=thumb)
+        out.append(r)
+    return out
+
+
+def ia_best_image(ident, max_bytes, timeout=15):
+    """The largest original JPEG/PNG of an archive.org item → URL or None."""
+    data, _u, _ct = C.http_get(f'https://archive.org/metadata/{urllib.parse.quote(ident)}', timeout=timeout,
+                               max_bytes=4_000_000)
+    files = (json.loads(data.decode('utf-8', 'replace')).get('files')) or []
+    best = None
+    for f in files:
+        name = str(f.get('name') or '')
+        if not name.lower().endswith(('.jpg', '.jpeg', '.png')) or f.get('source') != 'original':
+            continue
+        try:
+            size = int(f.get('size') or 0)
+        except ValueError:
+            size = 0
+        if 0 < size <= max_bytes and (best is None or size > best[0]):
+            best = (size, name)
+    return f'https://archive.org/download/{urllib.parse.quote(ident)}/{urllib.parse.quote(best[1])}' if best else None

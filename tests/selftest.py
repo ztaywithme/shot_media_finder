@@ -1,0 +1,926 @@
+#!/usr/bin/env python3
+"""Offline tests of the skill. No network, no SearXNG, no ffmpeg needed.
+
+  python tests/selftest.py            run everything in a throw-away state folder
+  python tests/selftest.py -k score   only tests whose name contains "score"
+
+update.py apply runs this file from the NEW version before it replaces the installed one.
+Exit code 0 when every test passed.
+"""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / 'scripts'
+TMP = pathlib.Path(tempfile.mkdtemp(prefix='smf-selftest-'))
+os.environ['SMF_STATE'] = str(TMP / 'state')
+os.environ['SMF_OUT'] = str(TMP / 'out')
+sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(ROOT / 'install'))
+
+from smflib import common as C              # noqa: E402
+from smflib import ff, scoring, searx, storyboard as SB, vtt     # noqa: E402
+
+# SearXNG must never be reached from a test: point it at a closed port.
+(C.state_dir() / 'config.local.yml').write_text('searxng:\n  url: "http://127.0.0.1:9"\n', encoding='utf-8')
+
+SHOT = {
+    'shot_id': 't001_s01', 'narration': 'A blank C-ninety beside a two-door cassette deck in the den.',
+    'subject': {'entity': 'Home component stereo with a cassette deck', 'entity_type': 'place',
+                'exact_required': False, 'era': '1978-1988'},
+    'shot_idea': 'Slow drift past a lamp-lit stereo stack.', 'truth_class': 'representative',
+    'allowed_sources': ['youtube_real', 'stock_video', 'archive_scan'], 'dur': 5.5, 'tier': 'standard',
+    'hard_constraints': ['Analog-era equipment only'], 'search_hints': ['1980s living room stereo system video',
+                                                                        'vintage hi-fi stack cassette deck playing'],
+    'identity': {'must_not': ['Smartphones in frame']}, '_audit_sig': 'dropped',
+}
+
+
+def cli(script, *args, stdin=None, env=None):
+    p = subprocess.run([sys.executable, str(SCRIPTS / script), *[str(a) for a in args]], capture_output=True, text=True,
+                       encoding='utf-8', errors='replace', input=stdin, env=env or os.environ.copy())
+    try:
+        return p.returncode, json.loads(p.stdout)
+    except ValueError:
+        return p.returncode, {'_stdout': p.stdout[-600:], '_stderr': p.stderr[-900:]}
+
+
+def shot_file(shot, name=None):
+    p = TMP / f"{name or shot['shot_id']}.json"
+    p.write_text(json.dumps(shot), encoding='utf-8')
+    return p
+
+
+def state_of(sid):
+    return C.read_json(C.state_dir() / 'shots' / C.safe_name(sid) / 'state.json')
+
+
+def put_state(sid, d):
+    C.write_json(C.state_dir() / 'shots' / C.safe_name(sid) / 'state.json', d)
+
+
+def close_active():
+    (C.state_dir() / 'active.json').unlink(missing_ok=True)
+
+
+# ------------------------------------------------------------------ pure logic
+def test_config_lists():
+    cfg = C.config(reload=True)
+    sx = cfg['searxng']
+    assert (len(sx['images_on']), len(sx['images_off'])) == (13, 23), 'image lists must be 13 on / 23 off'
+    assert (len(sx['videos_on']), len(sx['videos_off'])) == (8, 23), 'video lists must be 8 on / 23 off'
+    names = sx['images_on'] + sx['images_off'] + sx['videos_on'] + sx['videos_off']
+    assert len(names) == len(set(names)), 'an engine is listed twice'
+    for g in cfg['video']['rounds']:
+        assert set(g['engines']) <= set(sx['videos_on']), g
+    for name in cfg['image']['order_default'] + cfg['image']['order_archive_first']:
+        assert set(cfg['image']['groups'][name]['engines']) <= set(sx['images_on']), name
+    assert cfg['searxng']['url'].endswith(':9'), 'config.local.yml override not applied'
+    t = cfg['time']
+    assert set(t['step_cost_s']) == set(t['step_timeout_s'])
+
+
+def test_keys_and_lengths():
+    k = 'yt:AAAAAAAAAAA'
+    for u in ('https://www.youtube.com/watch?v=AAAAAAAAAAA&t=3', 'https://youtu.be/AAAAAAAAAAA',
+              'https://www.youtube.com/embed/AAAAAAAAAAA', 'https://m.youtube.com/watch?feature=x&v=AAAAAAAAAAA'):
+        assert searx.video_key(u) == (k, 'youtube.com'), u
+    assert searx.video_key('https://vimeo.com/123456')[0] == 'url:vimeo.com/123456'
+    assert searx.parse_len('1:02:03') == 3723 and searx.parse_len('5:30') == 330 and searx.parse_len(90) == 90
+    assert searx.parse_len('n/a') is None and searx.parse_len(None) is None
+    assert searx.parse_res('1920 x 1080') == (1920, 1080)
+    assert searx.image_key('https://A.example.com/p/x.JPG?w=200') == searx.image_key('https://a.example.com/p/x.JPG?w=900')
+    assert searx.image_key('https://a.example.com/img.php?id=1') != searx.image_key('https://a.example.com/img.php?id=2')
+    assert searx.host_in('cdn.shutterstock.com', ['shutterstock.com']) and not searx.host_in('notshutterstock.com', ['shutterstock.com'])
+    assert searx.excluded('yt:AAAAAAAAAAA', 'u', ['yt:AAAAAAAAAAA@10-20']) and not searx.excluded('yt:B', 'u', ['yt:A'])
+
+
+def test_search_filter_video():
+    yt = [{'engine': 'youtube', 'url': f'https://www.youtube.com/watch?v=VID{n:08d}', 'title': f'stereo {n}', 'length': '5:30'}
+          for n in range(10)]
+    res = [
+        {'engine': 'youtube', 'url': 'https://www.youtube.com/watch?v=AAAAAAAAAAA', 'title': 'Vintage stereo', 'length': '5:30'},
+        {'engine': 'google videos', 'url': 'https://youtu.be/AAAAAAAAAAA', 'title': 'same video'},
+        {'engine': 'youtube', 'url': 'https://www.youtube.com/shorts/BBBBBBBBBBB', 'title': 'short'},
+        {'engine': 'bing videos', 'url': 'https://example.com/v/1', 'title': 'unknown host'},
+        {'engine': 'vimeo', 'url': 'https://vimeo.com/1', 'title': 'tiny', 'length': 3},
+        {'engine': 'vimeo', 'url': 'https://vimeo.com/2', 'title': 'fine', 'length': 40, 'author': 'Bad Channel'},
+        {'engine': 'vimeo', 'url': 'https://vimeo.com/3', 'title': 'has BANNED word', 'length': 40},
+        {'engine': 'youtube', 'url': 'https://www.youtube.com/watch?v=CCCCCCCCCCC', 'title': 'excluded one'},
+        {'engine': 'dailymotion', 'url': 'https://www.dailymotion.com/video/x1', 'title': 'three hours', 'length': '3:00:00'},
+    ] + yt
+    bl = {'domains': [], 'youtube_channels': ['bad channel'], 'title_keywords': ['banned']}
+    seen = set()
+    kept, count, dropped = searx.process(res, 'video', 8, bl, ['yt:CCCCCCCCCCC'], seen,
+                                         allowed_hosts=['youtube.com', 'youtu.be', 'vimeo.com', 'dailymotion.com'],
+                                         shot_dur=5.5, limits={'max_duration_s': 7200})
+    assert count == {'youtube': 8}, count
+    assert dropped == {'duplicate': 1, 'vertical_short': 1, 'host_not_allowed': 1, 'too_short': 1, 'blocklist_channel': 1,
+                       'blocklist_title': 1, 'excluded_media': 1, 'too_long': 1, 'engine_cap': 3}, dropped
+    assert kept[0]['key'] == 'yt:AAAAAAAAAAA' and kept[0]['url'] == 'https://www.youtube.com/watch?v=AAAAAAAAAAA'
+    assert kept[0]['length_s'] == 330
+    again, _c, d2 = searx.process(res[:1], 'video', 8, bl, [], seen)
+    assert not again and d2 == {'duplicate': 1}, 'a second round must not return what the first one kept'
+
+
+def test_search_filter_image():
+    res = [
+        {'engine': 'google images', 'img_src': 'https://a.org/p/one.jpg?w=300', 'url': 'https://a.org/page', 'title': 'one',
+         'resolution': '1600x1200', 'thumbnail_src': '//t.a.org/one_t.jpg'},
+        {'engine': 'bing images', 'img_src': 'https://a.org/p/one.jpg?w=1600', 'url': 'https://b.org/', 'title': 'dup'},
+        {'engine': 'bing images', 'img_src': 'https://www.shutterstock.com/x.jpg', 'url': 'https://www.shutterstock.com/p'},
+        {'engine': 'bing images', 'img_src': 'https://c.org/y.jpg', 'url': 'https://www.alamy.com/stock-photo'},
+        {'engine': 'bing images', 'img_src': '//d.org/z.png', 'url': 'https://d.org/', 'resolution': '300 × 200'},
+        {'engine': 'bing images', 'url': 'https://e.org/'},
+        {'engine': 'archive.org', 'img_src': 'ia:some_item', 'thumbnail_src': 'https://archive.org/services/img/some_item',
+         'url': 'https://archive.org/details/some_item', 'title': 'ia item'},
+        {'engine': 'flickr', 'img_src': 'https://live.staticflickr.com/1/2_b.jpg', 'url': 'https://flickr.com/photos/1'},
+    ]
+    bl = {'domains': ['shutterstock.com', 'alamy.com']}
+    kept, count, dropped = searx.process(res, 'image', 15, bl, [], set(), limits={'min_short': 400})
+    assert [c['key'] for c in kept] == ['img:a.org/p/one.jpg', 'ia:some_item', 'img:live.staticflickr.com/1/2_b.jpg'], kept
+    assert kept[0]['thumbnail_src'] == 'https://t.a.org/one_t.jpg' and kept[0]['declared_w'] == 1600
+    assert dropped == {'duplicate': 1, 'blocklist_domain': 2, 'declared_too_small': 1, 'no_img_src': 1}, dropped
+    assert count == {'google images': 1, 'archive.org': 1, 'flickr': 1}
+
+
+def test_vtt():
+    text = ('WEBVTT\nKind: captions\nLanguage: en\n\n00:00:01.000 --> 00:00:04.000\n<c>welcome to the</c> diner\n\n'
+            '00:00:04.000 --> 00:00:06.000\nwelcome to the diner\n\n00:01:10.500 --> 00:01:13.000\nthe orange roof of Howard Johnson\n\n'
+            '00:01:16.000 --> 00:01:18.000\nHoward Johnson had 28 flavors\n\n01:02:03.000 --> 01:02:05.000\nlate cue\n')
+    cues = vtt.parse(text)
+    assert cues == [(1, 'welcome to the diner'), (70, 'the orange roof of Howard Johnson'),
+                    (76, 'Howard Johnson had 28 flavors'), (3723, 'late cue')], cues
+    hits, spans = vtt.match(cues, ['howard johnson', 'roof', 'x'], pad=10, dur=4000)
+    assert len(hits) == 2 and spans == [[60.0, 86.0]], (hits, spans)
+    assert vtt.compact(cues, 40) == ['0:01 welcome to the diner'] and vtt.fmt_t(3723) == '1:02:03'
+    assert vtt.match(cues, ['john'], pad=5)[0] == [], 'a term must match whole words only'
+
+
+def test_storyboard_math():
+    frag = [{'url': f'http://x/{i}'} for i in range(10)]
+    fmts = [{'format_id': 'sb2', 'columns': 10, 'rows': 10, 'width': 80, 'height': 45, 'fps': 1.0, 'fragments': frag},
+            {'format_id': 'sb1', 'columns': 5, 'rows': 5, 'width': 160, 'height': 90, 'fps': 0.5, 'fragments': frag},
+            {'format_id': 'sb0', 'columns': 3, 'rows': 3, 'width': 320, 'height': 180, 'fps': 0.2, 'fragments': frag},
+            {'format_id': '18', 'height': 360, 'vcodec': 'avc1'}]
+    assert SB.pick(fmts, 6)['format_id'] == 'sb0', 'bigger tiles win when both are dense enough'
+    assert SB.pick(fmts, 3)['format_id'] == 'sb1' and SB.pick(fmts, 1) is None
+    assert SB.pick(fmts[:1], None) is None, '45 px tiles are never used'
+    tiles, step = SB.plan(fmts[2], 200)
+    assert step == 5.0 and len(tiles) == 40 and tiles[9] == {'frag': 1, 'col': 0, 'row': 0, 't': 45.0}
+    sel, st2 = SB.select(tiles, step, [[50, 70]], 160)
+    assert [x['t'] for x in sel] == [50.0, 55.0, 60.0, 65.0, 70.0] and st2 == 5.0
+    sel, st3 = SB.select(tiles, step, None, 12)
+    assert len(sel) <= 12 and st3 == 20.0
+
+
+def _j(nf=0.8, fi=0.8, eq=0.7, tf=0.8, ua='representative', **kw):
+    return dict({'scores': {'narrative_fidelity': nf, 'factual_integrity': fi, 'editorial_quality': eq,
+                            'technical_feasibility': tf}, 'usable_as': ua}, **kw)
+
+
+def test_scoring():
+    cfg = C.config()
+    rep, evi, ill = {'truth_class': 'representative'}, {'truth_class': 'evidence'}, {'truth_class': 'illustrative'}
+    img = {'lane': 'image'}
+    v = scoring.verdict(rep, img, _j(nf=0.65, fi=0.7), cfg)
+    assert v['accepted'] and abs(v['score'] - (0.35 * 0.65 + 0.30 * 0.7 + 0.2 * 0.7 + 0.15 * 0.8)) < 1.1e-3, v
+    assert not scoring.verdict(rep, img, _j(nf=0.64), cfg)['accepted']
+    assert not scoring.verdict(evi, img, _j(fi=0.84, ua='evidence'), cfg)['accepted']
+    assert scoring.verdict(evi, img, _j(fi=0.85, nf=0.7, ua='evidence'), cfg)['accepted']
+    assert not scoring.verdict(evi, img, _j(fi=0.95, nf=0.9, ua='representative'), cfg)['accepted'], 'usable_as below the need'
+    assert scoring.verdict(ill, img, _j(nf=0.6, fi=0.1, ua='illustrative'), cfg)['accepted']
+    h = scoring.verdict(rep, img, _j(nf=1, fi=1, eq=1, tf=1, hard='wrong era'), cfg)
+    assert not h['accepted'] and h['hard_violations'] == ['WRONG_ERA'], h
+    base = scoring.verdict(rep, img, _j(), cfg)['score']
+    wm = scoring.verdict(rep, img, _j(soft='WATERMARK, burned_in_text'), cfg)
+    assert abs(base - wm['score'] - 0.20) < 1.1e-3 and wm['accepted']
+    assert 'INSUFFICIENT_PROVENANCE' in scoring.verdict(evi, img, _j(fi=0.9, ua='evidence', soft='INSUFFICIENT_PROVENANCE'), cfg)['hard_violations']
+    off = scoring.verdict(dict(rep, narrative_function='explanation'), img, _j(soft='OFF_INTENT'), cfg)
+    assert not off['accepted'] and 'OFF_INTENT_EXPLANATION' in off['hard_violations']
+    # videos
+    vid = {'lane': 'video', 'max_height': 1080}
+    shot = {'truth_class': 'representative', 'dur': 5.5}
+    ok = scoring.verdict(shot, vid, _j(in_s=100, out_s=106, source_kind='original', ai_imagery=False), cfg)
+    assert ok['accepted'] and ok['usable_s'] == 6.0 and abs(ok['score'] - base) < 1.1e-3
+    comp = scoring.verdict(shot, vid, _j(in_s=100, out_s=106, source_kind='compilation'), cfg)
+    assert abs(base - comp['score'] - 0.12) < 1.1e-3 and 'SECONDHAND_COMPILATION' in comp['soft_issues']
+    assert not scoring.verdict(shot, vid, _j(in_s=100, out_s=106, ai_imagery=True), cfg)['accepted']
+    ai = scoring.verdict(dict(shot, truth_class='illustrative'), vid, _j(in_s=100, out_s=106, ai_imagery=True, ua='illustrative'), cfg)
+    assert ai['accepted'] and abs(base - ai['score'] - 0.20) < 1.1e-3
+    assert 'SHORT_TAKE' in scoring.verdict(shot, vid, _j(in_s=100, out_s=103), cfg)['soft_issues']
+    assert not scoring.verdict(shot, vid, _j(in_s=100, out_s=101.5), cfg)['accepted'], 'a 1.5 s take is too short'
+    low = scoring.verdict(shot, {'lane': 'video', 'max_height': 480}, _j(in_s=100, out_s=106), cfg)
+    assert abs(base - low['score'] - 0.08 * (720 - 480) / 360) < 1.1e-3
+    assert not scoring.verdict(shot, {'lane': 'video', 'max_height': 240}, _j(in_s=100, out_s=106), cfg)['accepted']
+    soft_img = scoring.verdict(rep, {'lane': 'image', 'eff_short': 540}, _j(), cfg)
+    assert abs(base - soft_img['score'] - 0.04) < 1.1e-3 and 'SOFT_UPSCALED_540' in soft_img['soft_issues']
+    doc = scoring.verdict(rep, {'lane': 'image', 'is_document': True}, _j(text_readable=False), cfg)
+    assert not doc['accepted'] and 'DOCUMENT_TEXT_UNREADABLE' in doc['hard_violations']
+    assert scoring.codes('a, B;none,,a') == ['A', 'B']
+
+
+def test_takes():
+    assert ff.takes(100, 140, [120.0, 99.0, 150.0]) == [[100, 120.0, 20.0], [120.0, 140, 20.0]]
+    assert ff.takes(0, 10, []) == [[0, 10, 10]]
+
+
+# ------------------------------------------------------------------ shot.py through the command line
+def test_shot_flow():
+    close_active()
+    f = shot_file(SHOT)
+    rc, j = cli('shot.py', 'begin', '--shot', f)
+    assert rc == 0 and j['ok'] and j['lanes'] == ['video', 'image'] and j['clock']['limit_s'] == 480, j
+    assert j['clock']['video_remaining_s'] <= 300 and j['next'] == 'search.py --lane video'
+    assert j['brief']['must_not'] == ['Smartphones in frame'] and j['brief']['dur_s'] == 5.5
+    st = state_of('t001_s01')
+    assert '_audit_sig' not in st['shot'], 'bookkeeping fields of the plan are not kept'
+    rc, j = cli('shot.py', 'begin', '--shot', f)
+    assert rc == 0 and j['resumed'] is True
+    rc, j = cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id='t001_s02')))
+    assert rc == 5 and j['error'] == 'busy' and j['active_shot'] == 't001_s01', j
+
+    # candidates as the video and image scripts would leave them
+    clip = TMP / 'fake_clip.mp4'
+    clip.write_bytes(b'0' * 20000)
+    pic = TMP / 'fake.jpg'
+    pic.write_bytes(b'1' * 20000)
+    st = state_of('t001_s01')
+    st['cands'] = {
+        'v01': {'cand_id': 'v01', 'lane': 'video', 'state': 'fine', 'key': 'yt:AAAAAAAAAAA', 'max_height': 1080,
+                'url': 'https://www.youtube.com/watch?v=AAAAAAAAAAA', 'title': 'Stereo', 'duration_s': 600,
+                'fine': [{'t0': 100.0, 't1': 140.0, 'cuts': [120.0], 'takes': [[100, 120, 20], [120, 140, 20]], 'file': str(clip)}]},
+        'v02': {'cand_id': 'v02', 'lane': 'video', 'state': 'coarse', 'key': 'yt:BBBBBBBBBBB', 'duration_s': 300,
+                'url': 'https://www.youtube.com/watch?v=BBBBBBBBBBB', 'title': 'Other'},
+        'i01': {'cand_id': 'i01', 'lane': 'image', 'state': 'full', 'key': 'img:a.org/one.jpg', 'file': str(pic),
+                'url': 'https://a.org/one.jpg', 'title': 'Den', 'width': 1600, 'height': 1200, 'eff_short': 1200, 'dhash': 255},
+        'i02': {'cand_id': 'i02', 'lane': 'image', 'state': 'blocked', 'key': 'img:a.org/two.jpg',
+                'reject_reason': 'NATIVE_RESOLUTION_TOO_LOW:300x200:min_short=400'},
+    }
+    st['lanes']['video'].update(started=True, rounds_done=1, rounds_total=2)
+    st['lanes']['image'].update(started=True, rounds_done=1, rounds_total=3)
+    put_state('t001_s01', st)
+
+    rc, j = cli('shot.py', 'judge', '--cand', 'v02', '--stage', 'coarse', '--windows', '1:00-1:20,250-400,10-12,20-30')
+    assert rc == 0 and j['windows'] == [[60.0, 80.0], [250.0, 295.0], [10.0, 12.0]], j   # 45 s cap, 3 windows at most
+    rc, j = cli('shot.py', 'judge', '--cand', 'v01', '--stage', 'final', '--in', 118, '--out', 124, '--nf', .8, '--fi', .8,
+                '--eq', .7, '--tf', .8, '--usable-as', 'representative')
+    assert rc == 1 and j['error'] == 'cut_inside_take', j
+    rc, j = cli('shot.py', 'judge', '--cand', 'v01', '--stage', 'final', '--in', 90, '--out', 104, '--usable-as', 'representative')
+    assert rc == 1 and j['error'] == 'in_out_outside_fine_sections', j
+    rc, j = cli('shot.py', 'judge', '--cand', 'v01', '--stage', 'final', '--in', 105, '--out', 112, '--nf', .8, '--fi', .8,
+                '--eq', .7, '--tf', .8, '--usable-as', 'representative', '--source-kind', 'original', '--ai-imagery', 'no',
+                '--obs', 'walnut stereo stack')
+    assert rc == 0 and j['verdict']['accepted'] and j['next'].startswith('video_clip.py'), j
+    assert state_of('t001_s01')['cands']['v01']['state'] == 'accepted'
+    rc, j = cli('shot.py', 'judge', '--cand', 'i02', '--stage', 'full', '--nf', 1, '--fi', 1, '--eq', 1, '--tf', 1,
+                '--usable-as', 'evidence')
+    assert rc == 1 and j['error'] == 'candidate_blocked', 'a picture that failed a measured gate cannot be judged back in'
+    rc, j = cli('shot.py', 'judge', '--cand', 'i01', '--stage', 'full', '--nf', .9, '--fi', .9, '--eq', .8, '--tf', .9,
+                '--usable-as', 'representative', '--crop169', 'yes', '--obs', 'a den with a hi-fi rack')
+    assert rc == 0 and j['verdict']['accepted'] and j['stop_lane'] is True, j
+
+    rc, j = cli('shot.py', 'finish')
+    r = j['result']
+    assert rc == 0 and r['status'] == 'image' and r['reason'] is None, r
+    assert r['lanes'] == {'video': 'incomplete', 'image': 'found'}, r['lanes']      # v01 was accepted but has no clip
+    assert pathlib.Path(r['media']['file']).read_bytes() == pic.read_bytes() and r['media']['key'] == 'img:00000000000000ff'
+    assert (C.out_dir() / 't001_s01' / 'result.json').exists()
+    assert any(x['cand_id'] == 'i02' for x in r['rejected']) and any(x['cand_id'] == 'v01' for x in r['unread'])
+    assert cli('shot.py', 'finish', '--shot-id', 't001_s01')[1].get('cached') is True
+    assert cli('shot.py', 'begin', '--shot', f)[1].get('cached') is True
+    assert C.read_json(C.state_dir() / 'active.json') is None, 'finish must free the machine for the next shot'
+
+
+def test_video_wins_over_image():
+    close_active()
+    sid = 't002_s01'
+    cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid)))
+    st = state_of(sid)
+    clip = TMP / 'clip2.mp4'
+    clip.write_bytes(b'2' * 20000)
+    v = {'accepted': True, 'score': 0.7, 'in_s': 10.0, 'out_s': 16.0, 'usable_as': 'representative'}
+    st['cands'] = {
+        'v01': {'cand_id': 'v01', 'lane': 'video', 'state': 'ready', 'key': 'yt:AAAAAAAAAAA', 'file': str(clip), 'verdict': v,
+                'url': 'https://www.youtube.com/watch?v=AAAAAAAAAAA'},
+        'v02': {'cand_id': 'v02', 'lane': 'video', 'state': 'ready', 'key': 'yt:CCCCCCCCCCC', 'file': str(clip),
+                'verdict': dict(v, score=0.9), 'url': 'https://www.youtube.com/watch?v=CCCCCCCCCCC'},
+        'i01': {'cand_id': 'i01', 'lane': 'image', 'state': 'ready', 'key': 'img:x', 'file': str(clip), 'dhash': 1,
+                'verdict': {'accepted': True, 'score': 0.99}},
+    }
+    st['exclude_media'] = ['yt:CCCCCCCCCCC']
+    put_state(sid, st)
+    r = cli('shot.py', 'finish')[1]['result']
+    assert r['status'] == 'video' and r['media']['cand_id'] == 'v01', 'a ready video wins over a better-scored image; excluded media is never picked'
+    assert r['media']['key'] == 'yt:AAAAAAAAAAA@10.0-16.0' and [a['cand_id'] for a in r['alternates']] == ['i01']
+
+
+def test_limits_skip_and_refusals():
+    close_active()
+    cfg = C.config()
+    from smflib import shotstate as SS
+    assert SS.limits_for('hero', ['video', 'image'], cfg) == (720.0, 420.0)
+    assert SS.limits_for('standard', ['image'], cfg) == (180.0, 0.0)
+    assert SS.limits_for('standard', ['video'], cfg) == (300.0, 300.0)
+    assert SS.limits_for('standard', ['video', 'image'], cfg, 960) == (960.0, 600.0), 'a custom limit scales the video share'
+    # a shot with nothing to search
+    rc, j = cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id='t003_ai', allowed_sources=['ai_image', 'treatment_render'])))
+    assert rc == 0 and j['result']['status'] == 'skipped' and C.read_json(C.state_dir() / 'active.json') is None, j
+    # envelope input, image lane only
+    env = {'shot': dict(SHOT, shot_id='t003_s02', allowed_sources=['press_photo']), 'time_limit_s': 200,
+           'unit_context': {'must_avoid': ['cash']}, 'exclude_media': ['https://a.org/x.jpg']}
+    rc, j = cli('shot.py', 'begin', '--shot', '-', stdin=json.dumps(env))
+    assert rc == 0 and j['lanes'] == ['image'] and j['clock']['limit_s'] == 200 and j['brief']['unit_must_avoid'] == ['cash'], j
+    assert cli('search.py', '--lane', 'video')[1]['error'] == 'lane_not_allowed'
+    # SearXNG down: an error, not a finished round
+    rc, j = cli('search.py', '--lane', 'image')
+    assert rc == 1 and j['error'] == 'searxng_down', j
+    assert state_of('t003_s02')['lanes']['image']['rounds_done'] == 0
+    # step lock: a step that is still running blocks the next one
+    st = state_of('t003_s02')
+    st['running'] = {'step': 'image_full', 'lane': 'image', 'pid': os.getpid(), 'started': time.time(), 'timeout_s': 60}
+    put_state('t003_s02', st)
+    rc, j = cli('search.py', '--lane', 'image')
+    assert rc == 3 and j['error'] == 'step_running', j
+    assert cli('shot.py', 'finish')[0] == 3
+    # a dead step frees the lock
+    st['running']['pid'] = 2 ** 22 + 12345
+    put_state('t003_s02', st)
+    assert cli('search.py', '--lane', 'image')[1]['error'] == 'searxng_down'
+    # out of time: the step is refused, finish says time_limit
+    st = state_of('t003_s02')
+    st['used_s'] = 195.0
+    st['last_event'] = time.time()
+    put_state('t003_s02', st)
+    rc, j = cli('search.py', '--lane', 'image')
+    assert rc == 4 and j['error'] == 'no_time' and 'finish' in j['hint'], j
+    r = cli('shot.py', 'finish')[1]['result']
+    assert (r['status'], r['reason'], r['time']['stopped_by']) == ('not_found', 'time_limit', 'time_limit'), r
+    # every round searched and nothing left to judge: exhausted
+    cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id='t003_s03', allowed_sources=['commons'])))
+    st = state_of('t003_s03')
+    st['lanes']['image'].update(started=True, rounds_done=3, rounds_total=3)
+    put_state('t003_s03', st)
+    r = cli('shot.py', 'finish')[1]['result']
+    assert (r['status'], r['reason']) == ('not_found', 'exhausted'), r
+    # YouTube blocked and no picture: blocked
+    cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id='t003_s04', allowed_sources=['youtube_real'])))
+    st = state_of('t003_s04')
+    st['lanes']['video'].update(started=True, rounds_done=1, rounds_total=2, blocked=True)
+    st['cands'] = {'v01': {'cand_id': 'v01', 'lane': 'video', 'state': 'source_blocked', 'key': 'yt:A', 'reject_reason': 'YOUTUBE_BLOCKED'}}
+    put_state('t003_s04', st)
+    r = cli('shot.py', 'finish')[1]['result']
+    assert (r['status'], r['reason'], r['lanes']['video']) == ('not_found', 'blocked', 'blocked'), r
+
+
+def test_clock_counts_work_not_downtime():
+    close_active()
+    sid = 't004_s01'
+    cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid)))
+    st = state_of(sid)
+    st['used_s'] = 50.0
+    st['last_event'] = time.time() - 3600          # the VM was away for an hour
+    put_state(sid, st)
+    used = cli('shot.py', 'status')[1]['clock']['used_s']
+    assert 170 <= used <= 175, f'an hour of downtime must cost max_gap_s (120), got {used}'
+    st = state_of(sid)
+    st['last_event'] = time.time() - 30            # 30 s of reading sheets between two commands
+    put_state(sid, st)
+    used2 = cli('shot.py', 'status')[1]['clock']['used_s']
+    assert 29 <= used2 - used <= 33, used2 - used
+    cli('shot.py', 'finish')
+
+
+def test_plan_listing():
+    close_active()
+    plan = {'beats': [{'units': [{'intent': {'must_avoid': ['gavel']}, 'shots': [
+        dict(SHOT, shot_id='p_std'), dict(SHOT, shot_id='p_hero', tier='hero'), dict(SHOT, shot_id='p_done')]}]}]}
+    pf = TMP / 'plan.json'
+    pf.write_text(json.dumps(plan), encoding='utf-8')
+    cli('shot.py', 'begin', '--plan', pf, '--shot-id', 'p_done')
+    cli('shot.py', 'finish')
+    rc, j = cli('shot.py', 'plan', '--plan', pf)
+    assert rc == 0 and j['total'] == 3 and j['done'] == 1 and j['next'] == 'p_hero', j
+    rc, j = cli('shot.py', 'begin', '--plan', pf, '--shot-id', 'p_hero')
+    assert rc == 0 and j['brief']['unit_must_avoid'] == ['gavel'] and j['clock']['limit_s'] == 720, j
+    cli('shot.py', 'finish')
+
+
+# ------------------------------------------------------------------ install helpers
+SETTINGS = '''general:
+  debug: false   # keep me
+search:
+  safe_search: 0
+  # formats: [html, csv, json, rss]
+  formats:
+    - html
+server:
+  port: 8888
+  bind_address: "0.0.0.0"
+  limiter: true
+  secret_key: "ultrasecretkey"  # change me
+outgoing:
+  request_timeout: 3.0
+engines:
+  - name: bing images
+    engine: bing_images
+    shortcut: bii
+    disabled: true
+
+  - name: brave.images
+    engine: brave
+    shortcut: brimg
+    # a comment inside the block
+    brave_category: images
+
+  - name: giphy
+    engine: giphy
+    shortcut: gi
+
+  # - name: flickr
+  #   engine: flickr
+  - name: "google cse images"
+    engine: google_cse
+    timeout: 3.0
+    disabled: true
+  - name: youtube
+    engine: youtube_noapi
+    shortcut: yt
+doi_resolvers:
+  oadoi.org: 'https://oadoi.org/'
+'''
+
+
+def test_apply_engines_text_edit():
+    import apply_engines as AE
+    sx = {'images_on': ['bing images', 'brave.images', 'google cse images', 'flickr'], 'images_off': ['giphy'],
+          'videos_on': ['youtube'], 'videos_off': ['rumble'],
+          'engine_timeouts': {'brave.images': 10, 'google cse images': 15}}
+    new, want, missing = AE.plan_edits(SETTINGS, sx, base=True)
+    assert sorted(missing) == ['flickr', 'rumble'], 'a commented-out engine and an absent one are reported, not invented'
+    assert AE.validate(new, want, missing, sx) == []
+    st = AE.engine_states(new)
+    assert st['bing images']['disabled'] is False and st['giphy']['disabled'] is True and st['youtube']['disabled'] is False
+    assert st['brave.images']['timeout'] == 10 and st['google cse images'] == {'disabled': False, 'inactive': False, 'timeout': 15}
+    import yaml
+    y = yaml.safe_load(new)
+    assert y['server']['port'] == 8888 and y['server']['bind_address'] == '127.0.0.1' and y['server']['limiter'] is False
+    assert y['server']['secret_key'] != 'ultrasecretkey' and len(y['server']['secret_key']) == 64
+    assert y['search']['formats'] == ['html', 'json', 'csv', 'rss'] and y['outgoing']['request_timeout'] == 3.0
+    assert y['doi_resolvers'] == {'oadoi.org': 'https://oadoi.org/'} and y['general']['debug'] is False
+    for kept in ('# keep me', '# a comment inside the block', '# - name: flickr', '# formats: [html, csv, json, rss]'):
+        assert kept in new, f'comment lost: {kept}'
+    again, _w, _m = AE.plan_edits(new, sx, base=True)
+    assert again == new, 'a second run must change nothing'
+    before = AE.engine_states(SETTINGS)
+    changed = sorted(n for n in want if n in before and before[n]['disabled'] != st[n]['disabled'])
+    assert changed == ['bing images', 'giphy', 'google cse images'], changed
+
+
+DDG = '''from searx.network import get
+
+def fetch_vqd(
+    query: str,
+    params: "OnlineParams",
+):
+    resp = get(url="https://duckduckgo.com/")
+    value = ""
+    if resp.status_code == 200:
+        value = extr(resp.text, 'vqd="', '"')
+    else:
+        logger.error("vqd: got HTTP %s from duckduckgo.com", resp.status_code)
+    return value
+
+
+def request(query, params):
+    if resp.status_code == 200:
+        pass
+'''
+
+
+def test_patch_ddg():
+    import patch_ddg as PD
+    new, status = PD.patch(DDG)
+    assert status == 'patched' and new.count('resp.status_code in (200, 202)') == 1
+    assert 'def request(query, params):\n    if resp.status_code == 200:' in new, 'only fetch_vqd is touched'
+    compile(new, 'x', 'exec')
+    assert PD.patch(new) == (new, 'already')
+    assert PD.patch(DDG.replace('== 200', '!= 200'))[1] == 'not_found'
+    assert PD.patch('def other():\n    pass\n')[1] == 'not_found'
+
+
+def test_update_sync_and_blocks():
+    import update as U
+    new_yaml = 'name: shot_media_finder\ntitle: T\ninclude_in_prompt: true\n'
+    inst_yaml = new_yaml + 'skill_improvement:\n  managed: true\n  evidence_handles:\n  - abc\nother_top: 1\n'
+    merged = U.keep_block(inst_yaml, new_yaml)
+    assert merged == new_yaml + 'skill_improvement:\n  managed: true\n  evidence_handles:\n  - abc\n', merged
+    assert U.keep_block(new_yaml, new_yaml) == new_yaml and U.keep_block(inst_yaml, merged) == merged
+    src, inst = TMP / 'sync_src', TMP / 'sync_inst'
+    (src / 'scripts').mkdir(parents=True)
+    inst.mkdir()
+    (src / 'SKILL.md').write_text('new', encoding='utf-8')
+    (src / 'skill.yaml').write_text(new_yaml, encoding='utf-8')
+    (src / 'scripts' / 'a.py').write_text('a2', encoding='utf-8')
+    (inst / 'SKILL.md').write_text('old edited here', encoding='utf-8')
+    (inst / 'skill.yaml').write_text(inst_yaml, encoding='utf-8')
+    (inst / 'gone.py').write_text('x', encoding='utf-8')
+    (inst / 'LOCAL_NOTES.md').write_text('mine', encoding='utf-8')
+    (inst / '.write-lock').write_text('', encoding='utf-8')
+    old = {'SKILL.md': 'sha-of-old', 'skill.yaml': 'y', 'gone.py': 'z'}
+    assert U.local_edits(inst, old) == ['SKILL.md', 'gone.py', 'skill.yaml']
+    written, removed = U.sync(src, inst, old, U.manifest(src))
+    assert sorted(written) == ['SKILL.md', 'scripts/a.py', 'skill.yaml'] and removed == ['gone.py']
+    assert (inst / 'SKILL.md').read_text(encoding='utf-8') == 'new' and (inst / 'LOCAL_NOTES.md').exists()
+    assert (inst / '.write-lock').exists() and 'skill_improvement:' in (inst / 'skill.yaml').read_text(encoding='utf-8')
+    assert '.write-lock' not in U.manifest(inst)
+    assert U.local_edits(inst, U.manifest(src)) == [], 'a skill_improvement block added by Muse is not a local edit'
+
+
+def test_update_with_git():
+    if not shutil.which('git'):
+        return 'SKIP: git not found'
+    repo, inst, st = TMP / 'repo', TMP / 'installed', TMP / 'state_update'
+    (repo / 'scripts').mkdir(parents=True)
+    env = dict(os.environ, SMF_STATE=str(st), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+
+    def git(*a):
+        p = subprocess.run(['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',
+                            '-c', 'core.autocrlf=false', *a], capture_output=True, text=True, env=env)
+        assert p.returncode == 0, p.stderr
+        return p.stdout.strip()
+
+    (repo / 'SKILL.md').write_text('# v1\n', encoding='utf-8')
+    (repo / 'skill.yaml').write_text('name: shot_media_finder\n', encoding='utf-8')
+    (repo / 'scripts' / 'old.py').write_text('1\n', encoding='utf-8')
+    git('init', '-q', '-b', 'main')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'v1')
+    sha1 = git('rev-parse', 'HEAD')
+    common = ['--repo', repo, '--install', inst, '--no-fetch']
+    rc, j = cli('update.py', 'check', *common, env=env)
+    assert rc == 0 and j['installed_commit'] is None and 'SKILL.md' in j['differs_from_target'], j
+    rc, j = cli('update.py', 'apply', *common, '--skip-tests', '--no-post', env=env)
+    assert rc == 0 and j['installed_commit'] == sha1 and (inst / 'scripts' / 'old.py').exists(), j
+    assert cli('update.py', 'apply', *common, '--skip-tests', '--no-post', env=env)[1].get('up_to_date') is True
+    # Muse edits SKILL.md in place and adds its block; the repository moves on
+    (inst / 'SKILL.md').write_text('# v1 improved on the machine\n', encoding='utf-8')
+    (inst / 'skill.yaml').write_text('name: shot_media_finder\nskill_improvement:\n  managed: true\n', encoding='utf-8')
+    (repo / 'SKILL.md').write_text('# v2\n', encoding='utf-8')
+    (repo / 'scripts' / 'old.py').unlink()
+    (repo / 'scripts' / 'new.py').write_text('2\n', encoding='utf-8')
+    (repo / 'requirements.txt').write_text('x\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'v2')
+    sha2 = git('rev-parse', 'HEAD')
+    rc, j = cli('update.py', 'check', *common, env=env)
+    assert rc == 0 and j['up_to_date'] is False and j['local_edits'] == ['SKILL.md'], j
+    assert {(c['status'], c['file']) for c in j['changed']} == {('M', 'SKILL.md'), ('D', 'scripts/old.py'), ('A', 'scripts/new.py'),
+                                                                 ('A', 'requirements.txt')}, j['changed']
+    assert j['needs'] == {'requirements': True, 'engines': False, 'searxng_patch': False}
+    # a shot in progress blocks the update
+    C.write_json(st / 'active.json', {'shot_id': 'busy_shot', 'heartbeat': time.time()})
+    rc, j = cli('update.py', 'apply', *common, '--skip-tests', '--no-post', env=env)
+    assert rc == 5 and j['error'] == 'shot_in_progress', j
+    (st / 'active.json').unlink()
+    rc, j = cli('update.py', 'apply', *common, '--skip-tests', '--no-post', env=env)
+    assert rc == 0 and j['installed_commit'] == sha2 and j['from_commit'] == sha1, j
+    assert (inst / 'SKILL.md').read_text(encoding='utf-8') == '# v2\n' and not (inst / 'scripts' / 'old.py').exists()
+    assert 'skill_improvement:' in (inst / 'skill.yaml').read_text(encoding='utf-8')
+    saved = j['local_edits_saved']
+    assert saved and pathlib.Path(saved[0]).read_text(encoding='utf-8') == '# v1 improved on the machine\n'
+    # a version whose own tests fail is never installed
+    (repo / 'tests').mkdir()
+    (repo / 'tests' / 'selftest.py').write_text('import sys\nsys.exit(1)\n', encoding='utf-8')
+    (repo / 'SKILL.md').write_text('# v3 broken\n', encoding='utf-8')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'v3')
+    rc, j = cli('update.py', 'apply', *common, '--no-post', env=env)
+    assert rc == 1 and j['error'] == 'tests_failed', j
+    assert (inst / 'SKILL.md').read_text(encoding='utf-8') == '# v2\n' and (st / 'installed_commit').read_text().strip() == sha2
+
+
+# ------------------------------------------------------------------ pictures (Pillow, numpy)
+def _noise(w, h, seed=1):
+    import random
+    from PIL import Image
+    rnd = random.Random(seed)
+    return Image.frombytes('L', (w, h), bytes(rnd.getrandbits(8) for _ in range(w * h))).convert('RGB')
+
+
+def test_pictures():
+    try:
+        import numpy  # noqa: F401
+        from PIL import Image
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    from smflib import sheets, stills
+    cfg = C.config()
+    sharp = _noise(1200, 900)
+    p = TMP / 'sharp.png'
+    sharp.save(p)
+    e = stills.effective(p)
+    assert e['up_factor'] == 1.0 and e['eff_short'] == 900 and stills.effective_reject(e, cfg) is None, e
+    up = _noise(300, 225, 2).resize((1200, 900), Image.LANCZOS)
+    p2 = TMP / 'upscaled.png'
+    up.save(p2)
+    e2 = stills.effective(p2)
+    assert e2['up_factor'] >= 2.5 and e2['eff_short'] <= 360, e2
+    assert stills.effective_reject(dict(e2, eff_short=300), cfg).startswith('EFFECTIVE_RESOLUTION_TOO_LOW')
+    big = _noise(500, 375, 3).resize((4000, 3000), Image.BICUBIC)
+    p3 = TMP / 'big_upscaled.jpg'
+    big.save(p3, quality=92)
+    e3 = stills.effective(p3)
+    assert e3['eff_short'] <= 760, f'a 4000 px upscale of a 500 px picture must not count as 4000 px: {e3}'
+    shot = {'subject': {'entity_type': 'object'}}
+    assert stills.native_reject(shot, 300, 200, cfg).startswith('NATIVE_RESOLUTION_TOO_LOW')
+    assert stills.native_reject(shot, 1600, 1200, cfg) is None and stills.native_reject(shot, None, 5, cfg) == 'NATIVE_RESOLUTION_UNKNOWN'
+    doc = {'subject': {'entity_type': 'document'}}
+    assert stills.native_reject(doc, 1000, 700, cfg).startswith('DOCUMENT_RESOLUTION_TOO_LOW')
+    assert stills.native_reject(doc, 1300, 900, cfg) is None and stills.is_document({'doc_quote': 'x'})
+    # same picture, other size and compression → same hash; another picture → far away
+    a = sheets.dhash(sharp)
+    small = sharp.resize((320, 240), Image.LANCZOS)
+    buf = TMP / 'small.jpg'
+    small.save(buf, quality=70)
+    assert sheets.hamming(a, sheets.dhash(Image.open(buf))) <= cfg['image']['same_image_hamming']
+    grad = Image.linear_gradient('L').resize((640, 480)).convert('RGB')
+    assert sheets.hamming(sheets.dhash(grad), sheets.dhash(grad.resize((200, 150)))) <= cfg['image']['thumb_dup_hamming']
+    assert sheets.hamming(a, sheets.dhash(grad)) > cfg['image']['same_image_hamming']
+    paths = sheets.sheets([(sharp, f'c{n}', n == 3) for n in range(14)] + [(None, 'gone', False)], TMP / 'sheet', 4, 12)
+    assert len(paths) == 2 and Image.open(paths[0]).size == (1280, 3 * (180 + sheets.LABEL_H))
+    assert Image.open(paths[1]).size == (1280, 180 + sheets.LABEL_H)
+
+
+# ------------------------------------------------------------------ image lane, end to end, against a local fake SearXNG
+def _blocks(w, h, seed, detail=True):
+    """A picture with large random blocks (stable hash) and, when detail is on, fine grain (real sharpness)."""
+    import random
+    from PIL import Image, ImageChops
+    rnd = random.Random(seed)
+    base = Image.frombytes('L', (16, 12), bytes(rnd.getrandbits(8) for _ in range(192))).resize((w, h), Image.NEAREST)
+    if detail:
+        grain = Image.frombytes('L', (w, h), bytes(rnd.getrandbits(6) for _ in range(w * h)))
+        base = ImageChops.add(base, grain, scale=1.3)
+    return base.convert('RGB')
+
+
+def _jpeg(im, q=90):
+    import io
+    b = io.BytesIO()
+    im.save(b, 'JPEG', quality=q)
+    return b.getvalue()
+
+
+def test_image_lane_end_to_end():
+    try:
+        import numpy  # noqa: F401
+        from PIL import Image
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    import http.server
+    import threading
+    close_active()
+    files = {}
+    a = _blocks(1600, 1200, 11)
+    files['/img/a.jpg'], files['/img/a_t.jpg'] = _jpeg(a), _jpeg(a.resize((320, 240)))
+    files['/img/a_copy.jpg'], files['/img/a_copy_t.jpg'] = _jpeg(a.resize((1400, 1050)), 80), _jpeg(a.resize((300, 225)), 75)
+    c = _blocks(200, 150, 12).resize((1200, 900), Image.LANCZOS)                 # an upscale: big on disk, little detail
+    files['/img/c.jpg'], files['/img/c_t.jpg'] = _jpeg(c), _jpeg(c.resize((320, 240)))
+    files['/img/d.jpg'], files['/img/d_t.jpg'] = _jpeg(_blocks(1600, 1200, 13)), _jpeg(_blocks(320, 240, 14))   # another picture
+    e = _blocks(300, 200, 15)
+    files['/img/e.jpg'], files['/img/e_t.jpg'] = _jpeg(e), _jpeg(e.resize((150, 100)))
+    g = _blocks(1500, 1000, 16)
+    files['/img/g_og.jpg'], files['/img/g_t.jpg'] = _jpeg(g), _jpeg(g.resize((300, 200)))
+    seen_queries = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            base = f'http://127.0.0.1:{self.server.server_address[1]}'
+            path = self.path.split('?')[0]
+            if path == '/search':
+                seen_queries.append(self.path)
+                rows = [('A den', 'a.jpg', 'a_t.jpg', 'google images'), ('A den again', 'a_copy.jpg', 'a_copy_t.jpg', 'bing images'),
+                        ('Upscaled', 'c.jpg', 'c_t.jpg', 'bing images'), ('Other picture', 'd.jpg', 'd_t.jpg', 'bing images'),
+                        ('Tiny', 'e.jpg', 'e_t.jpg', 'duckduckgo images'), ('No thumb', 'f.jpg', 'f_t.jpg', 'duckduckgo images'),
+                        ('Via page', 'g_gone.jpg', 'g_t.jpg', 'google images')]
+                body = json.dumps({'results': [
+                    {'engine': eng, 'title': t, 'img_src': f'{base}/img/{full}', 'thumbnail_src': f'{base}/img/{th}',
+                     'url': f'{base}/page/{full[0]}'} for t, full, th, eng in rows],
+                    'unresponsive_engines': [['brave.images', 'timeout']]}).encode()
+                ctype = 'application/json'
+            elif path == '/page/g':
+                body, ctype = f'<html><head><meta property="og:image" content="{base}/img/g_og.jpg"></head></html>'.encode(), 'text/html'
+            elif path in files:
+                body, ctype = files[path], 'image/jpeg'
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        st_dir = TMP / 'state_e2e'
+        st_dir.mkdir()
+        (st_dir / 'config.local.yml').write_text(f'searxng:\n  url: "http://127.0.0.1:{srv.server_address[1]}"\n', encoding='utf-8')
+        env = dict(os.environ, SMF_STATE=str(st_dir), SMF_OUT=str(TMP / 'out_e2e'))
+        sid = 'e2e_s01'
+        shot = dict(SHOT, shot_id=sid, allowed_sources=['press_photo'], search_hints=['1980s den stereo photo'])
+        assert cli('shot.py', 'begin', '--shot', shot_file(shot), env=env)[0] == 0
+        rc, j = cli('search.py', '--lane', 'image', env=env)
+        assert rc == 0 and j['new_candidates'] == 7 and j['unresponsive_engines'] == {'brave.images': 'timeout'}, j
+        assert j['group'] == 'web' and 'engines=google+images%2Cbing+images' in seen_queries[0], seen_queries[:1]
+        assert j['kept_per_engine'] == {'google images': 2, 'bing images': 3, 'duckduckgo images': 2}, j
+        state = C.read_json(st_dir / 'shots' / sid / 'state.json')
+        ids = {c['title']: cid for cid, c in state['cands'].items()}
+        rc, j = cli('image_thumbs.py', env=env)
+        assert rc == 0 and (j['thumbnails'], j['failed'], j['duplicates_removed']) == (5, 1, 1), j
+        assert Image.open(j['sheets'][0]).size[0] == 1280 and ids['A den again'] not in [c['id'] for c in j['candidates']]
+        keep = [ids[t] for t in ('A den', 'Upscaled', 'Other picture', 'Tiny', 'Via page')]
+        rc, j = cli('shot.py', 'shortlist', '--lane', 'image', '--keep', ','.join(keep), env=env)
+        assert rc == 0 and j['shortlisted'] == keep, j
+        rc, j = cli('image_full.py', env=env)
+        got = {r['id']: r for r in j['images']}
+        assert rc == 0 and sorted(j['passed']) == sorted([ids['A den'], ids['Via page']]), j
+        assert got[ids['Upscaled']]['reject_reason'].startswith('EFFECTIVE_RESOLUTION_TOO_LOW'), got[ids['Upscaled']]
+        assert got[ids['Other picture']]['reject_reason'].startswith('FULL_IMAGE_DIFFERS_FROM_THUMBNAIL')
+        assert got[ids['Tiny']]['reject_reason'].startswith('NATIVE_RESOLUTION_TOO_LOW:300x200')
+        assert got[ids['Via page']]['fetched_from'] == 'og:image' and got[ids['A den']]['eff_short'] == 1200
+        assert Image.open(got[ids['A den']]['view']).size == (1280, 960)
+        # a blocked picture stays blocked: it is not fetched again and cannot be judged in
+        rc, j = cli('image_full.py', '--cand', ids['Tiny'], env=env)
+        assert rc == 1 and j['error'] == 'nothing_to_confirm', j
+        rc, j = cli('shot.py', 'judge', '--cand', ids['Upscaled'], '--stage', 'full', '--nf', 1, '--fi', 1, '--eq', 1, '--tf', 1,
+                    '--usable-as', 'evidence', env=env)
+        assert rc == 1 and j['error'] == 'candidate_blocked'
+        rc, j = cli('shot.py', 'judge', '--cand', ids['Via page'], '--stage', 'full', '--nf', .5, '--fi', .9, '--eq', .8, '--tf', .9,
+                    '--usable-as', 'representative', '--obs', 'wrong room', env=env)
+        assert rc == 0 and not j['verdict']['accepted'] and not j['stop_lane']
+        rc, j = cli('shot.py', 'judge', '--cand', ids['A den'], '--stage', 'full', '--nf', .9, '--fi', .85, '--eq', .8, '--tf', .9,
+                    '--usable-as', 'representative', '--crop169', 'yes', '--obs', 'den with a stereo rack', env=env)
+        assert rc == 0 and j['verdict']['accepted'] and j['stop_lane'], j
+        r = cli('shot.py', 'finish', env=env)[1]['result']
+        assert r['status'] == 'image' and r['lanes']['image'] == 'found' and r['media']['width'] == 1600, r
+        assert pathlib.Path(r['media']['file']).read_bytes() == files['/img/a.jpg'], 'the delivered file is the original, byte for byte'
+        assert r['search']['image']['unresponsive_engines'] == ['brave.images']
+        assert {x['cand_id'] for x in r['rejected']} >= {ids['Upscaled'], ids['Tiny'], ids['Other picture'], ids['A den again']}
+    finally:
+        srv.shutdown()
+
+
+# ------------------------------------------------------------------ video lane, end to end, with stand-in tools
+def test_video_lane_end_to_end():
+    """Every video script in order, with tests/fakes standing in for yt-dlp, ffmpeg and ffprobe.
+    This checks the plumbing (arguments, state, gates); it says nothing about the real tools."""
+    try:
+        import yaml
+        from PIL import Image
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    import http.server
+    import io
+    import threading
+    close_active()
+    sprite = io.BytesIO()
+    Image.new('RGB', (960, 540), (40, 120, 200)).save(sprite, 'JPEG')
+    vtt_text = ('WEBVTT\n\n00:02:05.000 --> 00:02:08.000\nthis cassette deck was the showroom star\n\n'
+                '00:08:00.000 --> 00:08:03.000\nthanks for watching\n')
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            path = self.path.split('?')[0]
+            if path == '/search':
+                body = json.dumps({'results': [
+                    {'engine': 'google videos', 'url': 'https://www.youtube.com/watch?v=BLOCKEDVID1', 'title': 'stereo', 'length': '4:00'},
+                    {'engine': 'youtube', 'url': 'https://www.youtube.com/watch?v=GOODVIDEO01', 'author': 'Archive Films',
+                     'title': '1983 hi-fi showroom tour cassette deck stereo', 'length': '10:00'},
+                    {'engine': 'youtube', 'url': 'https://www.youtube.com/watch?v=SHORTVIDEO1', 'title': 'blink', 'length': '0:03'}],
+                    'unresponsive_engines': []}).encode()
+                ctype = 'application/json'
+            elif path.startswith('/sb/'):
+                body, ctype = sprite.getvalue(), 'image/jpeg'
+            elif path == '/subs.vtt':
+                body, ctype = vtt_text.encode(), 'text/vtt'
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f'http://127.0.0.1:{srv.server_address[1]}'
+        st_dir, fakes, log = TMP / 'state_video', ROOT / 'tests' / 'fakes', TMP / 'fake_calls.log'
+        st_dir.mkdir()
+        (st_dir / 'config.local.yml').write_text(yaml.safe_dump({
+            'searxng': {'url': base}, 'ytdlp': {'pace_s': 0},
+            'tools': {'ytdlp': [sys.executable, str(fakes / 'fake_ytdlp.py')],
+                      'ffmpeg': [sys.executable, str(fakes / 'fake_ff.py'), 'ffmpeg'],
+                      'ffprobe': [sys.executable, str(fakes / 'fake_ff.py'), 'ffprobe']}}), encoding='utf-8')
+        env = dict(os.environ, SMF_STATE=str(st_dir), SMF_OUT=str(TMP / 'out_video'), SMF_FAKE_BASE=base, SMF_FAKE_LOG=str(log))
+        sid = 'vid_s01'
+        assert cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid, allowed_sources=['youtube_real'])), env=env)[1]['lanes'] == ['video']
+
+        rc, j = cli('search.py', '--lane', 'video', env=env)
+        assert rc == 0 and j['new_candidates'] == 2 and j['dropped'] == {'duplicate': 2, 'too_short': 2}, j   # two queries, same answer
+        good, bad = j['candidates'][0]['id'], j['candidates'][1]['id']
+        assert j['candidates'][0]['title'].startswith('1983 hi-fi'), 'the title that shares words with the shot is read first'
+
+        rc, j = cli('video_meta.py', env=env)                       # no --cand: the first of the reading order
+        v = j['videos'][0]
+        assert rc == 0 and v['id'] == good and v['rejected'] is None and v['max_height'] == 1080, j
+        assert v['coarse'] == {'mode': 'storyboard', 'step_s': 5.0} and v['subtitles'] == 'manual' and v['upload_date'] == '2019-03-04'
+
+        rc, j = cli('video_subs.py', '--cand', good, '--terms', 'cassette deck,turntable', env=env)
+        assert rc == 0 and j['cues'] == 2 and j['spans'] == [{'a': 115.0, 'b': 135.0, 'label': '1:55-2:15'}], j
+
+        rc, j = cli('video_coarse.py', '--cand', good, env=env)
+        assert rc == 0 and j['mode'] == 'storyboard' and j['step_s'] == 5.0 and len(j['sheets']) == 6 and not j['sparse'], j
+        assert Image.open(j['sheets'][0]).size == (1600, 4 * 202)
+        rc, j = cli('video_coarse.py', '--cand', good, '--spans', '100-200', env=env)
+        assert rc == 0 and len(j['sheets']) == 2, j                 # 21 cells
+
+        rc, j = cli('video_fine.py', '--cand', good, env=env)
+        assert rc == 1 and j['error'] == 'no_windows'
+        rc, j = cli('shot.py', 'judge', '--cand', good, '--stage', 'coarse', '--windows', '120-140', env=env)
+        assert rc == 0 and j['next'] == f'video_fine.py --cand {good} --window 120.0-140.0', j
+        rc, j = cli('video_fine.py', '--cand', good, env=env)
+        sec = j['sections'][0]
+        assert rc == 0 and (sec['t0'], sec['t1'], sec['cuts']) == (117.0, 143.0, [132.5]), j
+        assert sec['takes'] == [[117.0, 132.5, 15.5], [132.5, 143.0, 10.5]] and pathlib.Path(sec['sheets'][0]).exists()
+
+        final = ['--stage', 'final', '--nf', .9, '--fi', .85, '--eq', .8, '--tf', .9, '--usable-as', 'representative',
+                 '--source-kind', 'original', '--ai-imagery', 'no', '--obs', 'showroom shelf of cassette decks']
+        rc, j = cli('video_clip.py', '--cand', good, env=env)
+        assert rc == 1 and j['error'] == 'not_accepted'
+        assert cli('shot.py', 'judge', '--cand', good, '--in', 126, '--out', 135, *final, env=env)[1]['error'] == 'cut_inside_take'
+        rc, j = cli('shot.py', 'judge', '--cand', good, '--in', 120, '--out', 127, *final, env=env)
+        assert rc == 0 and j['verdict']['accepted'] and j['verdict']['usable_s'] == 7.0, j
+        rc, j = cli('video_clip.py', '--cand', good, env=env)
+        assert rc == 0 and j['height'] == 1080 and j['stop_lane'] is True and j['fallback'] is None, j
+
+        rc, j = cli('video_meta.py', '--cand', bad, env=env)
+        assert rc == 0 and j['videos'][0]['error'] == 'source_blocked' and j['youtube_blocked'] is True, j
+        assert C.read_json(st_dir / 'yt_block.json')['until'] > time.time(), 'a bot check starts the cooldown'
+
+        r = cli('shot.py', 'finish', env=env)[1]['result']
+        assert r['status'] == 'video' and r['lanes'] == {'video': 'found', 'image': 'not_allowed'}, r
+        m = r['media']
+        assert m['key'] == 'yt:GOODVIDEO01@120.0-127.0' and m['uploader'] == 'Archive Films' and m['source_kind'] == 'original', m
+        assert pathlib.Path(m['file']).name == 'clip.mp4' and pathlib.Path(m['file']).stat().st_size == 20000
+        assert any(x['cand_id'] == bad and x['reason'] == 'YOUTUBE_BLOCKED' for x in r['rejected'])
+
+        calls = [json.loads(ln) for ln in log.read_text(encoding='utf-8').splitlines()]
+        dl = [c for c in calls if '--download-sections' in c]
+        assert [c[c.index('--download-sections') + 1] for c in dl] == ['*117.00-143.00', '*120.00-127.00'], dl
+        assert all('--force-keyframes-at-cuts' in c for c in dl)
+        assert 'height<=480' in dl[0][dl[0].index('-f') + 1] and 'height<=1080' in dl[1][dl[1].index('-f') + 1]
+        assert sum(1 for c in calls if '-J' in c) == 2, 'metadata is fetched once per video, then read from the cache'
+    finally:
+        srv.shutdown()
+
+
+def main():
+    only = sys.argv[sys.argv.index('-k') + 1] if '-k' in sys.argv else ''
+    tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith('test_') and callable(f) and only in n]
+    failed = 0
+    for name, fn in tests:
+        t0 = time.monotonic()
+        try:
+            note = fn()
+            print(f'{"SKIP" if note else "PASS"}  {name}  ({time.monotonic() - t0:.1f}s)' + (f'  {note}' if note else ''))
+        except Exception:  # noqa: BLE001
+            failed += 1
+            print(f'FAIL  {name}')
+            traceback.print_exc()
+    shutil.rmtree(TMP, ignore_errors=True)
+    print(f'\n{len(tests) - failed}/{len(tests)} passed')
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == '__main__':
+    main()

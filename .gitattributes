@@ -1,0 +1,5 @@
+# Shell and Python files run on Linux: keep LF endings whatever machine commits them.
+* text=auto eol=lf
+*.jpg binary
+*.png binary
+*.mp4 binary

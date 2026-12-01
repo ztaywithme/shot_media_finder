@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""video_meta.py: read a video's metadata (no download) and apply the gates that need nothing else.
+
+  video_meta.py --cand v01 v02        (no --cand: the next unread video of the search order)
+
+Prints, per video: title, uploader, upload date, duration, description, chapters, best height, subtitles, and how
+the coarse scan will work (storyboard / download / spans needed). A video that is live, shorter than the shot or
+below the minimum height is rejected here.
+"""
+from __future__ import annotations
+
+import argparse
+import pathlib
+import re
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from smflib import common as C          # noqa: E402
+from smflib import shotstate as SS      # noqa: E402
+from smflib import storyboard as SB     # noqa: E402
+from smflib import ytdlp as Y           # noqa: E402
+
+AI_HINT = re.compile(r'ai[- ]generated|generated (?:with|by|using) ai|ai[- ]assisted|made with ai|ai imagery|ai images|'
+                     r'midjourney|stable diffusion|dall[- ]?e', re.I)
+
+
+def profile(j, cfg):
+    v = cfg['video']
+    dur = float(j.get('duration') or 0)
+    sb = SB.pick(j.get('formats'), v['coarse_max_step_s'])
+    sparse = None if sb else SB.pick(j.get('formats'), None)
+    if sb:
+        coarse = {'mode': 'storyboard', 'step_s': round(SB.step_of(sb), 1)}
+    elif sparse:
+        coarse = {'mode': 'storyboard_sparse', 'step_s': round(SB.step_of(sparse), 1),
+                  'note': 'tiles are far apart; use --spans from chapters or subtitles'}
+    elif dur and dur <= v['coarse_download_max_s']:
+        coarse = {'mode': 'download'}
+    else:
+        coarse = {'mode': 'spans_needed', 'note': 'long video without storyboard: video_coarse.py needs --spans'}
+    _url, sub_kind = Y.sub_track(j)
+    up = str(j.get('upload_date') or '')
+    text = f"{j.get('title') or ''}\n{j.get('description') or ''}"
+    return {
+        'title': j.get('title'), 'uploader': j.get('channel') or j.get('uploader'),
+        'upload_date': f'{up[:4]}-{up[4:6]}-{up[6:8]}' if len(up) == 8 else None,
+        'release_year': j.get('release_year'), 'duration_s': dur or None, 'max_height': Y.max_height(j),
+        'description': (j.get('description') or '')[:700],
+        'chapters': [{'t': round(float(c.get('start_time') or 0)), 'title': str(c.get('title') or '')[:80]}
+                     for c in (j.get('chapters') or [])[:30]],
+        'tags': (j.get('tags') or [])[:12], 'subtitles': {'subtitles': 'manual', 'automatic_captions': 'auto'}.get(sub_kind, 'none'),
+        'coarse': coarse, 'ai_hint': bool(AI_HINT.search(text)),
+        'live': bool(j.get('is_live')) or j.get('live_status') in ('is_live', 'is_upcoming'),
+    }
+
+
+def gate(p, shot, cfg, channels):
+    v = cfg['video']
+    need = float(shot.get('dur') or shot.get('target_s') or 0)
+    if p['live']:
+        return 'LIVE_STREAM'
+    if p['duration_s'] and need and p['duration_s'] < need:
+        return f"VIDEO_TOO_SHORT:{p['duration_s']:.0f}s<{need:.1f}s"
+    if p['max_height'] and p['max_height'] < v['min_height']:
+        return f"VIDEO_RESOLUTION_TOO_LOW:{p['max_height']}p<{v['min_height']}p"
+    if str(p.get('uploader') or '').strip().lower() in channels:
+        return 'BLOCKLIST_CHANNEL'
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--shot-id')
+    ap.add_argument('--cand', nargs='*')
+    args = ap.parse_args()
+
+    s = SS.load(args.shot_id)
+    cfg, shot = s.cfg, s.d['shot']
+    with s.step('video_meta', SS.VIDEO) as st:
+        L = s.d['lanes'][SS.VIDEO]
+        ids = args.cand or [cid for cid in L.get('order') or [] if s.d['cands'][cid].get('state') == 'new'][:1]
+        if not ids:
+            s.emit({'ok': False, 'error': 'no_unread_video', 'hint': 'search.py --lane video (next round) or go to the image lane.'},
+                   SS.EXIT_ERROR)
+        read = len([c for c in s.cands(SS.VIDEO) if c.get('state') != 'new'])
+        channels = {str(x).strip().lower() for x in cfg['blocklist'].get('youtube_channels') or []}
+        out = []
+        for cid in ids:
+            c = s.cand(cid)
+            if st.left() < 6:
+                out.append({'id': cid, 'skipped': 'no time left in this step'})
+                continue
+            j, err, blocked = Y.info(c['url'], c['key'], st.left(2), cfg)
+            if j is None:
+                if blocked:
+                    c.update(state='source_blocked', reject_reason='YOUTUBE_BLOCKED')
+                    L['blocked'] = True
+                else:
+                    c.update(state='rejected', reject_reason=f'metadata_failed: {C.scrub(err or "")[:160]}')
+                out.append({'id': cid, 'error': 'source_blocked' if blocked else 'metadata_failed', 'detail': C.scrub(err or '')[:200]})
+                continue
+            p = profile(j, cfg)
+            c.update(title=p['title'] or c.get('title'), uploader=p['uploader'], upload_date=p['upload_date'],
+                     duration_s=p['duration_s'], max_height=p['max_height'], ai_hint=p['ai_hint'])
+            why = gate(p, shot, cfg, channels)
+            c.update(state='rejected', reject_reason=why) if why else c.update(state='meta')
+            p.update(id=cid, rejected=why)
+            del p['live']
+            out.append(p)
+        blocked_now = any(o.get('error') == 'source_blocked' for o in out)
+        st.note = f'{len(out)} read'
+        ok_ids = [o['id'] for o in out if not o.get('error') and not o.get('rejected') and not o.get('skipped')]
+        nxt = (f'video_subs.py --cand {ok_ids[0]} --terms "…" (when the subject is something people say aloud), '
+               f'then video_coarse.py --cand {ok_ids[0]}') if ok_ids else (
+            'YouTube is blocking this IP: read non-YouTube candidates, or go to the image lane' if blocked_now
+            else 'video_meta.py (next video) or search.py --lane video')
+        s.emit({'ok': True, 'videos': out, 'videos_read_so_far': read + len(ids),
+                'deep_read_max': cfg['video']['deep_read_max'], 'youtube_blocked': blocked_now or None, 'next': nxt})
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""video_clip.py: fetch the accepted take as the final clip.
+
+  video_clip.py --cand v01
+
+Needs an accepted --stage final verdict. Downloads exactly [in, out] at the best height up to video.clip_max_height,
+video only, as mp4. When that download fails, the clip is cut from the section already on disk (lower resolution;
+reported as `fallback`). The candidate becomes `ready` only when the file exists and passes the height gate.
+"""
+from __future__ import annotations
+
+import argparse
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from smflib import common as C          # noqa: E402
+from smflib import ff                   # noqa: E402
+from smflib import shotstate as SS      # noqa: E402
+from smflib import ytdlp as Y           # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--shot-id')
+    ap.add_argument('--cand', required=True)
+    args = ap.parse_args()
+
+    s = SS.load(args.shot_id)
+    cfg = s.cfg
+    v = cfg['video']
+    with s.step('video_clip', SS.VIDEO) as st:
+        c = s.cand(args.cand)
+        vd = c.get('verdict') or {}
+        if c.get('state') == 'ready':
+            s.emit({'ok': True, 'cand': c['cand_id'], 'file': c.get('file'), 'already': True, 'stop_lane': s.should_stop(SS.VIDEO),
+                    'next': 'shot.py finish'})
+        if c.get('state') != 'accepted' or vd.get('in_s') is None:
+            s.emit({'ok': False, 'error': 'not_accepted',
+                    'hint': 'Only a candidate with an accepted --stage final verdict gets a clip.'}, SS.EXIT_ERROR)
+        a, b = float(vd['in_s']), float(vd['out_s'])
+        out = s.sub('video') / f"{c['cand_id']}_clip.mp4"
+        out.unlink(missing_ok=True)
+        L = s.d['lanes'][SS.VIDEO]
+        path, err, blocked = Y.section(c['url'], a, b, v['clip_max_height'], out, st.left(12), cfg)
+        fallback = None
+        if not path:
+            if blocked:
+                L['blocked'] = True
+            sec = next((f for f in c.get('fine') or [] if f['t0'] - 0.05 <= a and b <= f['t1'] + 0.05 and ff.ok_file(f.get('file'))), None)
+            if sec and st.left() > 5:
+                path = ff.cut(sec['file'], a - sec['t0'], b - sec['t0'], out, st.left(2))
+                fallback = f"cut from the {v['fine_height']}p section"
+        if not path:
+            st.note = 'clip failed'
+            s.emit({'ok': False, 'error': 'clip_failed', 'detail': C.scrub(err or '')[:200],
+                    'hint': 'Run video_clip.py again if time allows, or use another candidate.'}, SS.EXIT_ERROR)
+        pr = ff.probe(path, min(15, st.left(1)))
+        h = pr.get('h')
+        if h and h < int(v['min_height']):
+            c.update(state='rejected', reject_reason=f"VIDEO_RESOLUTION_TOO_LOW:{h}p<{v['min_height']}p")
+            st.note = 'clip too small'
+            s.emit({'ok': False, 'error': 'clip_rejected', 'reason': c['reject_reason']}, SS.EXIT_ERROR)
+        if h and h < int(v['soft_height']) and (c.get('max_height') or 0) >= int(v['soft_height']):
+            # the verdict was scored on the source's best height; the file on disk is smaller
+            pen = float(v['lowres_penalty']) * (v['soft_height'] - h) / max(1, v['soft_height'] - v['min_height'])
+            vd['score'] = round(float(vd.get('score') or 0) - pen, 3)
+            vd['soft_issues'] = list(dict.fromkeys((vd.get('soft_issues') or []) + ['LOW_RESOLUTION_CLIP']))
+        c.update(file=path, width=pr.get('w'), height=h, clip_s=pr.get('dur'), clip_fallback=fallback, state='ready')
+        stop = s.should_stop(SS.VIDEO)
+        st.note = 'clip ready'
+        s.emit({'ok': True, 'cand': c['cand_id'], 'file': path, 'width': pr.get('w'), 'height': h, 'clip_s': pr.get('dur'),
+                'in_s': a, 'out_s': b, 'fallback': fallback, 'score': vd.get('score'), 'stop_lane': stop,
+                'next': 'shot.py finish' if stop else 'shot.py finish, or read one more candidate if time is left'})
+
+
+if __name__ == '__main__':
+    main()

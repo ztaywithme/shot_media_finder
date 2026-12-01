@@ -1,0 +1,31 @@
+# Sources that are never used. Applied to every search result before anything is downloaded.
+
+# Host suffixes ("example.com" also blocks "cdn.example.com"). Checked against the media URL and the page URL.
+domains:
+  # stock agencies: previews carry a watermark
+  - shutterstock.com
+  - gettyimages.com
+  - istockphoto.com
+  - alamy.com
+  - dreamstime.com
+  - depositphotos.com
+  - 123rf.com
+  - stock.adobe.com
+  - pond5.com
+  - storyblocks.com
+  - videohive.net
+  - bigstockphoto.com
+  - agefotostock.com
+  # AI picture sites
+  - lexica.art
+  - civitai.com
+  - midjourney.com
+  - openart.ai
+  - nightcafe.studio
+  - craiyon.com
+
+# YouTube channel / uploader names, compared case-insensitively (whole name).
+youtube_channels: []
+
+# A result whose title contains one of these (case-insensitive) is dropped.
+title_keywords: []

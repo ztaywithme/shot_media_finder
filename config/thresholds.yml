@@ -1,0 +1,107 @@
+# Scoring, quality gates and time limits. Scripts read this file on every call.
+# Machine-specific overrides go in ~/workspace/shotfinder-state/config.local.yml (same keys, merged on top).
+
+scoring:
+  weights:
+    narrative_fidelity: 0.35
+    factual_integrity: 0.30
+    editorial_quality: 0.20
+    technical_feasibility: 0.15
+  # Minimum scores per truth_class of the shot. A hard code always rejects, whatever the scores.
+  accept:
+    evidence: {factual_integrity: 0.85, narrative_fidelity: 0.70}
+    representative: {factual_integrity: 0.70, narrative_fidelity: 0.65}
+    illustrative: {narrative_fidelity: 0.60}
+    symbolic: {narrative_fidelity: 0.60}
+  soft_penalty:
+    WATERMARK: 0.12
+    BURNED_IN_TEXT: 0.08
+    LOW_RESOLUTION: 0.05
+    LITERAL_KEYWORD: 0.15
+  compilation_penalty: 0.12        # recent explainer / nostalgia video that re-uses other people's pictures
+  ai_imagery_penalty: 0.20         # only for illustrative / symbolic shots; evidence / representative are rejected
+  off_intent_explanation_penalty: 0.12
+  early_stop_score: 0.80           # a lane stops as soon as a ready candidate reaches this total
+
+video:
+  min_height: 360                  # best rendition below this: rejected
+  soft_height: 720                 # below this: score penalty, scaled down to min_height
+  lowres_penalty: 0.08
+  min_usable_s: 2.5                # a take shorter than min(shot dur, this) is rejected
+  max_duration_s: 7200             # longer videos are dropped at search time
+  coarse_max_step_s: 6             # a storyboard is used only when its tiles are at most this far apart
+  coarse_max_cells: 160            # 8 sheets of 5x4 (a 13-minute video at 5 s per cell)
+  coarse_sheet_cols: 5
+  coarse_sheet_rows: 4
+  coarse_download_max_s: 1200      # no usable storyboard: the whole video is read only up to this duration
+  span_max_s: 120                  # one --spans entry
+  window_max_s: 45                 # one fine window
+  window_pad_s: 3
+  max_windows: 3
+  fine_height: 480
+  fine_max_frames: 36
+  scene_cut_threshold: 0.35
+  clip_max_height: 1080
+  clip_max_s: 30
+  full_download_max_s: 1800        # range download failed: whole video is fetched only up to this duration
+
+image:
+  min_short: 400                   # native short side
+  doc_min_short: 800               # documents: 800 x 1200
+  doc_min_long: 1200
+  eff_min: 360                     # effective (real detail) short side below this: rejected
+  eff_soft: 720                    # below this: score penalty
+  eff_penalty: 0.08
+  eff_keep: 0.85
+  max_bytes: 25000000
+  thumb_dup_hamming: 4             # thumbnails closer than this are the same picture
+  same_image_hamming: 12           # a full image further than this from its thumbnail is another picture
+
+time:
+  limits_s:
+    standard: {image: 180, video: 300, both: 480}
+    hero: {image: 300, video: 420, both: 720}
+  video_cap_s: {standard: 300, hero: 420}   # shots with both lanes: the video lane stops here
+  finalize_reserve_s: 20
+  max_gap_s: 120                   # a pause between two commands counts at most this much (VM restarts do not eat the limit)
+  active_stale_s: 900              # an active shot with no command for this long no longer blocks another shot
+  # Estimated cost of one step. A step is not started when less time than this is left.
+  # `doctor.py full` writes measured values to <state>/measured.json; those win over these guesses.
+  step_cost_s:
+    search: 20
+    video_meta: 15
+    video_subs: 10
+    video_coarse: 40
+    video_fine: 60
+    video_clip: 30
+    image_thumbs: 30
+    image_full: 25
+  # Hard cap of one step. Every child process is killed at min(this, time left).
+  step_timeout_s:
+    search: 45
+    video_meta: 40
+    video_subs: 25
+    video_coarse: 90
+    video_fine: 120
+    video_clip: 75
+    image_thumbs: 45
+    image_full: 60
+
+# Commands of the external tools, as argument lists. Override in config.local.yml when a tool is not on PATH,
+# for example ffmpeg: ["/home/me/workspace/bin/ffmpeg"].
+tools:
+  ffmpeg: [ffmpeg]
+  ffprobe: [ffprobe]
+  ytdlp: []                        # empty = the yt_dlp module of the Python that runs the scripts
+
+ytdlp:
+  js_runtime: node                 # passed as --js-runtimes; empty string = omit the flag
+  pace_s: 6                        # minimum gap between two YouTube extractions
+  block_cooldown_s: 300            # after a bot check / HTTP 429 YouTube is skipped for this long
+  socket_timeout_s: 20
+  proxy_tries: 2
+
+doctor:
+  test_video_url: "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+  test_image_query: "Howard Johnson restaurant 1965"
+  test_video_query: "1960s diner interior footage"

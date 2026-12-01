@@ -1,0 +1,122 @@
+# SearXNG instance, engine on/off lists and the engine groups used per search round.
+# Engine names are the exact `name` values of the SearXNG registry.
+
+searxng:
+  url: "http://127.0.0.1:8888"
+  dir: "~/workspace/searxng-test"      # holds settings.yml, venv/, searxng-src/, start.sh
+  request_timeout_s: 20
+  cache_ttl_s: 86400                   # the same query is not sent twice within this time
+  engine_timeouts:
+    "brave.images": 10
+    "google cse images": 15
+  images_on:
+    - artic
+    - bing images
+    - brave.images
+    - duckduckgo images
+    - flickr
+    - google cse images
+    - google images
+    - ipernity
+    - openverse
+    - pinterest
+    - public domain image archive
+    - wikicommons.images
+    - yandex images
+  images_off:
+    - artstation
+    - baidu images
+    - devicons
+    - findfiles images
+    - findthatmeme
+    - flaticon
+    - frinkiac
+    - giphy
+    - iconify
+    - imgur
+    - lucide
+    - material icons
+    - naver images
+    - privacywall images
+    - quark images
+    - qwant images
+    - resulthunter images
+    - selfhst icons
+    - sogou images
+    - tusksearch images
+    - uxwing
+    - vuhuv images
+    - yacy images
+  videos_on:
+    - bing videos
+    - brave.videos
+    - dailymotion
+    - duckduckgo videos
+    - google videos
+    - vimeo
+    - wikicommons.videos
+    - youtube
+  videos_off:
+    - 360search videos
+    - acfun
+    - bilibili
+    - bitchute
+    - findfiles videos
+    - fireball videos
+    - google play movies
+    - ina
+    - iqiyi
+    - media.ccc.de
+    - mediathekviewweb
+    - naver videos
+    - niconico
+    - odysee
+    - peertube
+    - pixabay videos
+    - privacywall videos
+    - qwant videos
+    - rumble
+    - sepiasearch
+    - sogou videos
+    - tusksearch videos
+    - vuhuv videos
+
+video:
+  per_engine: 8                        # results kept per engine
+  deep_read_max: 6                     # videos read in depth per shot
+  queries_per_round: 3
+  rounds:
+    - engines: [youtube, google videos, bing videos, brave.videos, duckduckgo videos]
+    - engines: [vimeo, dailymotion, wikicommons.videos]
+      api: [archive_org]
+  # Results on other hosts are dropped: yt-dlp support and footage quality are unknown there.
+  allowed_hosts:
+    - youtube.com
+    - youtu.be
+    - vimeo.com
+    - dailymotion.com
+    - archive.org
+    - commons.wikimedia.org
+    - upload.wikimedia.org
+
+image:
+  per_engine: 15
+  queries_per_round: 3
+  read_max: {standard: 24, hero: 36}   # thumbnails laid out per round
+  confirm_top: 6                       # originals downloaded per call
+  groups:
+    web:
+      engines: [google images, bing images, duckduckgo images, brave.images, google cse images]
+    archive:
+      engines: [wikicommons.images, flickr, openverse, public domain image archive, artic]
+      api: [archive_org]
+    backup:
+      engines: [yandex images, pinterest, ipernity]
+  order_default: [web, archive, backup]
+  order_archive_first: [archive, web, backup]
+  archive_first_sources: [archive_scan, commons]
+
+# allowed_sources of the plan -> which lane may run
+lanes:
+  video: [youtube_real, stock_video]
+  image: [archive_scan, press_photo, product_photo, stock_photo, commons]

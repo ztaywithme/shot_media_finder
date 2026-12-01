@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+"""shot.py: open a shot, keep its clock, record the judge's verdicts, write the result.
+
+  shot.py begin  --shot FILE|-            one shot (plan fields), or {"shot":…, "unit_context":…, "exclude_media":[…], "time_limit_s":N}
+  shot.py begin  --plan PLAN --shot-id ID take the shot and its unit context from a whole plan
+  shot.py plan   --plan PLAN              list the shots of a plan (hero first) with their state
+  shot.py status                          clock, lanes, candidates
+  shot.py shortlist --lane image --keep i03,i07 [--reject i01:WRONG_SUBJECT,…]
+  shot.py judge  --cand v01 --stage coarse --windows 120-140,300-318 | --reject CODE
+  shot.py judge  --cand v01 --stage final --in 124 --out 131.5 --nf .8 --fi .8 --eq .7 --tf .8 --usable-as representative …
+  shot.py judge  --cand i03 --stage full  --nf .8 --fi .9 --eq .7 --tf .8 --usable-as evidence --crop169 yes …
+  shot.py finish                          pick, copy the media, write result.json
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import pathlib
+import shutil
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from smflib import common as C          # noqa: E402
+from smflib import scoring              # noqa: E402
+from smflib import shotstate as SS      # noqa: E402
+
+VIDEO_PENDING = ('meta', 'coarse', 'windowed', 'fine', 'accepted')
+IMAGE_PENDING = ('shortlisted', 'full')
+
+
+# ------------------------------------------------------------------ input
+def unit_context(unit):
+    intent = unit.get('intent') or {}
+    ctx = {'must_avoid': intent.get('must_avoid') or [], 'must_preserve': intent.get('must_preserve') or [],
+           'visual_idea': unit.get('visual_idea'), 'forbidden_literals': unit.get('forbidden_literals') or []}
+    return {k: v for k, v in ctx.items() if v}
+
+
+def plan_shots(plan):
+    for beat in plan.get('beats') or []:
+        for unit in beat.get('units') or []:
+            for shot in unit.get('shots') or []:
+                yield shot, unit
+
+
+def read_input(args):
+    if args.plan:
+        with open(args.plan, encoding='utf-8') as f:
+            plan = json.load(f)
+        for shot, unit in plan_shots(plan):
+            if shot.get('shot_id') == args.shot_id:
+                return shot, unit_context(unit), [], None
+        C.emit({'ok': False, 'error': 'shot_not_in_plan', 'shot_id': args.shot_id}, SS.EXIT_ERROR)
+    if not args.shot:
+        C.emit({'ok': False, 'error': 'no_input', 'hint': 'Give --shot FILE (or -) or --plan PLAN --shot-id ID.'}, SS.EXIT_ERROR)
+    raw = sys.stdin.read() if args.shot == '-' else pathlib.Path(args.shot).read_text(encoding='utf-8')
+    j = json.loads(raw)
+    if isinstance(j.get('shot'), dict):
+        return j['shot'], j.get('unit_context') or {}, j.get('exclude_media') or [], j.get('time_limit_s')
+    return j, {}, [], None
+
+
+def brief(d):
+    """What the judge must keep in mind for this shot, without the plan's bookkeeping fields."""
+    s, ctx = d['shot'], d.get('unit_context') or {}
+    subj, idn = s.get('subject') or {}, s.get('identity') or {}
+    ev = {k: {kk: v.get(kk) for kk in ('level', 'range') if v.get(kk)} for k, v in (s.get('evidence_contract') or {}).items()
+          if isinstance(v, dict) and (v.get('level') or v.get('range'))}
+    b = {'narration': s.get('narration'), 'line_meaning': s.get('line_meaning'), 'shot_idea': s.get('shot_idea'),
+         'subject': subj.get('entity'), 'entity_type': subj.get('entity_type'), 'exact_required': subj.get('exact_required'),
+         'era': subj.get('era') or idn.get('era'), 'truth_class': s.get('truth_class') or 'representative',
+         'narrative_function': s.get('narrative_function'), 'dur_s': s.get('dur') or s.get('target_s'),
+         'framing': s.get('framing'), 'motion_intent': s.get('motion_intent'),
+         'hard_constraints': s.get('hard_constraints'), 'must_not': idn.get('must_not'),
+         'must_show': s.get('must_show') or idn.get('must_show'), 'forbidden_literals': s.get('forbidden_literals'),
+         'unit_must_avoid': ctx.get('must_avoid'), 'unit_must_preserve': ctx.get('must_preserve'),
+         'soft_prefs': s.get('soft_prefs'), 'search_hints': s.get('search_hints'), 'evidence_contract': ev or None}
+    return {k: v for k, v in b.items() if v not in (None, [], {}, '')}
+
+
+def write_result(sid, result):
+    C.write_json(SS.shot_dir(sid) / 'result.json', result)
+    C.write_json(C.out_dir() / C.safe_name(sid) / 'result.json', result)
+
+
+def skill_commit():
+    try:
+        return (C.state_dir() / 'installed_commit').read_text(encoding='utf-8').strip() or None
+    except OSError:
+        return None
+
+
+# ------------------------------------------------------------------ begin
+def cmd_begin(args):
+    cfg = C.config()
+    shot, ctx, exclude, limit_in = read_input(args)
+    sid = shot.get('shot_id')
+    if not sid:
+        C.emit({'ok': False, 'error': 'shot_without_id'}, SS.EXIT_ERROR)
+    sdir = SS.shot_dir(sid)
+    old = C.read_json(sdir / 'state.json')
+    if old and args.force:
+        shutil.rmtree(sdir, ignore_errors=True)
+        SS.clear_active(sid)
+        old = None
+    if old and old.get('status') == 'done':
+        C.emit({'ok': True, 'shot_id': sid, 'cached': True, 'result': old.get('result'),
+                'hint': 'This shot was finished before. Use begin --force to search again.'})
+    other = SS.active_is_fresh(cfg)
+    if other and other.get('shot_id') != sid:
+        C.emit({'ok': False, 'error': 'busy', 'active_shot': other.get('shot_id'),
+                'hint': 'Another shot is being worked on. Finish it (shot.py finish) before starting this one.'}, SS.EXIT_BUSY)
+    if old:
+        s = SS.Shot(sid, old)
+        s.tick()
+        SS.set_active(sid)
+        s.emit({'ok': True, 'resumed': True, 'brief': brief(old), 'lanes': old['lanes_allowed'],
+                'candidates': summary(s), 'hint': 'Continue from the candidates above; finished steps are cached.'})
+    lanes = SS.lanes_for(shot, cfg)
+    if not lanes:
+        result = {'shot_id': sid, 'status': 'skipped', 'reason': 'no_searchable_source',
+                  'allowed_sources': shot.get('allowed_sources') or [], 'media': None, 'alternates': [],
+                  'lanes': {'video': 'not_allowed', 'image': 'not_allowed'}, 'skill_commit': skill_commit(),
+                  'finished_at': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')}
+        d = SS.new_state(shot, ctx, exclude, [], 0, 0)
+        d.update(status='done', result=result)
+        C.write_json(sdir / 'state.json', d)
+        write_result(sid, result)
+        C.emit({'ok': True, 'shot_id': sid, 'result': result})
+    limit, cap = SS.limits_for('hero' if shot.get('tier') == 'hero' else 'standard', lanes, cfg,
+                               args.time_limit or limit_in)
+    d = SS.new_state(shot, ctx, list(exclude) + list(args.exclude or []), lanes, limit, cap)
+    s = SS.Shot(sid, d)
+    SS.set_active(sid)
+    first = lanes[0]
+    s.emit({'ok': True, 'resumed': False, 'brief': brief(d), 'lanes': lanes, 'tier': d['tier'],
+            'next': f'search.py --lane {first}'})
+
+
+# ------------------------------------------------------------------ status / plan
+def summary(s):
+    out = []
+    for c in s.d['cands'].values():
+        v = c.get('verdict') or {}
+        row = {'id': c['cand_id'], 'state': c.get('state'), 'title': (c.get('title') or '')[:70], 'host': c.get('host')}
+        if v:
+            row.update(score=v.get('score'), accepted=v.get('accepted'), reject_reason=v.get('reject_reason'))
+        elif c.get('reject_reason'):
+            row['reject_reason'] = c['reject_reason']
+        out.append(row)
+    return out
+
+
+def cmd_status(args):
+    s = SS.load(args.shot_id)
+    run = s.d.get('running')
+    s.emit({'ok': True, 'status': s.d['status'], 'brief': brief(s.d) if args.brief else None,
+            'lanes': {k: {kk: v[kk] for kk in ('rounds_done', 'rounds_total', 'blocked', 'no_time')}
+                      for k, v in s.d['lanes'].items()},
+            'running': {k: run.get(k) for k in ('step', 'lane', 'started')} if run else None,
+            'ready': [c['cand_id'] for c in s.ready()], 'candidates': summary(s)})
+
+
+def cmd_plan(args):
+    cfg = C.config()
+    with open(args.plan, encoding='utf-8') as f:
+        plan = json.load(f)
+    rows = []
+    for shot, _unit in plan_shots(plan):
+        sid = shot.get('shot_id')
+        lanes = SS.lanes_for(shot, cfg)
+        st = C.read_json(SS.shot_dir(sid) / 'state.json') if (C.state_dir() / 'shots' / C.safe_name(sid)).exists() else None
+        res = (st or {}).get('result') or {}
+        rows.append({'shot_id': sid, 'tier': 'hero' if shot.get('tier') == 'hero' else 'standard', 'lanes': lanes,
+                     'state': (st or {}).get('status') or 'pending', 'result': res.get('status')})
+    rows.sort(key=lambda r: (r['state'] == 'done', r['tier'] != 'hero'))
+    todo = [r for r in rows if r['state'] != 'done']
+    C.emit({'ok': True, 'total': len(rows), 'done': len(rows) - len(todo), 'todo': len(todo),
+            'next': todo[0]['shot_id'] if todo else None, 'shots': rows if args.all else todo[:40]})
+
+
+# ------------------------------------------------------------------ shortlist
+def cmd_shortlist(args):
+    s = SS.load(args.shot_id)
+    keep = [x.strip() for x in (args.keep or '').split(',') if x.strip()]
+    rejects = {}
+    for item in (args.reject or '').split(','):
+        if item.strip():
+            cid, _, code = item.strip().partition(':')
+            rejects[cid.strip()] = (code.strip() or 'WRONG_SUBJECT').upper()
+    if args.lane == SS.VIDEO:
+        for cid in keep:
+            s.cand(cid)
+        s.d['lanes'][SS.VIDEO]['order'] = keep
+        for cid, code in rejects.items():
+            c = s.cand(cid)
+            c.update(state='rejected', reject_reason=f'judge:{code}')
+        s.emit({'ok': True, 'order': keep, 'next': f'video_meta.py --cand {" ".join(keep[:2])}' if keep else None})
+    top = int(s.cfg['image']['confirm_top'])
+    done = []
+    for rank, cid in enumerate(keep):
+        c = s.cand(cid)
+        if c.get('state') in ('blocked', 'rejected', 'ready'):
+            continue
+        c.update(state='shortlisted', rank=rank)
+        done.append(cid)
+    for cid, code in rejects.items():
+        c = s.cand(cid)
+        if c.get('state') not in ('ready', 'blocked'):
+            c.update(state='rejected', reject_reason=f'judge:{code}')
+    for c in s.cands(SS.IMAGE, 'thumbed'):
+        c['state'] = 'reserve'
+    s.emit({'ok': True, 'shortlisted': done, 'reserve': [c['cand_id'] for c in s.cands(SS.IMAGE, 'reserve')],
+            'next': f'image_full.py --cand {" ".join(done[:top])}' if done else 'search.py --lane image'})
+
+
+# ------------------------------------------------------------------ judge
+def parse_t(x):
+    """'83.5' or '1:23.5' or '1:02:03' → seconds."""
+    x = str(x).strip()
+    sec = 0.0
+    for part in x.split(':'):
+        sec = sec * 60 + float(part)
+    return sec
+
+
+def parse_windows(text):
+    out = []
+    for item in str(text or '').split(','):
+        item = item.strip()
+        if not item:
+            continue
+        a, sep, b = item.partition('-')
+        if not sep:
+            raise ValueError(f'window "{item}" is not a-b')
+        a, b = parse_t(a), parse_t(b)
+        if b > a:
+            out.append([round(a, 2), round(b, 2)])
+    return out
+
+
+def yes(v):
+    return None if v is None else str(v).strip().lower() in ('yes', 'y', 'true', '1')
+
+
+def judge_input(args):
+    return {'scores': {'narrative_fidelity': args.nf, 'factual_integrity': args.fi, 'editorial_quality': args.eq,
+                       'technical_feasibility': args.tf},
+            'usable_as': args.usable_as, 'hard': args.hard, 'soft': args.soft, 'observation': args.obs,
+            'source_kind': args.source_kind, 'ai_imagery': yes(args.ai_imagery), 'crop169': yes(args.crop169),
+            'text_readable': yes(args.text_readable)}
+
+
+def cmd_judge(args):
+    s = SS.load(args.shot_id)
+    c = s.cand(args.cand)
+    cfg, shot = s.cfg, s.d['shot']
+    if c.get('state') == 'blocked':
+        s.emit({'ok': False, 'error': 'candidate_blocked', 'reason': c.get('reject_reason'),
+                'hint': 'This file failed a measured quality gate. It cannot be used for this shot.'}, SS.EXIT_ERROR)
+
+    if args.stage == 'coarse':
+        if c['lane'] != SS.VIDEO:
+            s.emit({'ok': False, 'error': 'wrong_stage', 'hint': 'coarse is a video stage; images use --stage full.'}, SS.EXIT_ERROR)
+        if args.reject:
+            c.update(state='rejected', reject_reason='judge:' + ','.join(scoring.codes(args.reject)), observation=args.obs)
+            s.emit({'ok': True, 'cand': c['cand_id'], 'state': 'rejected', 'next': 'next candidate (video_meta.py) or shot.py status'})
+        try:
+            wins = parse_windows(args.windows)
+        except ValueError as e:
+            s.emit({'ok': False, 'error': 'bad_windows', 'detail': str(e)}, SS.EXIT_ERROR)
+        if not wins:
+            s.emit({'ok': False, 'error': 'no_windows', 'hint': 'Give --windows a-b[,c-d] in source seconds, or --reject CODE.'}, SS.EXIT_ERROR)
+        v, dur = cfg['video'], float(c.get('duration_s') or 0)
+        clean = []
+        for a, b in wins[:int(v['max_windows'])]:
+            b = min(b, a + float(v['window_max_s']))
+            if dur:
+                a, b = min(a, max(0.0, dur - 1)), min(b, dur)
+            if b - a >= 1:
+                clean.append([round(a, 2), round(b, 2)])
+        c.update(windows=clean, state='windowed', coarse_observation=args.obs)
+        s.emit({'ok': True, 'cand': c['cand_id'], 'windows': clean,
+                'next': 'video_fine.py --cand ' + c['cand_id'] + ''.join(f' --window {a}-{b}' for a, b in clean)})
+
+    j = judge_input(args)
+    if args.stage == 'final':
+        if c['lane'] != SS.VIDEO:
+            s.emit({'ok': False, 'error': 'wrong_stage', 'hint': 'final is a video stage; images use --stage full.'}, SS.EXIT_ERROR)
+        fine = c.get('fine') or []
+        if not fine:
+            s.emit({'ok': False, 'error': 'no_fine_frames', 'hint': f'Run video_fine.py --cand {c["cand_id"]} first.'}, SS.EXIT_ERROR)
+        hard_only = bool(scoring.codes(args.hard)) and args.t_in is None
+        if not hard_only:
+            if args.t_in is None or args.t_out is None:
+                s.emit({'ok': False, 'error': 'no_in_out', 'hint': 'Give --in and --out (source seconds) of the take.'}, SS.EXIT_ERROR)
+            a, b = parse_t(args.t_in), parse_t(args.t_out)
+            sec = next((f for f in fine if f['t0'] - 0.05 <= a and b <= f['t1'] + 0.05), None)
+            if not sec or b <= a:
+                s.emit({'ok': False, 'error': 'in_out_outside_fine_sections',
+                        'sections': [[f['t0'], f['t1']] for f in fine],
+                        'hint': 'The take must lie inside one section you looked at.'}, SS.EXIT_ERROR)
+            inside = [t for t in sec.get('cuts') or [] if a + 0.2 < t < b - 0.2]
+            if inside and not args.allow_cut:
+                s.emit({'ok': False, 'error': 'cut_inside_take', 'cuts': inside, 'takes': sec.get('takes'),
+                        'hint': 'Choose --in/--out inside one continuous take, or add --allow-cut when the cut is intended.'},
+                       SS.EXIT_ERROR)
+            b = min(b, a + float(cfg['video']['clip_max_s']))
+            j.update(in_s=round(a, 2), out_s=round(b, 2))
+        v = scoring.verdict(shot, c, j, cfg)
+        c.update(verdict=v, state='accepted' if v['accepted'] else 'rejected')
+        s.emit({'ok': True, 'cand': c['cand_id'], 'verdict': v,
+                'next': f'video_clip.py --cand {c["cand_id"]}' if v['accepted'] else 'next window or next candidate'})
+
+    # stage == 'full' (images)
+    if c['lane'] != SS.IMAGE:
+        s.emit({'ok': False, 'error': 'wrong_stage', 'hint': 'full is an image stage; videos use coarse then final.'}, SS.EXIT_ERROR)
+    if c.get('state') not in ('full', 'ready', 'rejected') or not c.get('file'):
+        s.emit({'ok': False, 'error': 'no_full_image', 'hint': f'Run image_full.py --cand {c["cand_id"]} first.'}, SS.EXIT_ERROR)
+    v = scoring.verdict(shot, c, j, cfg)
+    c.update(verdict=v, state='ready' if v['accepted'] else 'rejected')
+    stop = s.should_stop(SS.IMAGE)
+    s.emit({'ok': True, 'cand': c['cand_id'], 'verdict': v, 'stop_lane': stop,
+            'next': 'shot.py finish' if stop else ('judge the next full image, or shot.py finish' if v['accepted']
+                                                    else 'judge the next full image')})
+
+
+# ------------------------------------------------------------------ finish
+def lane_outcome(s, lane):
+    d = s.d
+    if lane not in d['lanes_allowed']:
+        return 'not_allowed'
+    L = d['lanes'][lane]
+    if s.ready(lane):
+        return 'found'
+    if not L['started']:
+        return 'not_run'
+    if s.cands(lane, 'source_blocked'):
+        return 'blocked'
+    cheapest = min(float(v) for v in s.cfg['time']['step_cost_s'].values())
+    if L['no_time'] or s.remaining(lane) < cheapest:
+        return 'time_limit'
+    pending = s.cands(lane, VIDEO_PENDING if lane == SS.VIDEO else IMAGE_PENDING)
+    if L['rounds_total'] and L['rounds_done'] >= L['rounds_total'] and not pending:
+        if lane == SS.VIDEO:
+            read = [c for c in s.cands(lane) if c.get('state') != 'new']
+            if s.cands(lane, 'new') and len(read) < int(s.cfg['video']['deep_read_max']):
+                return 'incomplete'
+        return 'none'
+    return 'incomplete'
+
+
+def media_entry(s, c, copy_to=None):
+    v = c.get('verdict') or {}
+    e = {'cand_id': c['cand_id'], 'kind': c['lane'], 'source_url': c.get('url'), 'page_url': c.get('page_url'),
+         'title': c.get('title'), 'host': c.get('host'), 'engine': c.get('engine'), 'score': v.get('score'),
+         'usable_as': v.get('usable_as'), 'scores': v.get('scores'), 'soft_issues': v.get('soft_issues'),
+         'observation': v.get('observation'), 'width': c.get('width'), 'height': c.get('height')}
+    if c['lane'] == SS.VIDEO:
+        e.update(key=f"{c['key']}@{v.get('in_s')}-{v.get('out_s')}", in_s=v.get('in_s'), out_s=v.get('out_s'),
+                 clip_s=c.get('clip_s'), uploader=c.get('uploader'), upload_date=c.get('upload_date'),
+                 source_kind=v.get('source_kind'), source_max_height=c.get('max_height'), fallback=c.get('clip_fallback'))
+    else:
+        e.update(key=f"img:{int(c.get('dhash') or 0):016x}", eff_short=c.get('eff_short'), source=c.get('author'))
+    src = c.get('file')
+    if copy_to and src and pathlib.Path(src).exists():
+        ext = pathlib.Path(src).suffix.lower() or ('.mp4' if c['lane'] == SS.VIDEO else '.jpg')
+        dst = pathlib.Path(copy_to) / (('clip' if c['lane'] == SS.VIDEO else 'image') + ext)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(dst.name + '.part')
+        shutil.copyfile(src, tmp)
+        tmp.replace(dst)
+        e['file'] = str(dst)
+    else:
+        e['file'] = src
+    return {k: v for k, v in e.items() if v is not None}
+
+
+def cmd_finish(args):
+    s = SS.load(args.shot_id)
+    d = s.d
+    if d['status'] == 'done':
+        C.emit({'ok': True, 'shot_id': s.sid, 'cached': True, 'result': d.get('result')})
+    run = d.get('running')
+    if run and s._step_alive(run):
+        s.emit({'ok': False, 'error': 'step_running', 'hint': 'Wait for the running step, then finish.'}, SS.EXIT_STEP_RUNNING)
+    ex = d.get('exclude_media') or []
+    usable = []
+    for c in s.ready():
+        v = c.get('verdict') or {}
+        key = f"{c['key']}@{v.get('in_s')}-{v.get('out_s')}" if c['lane'] == SS.VIDEO else c.get('key')
+        if not any(str(e) and (str(e) == key or key.startswith(str(e)) or str(e) == c.get('url')) for e in ex):
+            usable.append(c)
+    videos = [c for c in usable if c['lane'] == SS.VIDEO]
+    images = [c for c in usable if c['lane'] == SS.IMAGE]
+    pick = (videos or images or [None])[0]
+    outcomes = {lane: lane_outcome(s, lane) for lane in (SS.VIDEO, SS.IMAGE)}
+    if pick:
+        status, reason = pick['lane'], None
+    else:
+        status = 'not_found'
+        vals = [outcomes[lane] for lane in d['lanes_allowed']]
+        reason = ('blocked' if 'blocked' in vals else 'time_limit' if 'time_limit' in vals
+                  else 'exhausted' if all(v == 'none' for v in vals) else 'incomplete')
+    out_shot = C.out_dir() / C.safe_name(s.sid)
+    rejected = [{'cand_id': c['cand_id'], 'kind': c['lane'], 'url': c.get('url'), 'title': (c.get('title') or '')[:90],
+                 'reason': (c.get('verdict') or {}).get('reject_reason') or c.get('reject_reason')}
+                for c in s.cands(state=('rejected', 'blocked', 'source_blocked'))][:40]
+    unread = [{'cand_id': c['cand_id'], 'kind': c['lane'], 'url': c.get('url'), 'title': (c.get('title') or '')[:90],
+               'state': c.get('state')}
+              for c in s.cands(state=('new', 'thumbed', 'reserve', 'shortlisted', 'meta', 'coarse', 'windowed', 'fine',
+                                      'full', 'accepted'))][:30]
+    timed = any(L.get('no_time') for L in d['lanes'].values()) or float(d['limit_s']) - s.used() <= 0
+    result = {
+        'shot_id': s.sid, 'status': status, 'reason': reason,
+        'media': media_entry(s, pick, out_shot) if pick else None,
+        'alternates': [media_entry(s, c) for c in usable if c is not pick][:4],
+        'lanes': outcomes, 'rejected': rejected, 'unread': unread,
+        'search': {lane: {'rounds_done': L['rounds_done'], 'rounds_total': L['rounds_total'],
+                          'queries': L.get('queries') or [], 'unresponsive_engines': L.get('unresponsive') or []}
+                   for lane, L in d['lanes'].items()},
+        'time': {'limit_s': d['limit_s'], 'used_s': round(s.used(), 1), 'stopped_by': 'time_limit' if timed else None},
+        'skill_commit': skill_commit(),
+        'finished_at': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
+    }
+    d.update(status='done', result=result, running=None)
+    write_result(s.sid, result)
+    s.save()
+    SS.clear_active(s.sid)
+    C.emit({'ok': True, 'shot_id': s.sid, 'result_file': str(out_shot / 'result.json'), 'result': result})
+
+
+# ------------------------------------------------------------------ cli
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+
+    p = sub.add_parser('begin')
+    p.add_argument('--shot')
+    p.add_argument('--plan')
+    p.add_argument('--shot-id')
+    p.add_argument('--time-limit', type=float)
+    p.add_argument('--exclude', nargs='*')
+    p.add_argument('--force', action='store_true')
+    p.set_defaults(fn=cmd_begin)
+
+    p = sub.add_parser('plan')
+    p.add_argument('--plan', required=True)
+    p.add_argument('--all', action='store_true')
+    p.set_defaults(fn=cmd_plan)
+
+    p = sub.add_parser('status')
+    p.add_argument('--shot-id')
+    p.add_argument('--brief', action='store_true')
+    p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser('shortlist')
+    p.add_argument('--shot-id')
+    p.add_argument('--lane', choices=[SS.VIDEO, SS.IMAGE], default=SS.IMAGE)
+    p.add_argument('--keep')
+    p.add_argument('--reject')
+    p.set_defaults(fn=cmd_shortlist)
+
+    p = sub.add_parser('judge')
+    p.add_argument('--shot-id')
+    p.add_argument('--cand', required=True)
+    p.add_argument('--stage', choices=['coarse', 'final', 'full'], required=True)
+    p.add_argument('--windows')
+    p.add_argument('--reject')
+    p.add_argument('--in', dest='t_in')
+    p.add_argument('--out', dest='t_out')
+    p.add_argument('--allow-cut', action='store_true')
+    for k in ('nf', 'fi', 'eq', 'tf'):
+        p.add_argument(f'--{k}', type=float, default=0.0)
+    p.add_argument('--usable-as', default='none', choices=['evidence', 'representative', 'illustrative', 'none'])
+    p.add_argument('--hard')
+    p.add_argument('--soft')
+    p.add_argument('--obs')
+    p.add_argument('--source-kind', choices=['original', 'compilation', 'other'])
+    p.add_argument('--ai-imagery')
+    p.add_argument('--crop169')
+    p.add_argument('--text-readable')
+    p.set_defaults(fn=cmd_judge)
+
+    p = sub.add_parser('finish')
+    p.add_argument('--shot-id')
+    p.set_defaults(fn=cmd_finish)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,127 @@
+# Shot Media Finder
+
+Find one real video clip for a shot of a visual plan. If no clip passes, find one real still image. If neither passes, report that nothing was found and why.
+
+## What you do and what the scripts do
+
+- You read frame sheets and pictures, decide what they show, and give scores.
+- The scripts search, filter, download, cut, measure, keep the clock and write the result. Never do a script's job by hand: no manual yt-dlp, curl, ffmpeg or web search for this task, and never edit files in the state folder.
+- Run every command from this skill's folder as `bash run <script.py> …`. Each command prints one JSON object. Read `next` and `clock` in every answer.
+- The scripts apply the acceptance thresholds. Give the scores you would defend; never raise a score to make a candidate pass.
+- Never judge a video by its title or thumbnail. Only frames count.
+
+## Rules that are always in force
+
+- Work on one shot at a time. `shot.py begin` answers `busy` when another shot is open: finish that one first.
+- Pass the `yield_ms` from the command table with every command, so the result comes back in the same call.
+- If a command answers `step_running`, an earlier command is still working. Wait for its result. Do not start another step.
+- Obey the clock. If a video command answers `no_time`, go to the image lane. If an image command answers `no_time`, run `shot.py finish`. Do not retry a refused step.
+- A hard violation always rejects, whatever the scores.
+- A picture that `image_full.py` blocks failed a measured gate. Do not try to bring it back.
+- End your reply with the `result` object that `shot.py finish` printed, copied exactly. Do not retype URLs, times or scores.
+- Cookies, proxies and keys live in the state folder, never in this folder.
+
+## Flow for one shot
+
+1. Check the machine: `bash run doctor.py preflight`. If `ok` is false, report `problems` and stop.
+2. Open the shot: `bash run shot.py begin --shot /path/shot.json` (or `--plan PLAN.json --shot-id ID`). Read `brief`: it holds the narration, subject, truth class, duration needed, hard constraints and what must not appear. `lanes` says which lanes this shot allows. A `result` with status `skipped` means the shot has no searchable source: report it and stop.
+3. Run the video lane if `lanes` contains `video`.
+4. Run the image lane if no video is ready and `lanes` contains `image`.
+5. Close: `bash run shot.py finish`. Print its `result`.
+
+### Video lane
+
+1. `search.py --lane video`. It lists new candidates in reading order and names `unresponsive_engines`.
+2. For the next unread candidate, `video_meta.py --cand vNN`. Read title, uploader, date, description and chapters. Decide the source kind:
+   - `original`: the footage itself (period film, newsreel, advert, home movie, the uploader's own camera).
+   - `compilation`: a recent explainer, documentary or nostalgia video narrated over pictures taken from elsewhere.
+   - `other`: anything else.
+   Note whether the description or title says imagery is AI-generated.
+3. If the subject is something people would say aloud, `video_subs.py --cand vNN --terms "name,action,other wording"`. Hits give spans to look at.
+4. `video_coarse.py --cand vNN` (add `--spans a-b,c-d` for a long video, using chapters or subtitle spans). Read every sheet. Each cell is labelled with source seconds.
+5. Name up to 3 windows that could serve the shot: `shot.py judge --cand vNN --stage coarse --windows 120-140,300-318`. If nothing fits: `--reject WRONG_SUBJECT` (or another code).
+6. `video_fine.py --cand vNN`. You get one frame per second. A red cell marked CUT starts a new take. `takes` lists continuous takes and their length.
+7. Choose `--in` and `--out` inside one take, at least as long as `shot_needs_s` when the footage allows, then judge:
+   `shot.py judge --cand vNN --stage final --in 124 --out 131.5 --nf 0.8 --fi 0.8 --eq 0.7 --tf 0.8 --usable-as representative --source-kind original --ai-imagery no --obs "what is seen"`
+8. If the verdict is accepted, `video_clip.py --cand vNN`. When it answers `stop_lane: true`, go to finish. Otherwise read the next candidate while time is left.
+9. Read at most `deep_read_max` videos per shot. When round 1 gives nothing usable, run `search.py --lane video --queries "…" "…"` once more with your own rewritten queries (round 2 uses other engines). For archive.org use short keyword queries of 2 to 4 words.
+
+Prefer B-roll, product and mechanism footage over talking heads. Avoid takes with burned-in captions or a presenter's face filling the frame.
+
+### Image lane
+
+1. `search.py --lane image`, then `image_thumbs.py`. Read the thumbnail sheets. Each cell shows the candidate id, its declared size and host.
+2. `shot.py shortlist --lane image --keep i03,i07,i11` with the best first, up to 6. Add `--reject i01:WRONG_SUBJECT,i02:WATERMARK` for clear failures. The rest stays in reserve.
+3. `image_full.py`. It downloads the originals and measures them. Read the `view` file of each picture that passed.
+4. Judge each one: `shot.py judge --cand iNN --stage full --nf … --fi … --eq … --tf … --usable-as … --crop169 yes --obs "what is seen"`. For a document shot add `--text-readable yes|no`.
+5. When `stop_lane` is true, go to finish.
+6. If every shortlisted picture failed, shortlist the next best from the reserve and run `image_full.py` again before searching another round.
+7. Next round: `search.py --lane image --queries "…" "…"` with rewritten queries. There are three rounds: web engines, archives, backup engines (archives come first for archive or commons shots).
+
+## How to score
+
+Give four scores from 0 to 1:
+
+- `--nf` narrative fidelity: does the picture serve this line and this shot idea?
+- `--fi` factual integrity: is it truly the thing, model, era or event the line is about? Would it mislead a viewer?
+- `--eq` editorial quality: composition, a clean frame, a watchable picture.
+- `--tf` technical feasibility: resolution, a usable 16:9 crop, enough continuous duration, usable motion.
+
+`--usable-as` is the strongest honest use:
+
+- `evidence`: the exact thing, event or document the line names, with provenance you can point to (title, description, visible text).
+- `representative`: the right kind and era, not claimed to be the exact item.
+- `illustrative`: supports the idea without a factual claim.
+- `none`: not usable.
+
+Hard codes (`--hard A,B`), each one rejects: `WRONG_SUBJECT`, `WRONG_MODEL`, `WRONG_ERA`, `WRONG_EVENT`, `MISLEADING_REPRESENTATION`, `FABRICATED_TEXT`, `SPOILS_REVEAL`, `UNSAFE_CONTENT`, `LICENSE_BLOCKED`. Breaking one of the brief's `hard_constraints`, `must_not` or `unit_must_avoid` is the matching hard code. When `exact_required` is true, a lookalike is `WRONG_MODEL` or `WRONG_SUBJECT`.
+
+Soft codes (`--soft A,B`), each one lowers the score: `WATERMARK`, `BURNED_IN_TEXT`, `LOW_RESOLUTION`, `LITERAL_KEYWORD` (the picture is only the noun that is spoken, while the line means something else), `OFF_INTENT`, `WEAK_COMPOSITION`, `INSUFFICIENT_PROVENANCE`.
+
+For videos also pass `--source-kind` and `--ai-imagery yes|no`. A video with AI imagery is rejected for evidence and representative shots.
+
+In `--obs` write what is actually visible: subjects, readable text, brands and models, era cues.
+
+## Commands and yield_ms
+
+| Command | yield_ms |
+|---|---|
+| `doctor.py preflight` | 70000 |
+| `shot.py begin`, `status`, `shortlist`, `judge`, `finish`, `plan` | 15000 |
+| `search.py --lane video\|image [--queries …]` | 50000 |
+| `video_meta.py --cand vNN [vNN]` | 45000 |
+| `video_subs.py --cand vNN [--terms …] [--dump]` | 30000 |
+| `video_coarse.py --cand vNN [--spans a-b,…]` | 95000 |
+| `video_fine.py --cand vNN [--window a-b]` | 125000 |
+| `video_clip.py --cand vNN` | 80000 |
+| `image_thumbs.py` | 50000 |
+| `image_full.py [--cand iNN …]` | 65000 |
+| `doctor.py full` | 300000 |
+| `update.py check` | 130000 |
+| `update.py apply` | 600000 |
+
+`shot.py status` shows the clock, the lanes and every candidate at any time. `shot.py status --brief` prints the brief again.
+
+## Reading the result
+
+- `status`: `video`, `image`, `not_found` or `skipped`.
+- `reason` when nothing was found: `exhausted` (every round searched, every shortlisted candidate judged), `time_limit`, `blocked` (YouTube refused this machine's IP; the shot may succeed from another machine or later) or `incomplete` (you finished early).
+- `media.file` is the clip or picture in `~/workspace/shotfinder-out/<shot_id>/`. `alternates` lists other candidates that passed. `lanes` gives each lane's own outcome.
+- A shot that ended on `time_limit` or `blocked` keeps its cache. `shot.py begin --force` starts it again and reuses downloaded metadata and search answers.
+
+## A whole plan
+
+`bash run shot.py plan --plan PLAN.json` lists the open shots, hero shots first, and names `next`. Do one shot at a time with `shot.py begin --plan PLAN.json --shot-id ID`, finish it, then ask `plan` again. Finished shots are never searched twice.
+
+## Updating the skill
+
+- `bash run update.py check` compares the installed commit with the GitHub branch and lists changed files. It changes nothing.
+- `bash run update.py apply` tests the new version in a temporary folder, then replaces the installed files, re-runs only the setup a changed file needs, and records the new commit. If a test fails the old version stays. It refuses to run while a shot is open.
+- A changed `SKILL.md` is read from the next session on.
+
+## Where things are
+
+- This folder: `SKILL.md`, `skill.yaml`, `config/` (engine groups, blocklist, thresholds and time limits), `scripts/`, `install/`, `tests/`.
+- State: `~/workspace/shotfinder-state/` (shot states, caches, `installed_commit`, optional `proxies.txt`, `cookies.txt`, `config.local.yml`).
+- Results: `~/workspace/shotfinder-out/<shot_id>/result.json` and the media file.
+- SearXNG: `~/workspace/searxng-test/`, served at `http://127.0.0.1:8888`.

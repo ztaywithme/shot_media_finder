@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Stand-in for yt-dlp in the offline tests. It never touches the network.
+
+  -J            prints canned metadata (one 10-minute video with a 3x3 storyboard and English subtitles)
+  -o TEMPLATE   writes a dummy file where a download would land
+  a URL containing BLOCKED answers like YouTube's bot check
+Every call is appended to $SMF_FAKE_LOG as a JSON list of its arguments.
+"""
+import json
+import os
+import sys
+
+argv = sys.argv[1:]
+log = os.environ.get('SMF_FAKE_LOG')
+if log:
+    with open(log, 'a', encoding='utf-8') as f:
+        f.write(json.dumps(argv) + '\n')
+if '--version' in argv:
+    print('2099.01.01')
+    sys.exit(0)
+url = argv[-1] if argv else ''
+if 'BLOCKED' in url:
+    sys.stderr.write("ERROR: [youtube] x: Sign in to confirm you're not a bot. Use --cookies for authentication.\n")
+    sys.exit(1)
+if '-J' in argv:
+    base = os.environ['SMF_FAKE_BASE']
+    print(json.dumps({
+        'id': 'GOODVIDEO01', 'title': '1983 hi-fi showroom tour', 'channel': 'Archive Films', 'upload_date': '20190304',
+        'duration': 600, 'description': 'Original 16mm film of a hi-fi showroom, 1983. Cassette decks and receivers.',
+        'chapters': [{'start_time': 0, 'title': 'Intro'}, {'start_time': 120, 'title': 'Showroom'}],
+        'tags': ['hifi', '1983'], 'is_live': False,
+        'formats': [
+            {'format_id': 'sb0', 'columns': 3, 'rows': 3, 'width': 320, 'height': 180, 'fps': 0.2,
+             'fragments': [{'url': f'{base}/sb/{n}'} for n in range(14)]},
+            {'format_id': '137', 'height': 1080, 'vcodec': 'avc1.640028'},
+            {'format_id': '140', 'vcodec': 'none', 'acodec': 'mp4a'}],
+        'subtitles': {'en': [{'ext': 'json3', 'url': f'{base}/subs.json'}, {'ext': 'vtt', 'url': f'{base}/subs.vtt'}]},
+    }))
+    sys.exit(0)
+if '-o' in argv:
+    out = argv[argv.index('-o') + 1].replace('%(ext)s', 'mp4')
+    with open(out, 'wb') as f:
+        f.write(b'\0' * 20000)
+    sys.exit(0)
+sys.exit(2)

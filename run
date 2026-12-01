@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Run one of the skill's scripts with the skill's own Python:  bash run shot.py begin --shot /path/shot.json
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STATE="${SMF_STATE:-$HOME/workspace/shotfinder-state}"
+PY="${STATE}/venv/bin/python"
+[ -x "$PY" ] || PY="$(command -v python3)"
+if [ $# -lt 1 ]; then
+  echo "usage: bash run <script.py> [arguments]" >&2
+  ls "${HERE}/scripts" | grep '\.py$' >&2
+  exit 64
+fi
+exec "$PY" "${HERE}/scripts/$1" "${@:2}"
