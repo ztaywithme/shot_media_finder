@@ -431,7 +431,7 @@ def test_clock_counts_work_not_downtime():
     put_state(sid, st)
     used2 = cli('shot.py', 'status')[1]['clock']['used_s']
     assert 29 <= used2 - used <= 33, used2 - used
-    cli('shot.py', 'finish')
+    cli('shot.py', 'finish', '--force')
 
 
 def test_plan_listing():
@@ -441,12 +441,81 @@ def test_plan_listing():
     pf = TMP / 'plan.json'
     pf.write_text(json.dumps(plan), encoding='utf-8')
     cli('shot.py', 'begin', '--plan', pf, '--shot-id', 'p_done')
-    cli('shot.py', 'finish')
+    cli('shot.py', 'finish', '--force')
     rc, j = cli('shot.py', 'plan', '--plan', pf)
     assert rc == 0 and j['total'] == 3 and j['done'] == 1 and j['next'] == 'p_hero', j
     rc, j = cli('shot.py', 'begin', '--plan', pf, '--shot-id', 'p_hero')
     assert rc == 0 and j['brief']['unit_must_avoid'] == ['gavel'] and j['clock']['limit_s'] == 720, j
-    cli('shot.py', 'finish')
+    cli('shot.py', 'finish', '--force')
+
+
+def test_finish_asks_for_unfinished_work():
+    """A shot with nothing found, work left and time left is not closed on a bare `finish`: it names what to do.
+    Candidates can be dismissed by their titles; then the shot is exhausted, not incomplete."""
+    close_active()
+    sid = 't009_s01'
+    cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid)))
+    rc, j = cli('shot.py', 'finish')
+    assert rc == 1 and j['error'] == 'work_left' and j['time_left_s'] > 400, j
+    assert any('video lane was not started' in t for t in j['todo']) and any('image lane was not started' in t for t in j['todo']), j['todo']
+
+    st = state_of(sid)
+    st['lanes_allowed'] = ['video']
+    st['lanes']['video'].update(started=True, rounds_done=2, rounds_total=2)
+    st['cands'] = {f'v0{n}': {'cand_id': f'v0{n}', 'lane': 'video', 'state': 'new', 'key': f'yt:AAAAAAAAAA{n}', 'round': 1,
+                              'engine': 'bing videos', 'title': f'modern explainer {n}',
+                              'url': f'https://www.youtube.com/watch?v=AAAAAAAAAA{n}'} for n in (1, 2, 3)}
+    st['cands']['v01']['state'] = 'meta'
+    put_state(sid, st)
+    rc, j = cli('shot.py', 'finish')
+    assert rc == 1 and len(j['todo']) == 1 and 'v01' in j['todo'][0] and '--reject' in j['todo'][0], j['todo']
+    rc, j = cli('shot.py', 'judge', '--cand', 'v01', '--stage', 'coarse', '--reject', 'OFF_INTENT')
+    assert rc == 0, j
+    rc, j = cli('shot.py', 'finish')
+    assert rc == 1 and '2 video candidates were never read' in j['todo'][0] and '--reject-rest' in j['todo'][0], j['todo']
+    rc, j = cli('shot.py', 'shortlist', '--lane', 'video', '--reject-rest', 'OFF_INTENT')
+    assert rc == 0 and j['rejected_by_title'] == 2, j
+    rc, j = cli('shot.py', 'finish')
+    r = j['result']
+    assert rc == 0 and r['status'] == 'not_found' and r['reason'] == 'exhausted' and r['lanes']['video'] == 'none', r
+    assert [x['reason'] for x in r['rejected']] == ['judge:OFF_INTENT', 'judge:OFF_INTENT (by title)', 'judge:OFF_INTENT (by title)']
+    assert all(x['engine'] == 'bing videos' for x in r['rejected']) and r['unread_total'] == 0, r['rejected']
+
+    sid = 't009_s02'                                     # --force closes it as it is
+    cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid)))
+    rc, j = cli('shot.py', 'finish', '--force')
+    assert rc == 0 and j['result']['status'] == 'not_found' and j['result']['reason'] == 'incomplete', j
+
+
+def test_engine_that_answers_another_question():
+    """An engine that answers a query with its front page (cats, sunsets, celebrities) loses that whole answer;
+    engines with real answers keep everything, also their off-topic stragglers."""
+    q = 'Chris Wright Chrysalis BPI chairman portrait'
+    assert searx.query_terms(q) == ['bpi', 'chairman', 'chris', 'chrysalis', 'wright']      # "portrait" says nothing
+    feed = [{'engine': 'bing images', 'title': t, 'img_src': f'https://x.example/{n}.jpg', 'url': f'https://x.example/{n}'}
+            for n, t in enumerate(['ArtStation - Cat', 'Abstract Cat Paintings On Ca…', 'Nicole Kidman - Wikipedia',
+                                   '[1700+] Sunset Sky Backgrounds', 'Jennifer Lawrence Red Carpet', 'Cat Print Art'])]
+    real = [{'engine': 'duckduckgo images', 'title': 'Chrysalis co-founder Chris Wright returns to music', 'img_src': 'https://m.example/a.jpg', 'url': 'https://m.example/a'},
+            {'engine': 'duckduckgo images', 'title': 'IMG_2231', 'img_src': 'https://m.example/chris-wright-1981.jpg', 'url': 'https://m.example/b'},
+            {'engine': 'duckduckgo images', 'title': 'Peter Edge - Sony Music', 'img_src': 'https://m.example/c.jpg', 'url': 'https://m.example/c'},
+            {'engine': 'duckduckgo images', 'title': 'A Brief History of Chrysalis Records', 'img_src': 'https://m.example/d.jpg', 'url': 'https://m.example/d'}]
+    few = [{'engine': 'wikicommons.images', 'title': 'File:Something else.jpg', 'img_src': 'https://c.example/e.jpg', 'url': 'https://c.example/e'}]
+    kept, share, off = searx.split_off_query(feed[:3] + real + feed[3:] + few, q)
+    assert off == ['bing images'] and share == {'bing images': [0, 6], 'duckduckgo images': [3, 4], 'wikicommons.images': [0, 1]}, (off, share)
+    assert [r['engine'] for r in kept] == ['duckduckgo images'] * 4 + ['wikicommons.images'], 'a small answer is never judged'
+    kept, share, off = searx.split_off_query(feed, 'photo picture image')
+    assert len(kept) == 6 and off == [], 'a query of vague words only cannot judge anybody'
+
+    import search as S
+    assert S.entity_query({'entity': '1981 congressional bill on home video recording, or its Congressional Record introduction',
+                           'era': '1981', 'exact_required': True}) == '1981 congressional bill on home video recording'
+    assert S.entity_query({'entity': 'Chris Wright, Chrysalis co-founder and BPI chairman', 'era': 'early 1980s preferred',
+                           'exact_required': True}) == 'Chris Wright Chrysalis co-founder and BPI chairman 1980s'
+    assert S.entity_query({'entity': 'Sony Betamax home video recorder', 'era': '1975-1984', 'exact_required': False}) \
+        == 'Sony Betamax home video recorder'
+    qs = S.build_queries({'subject': {'entity': 'Period news coverage of the 1981 Betamax appeals ruling', 'era': '1981',
+                                      'exact_required': True}, 'search_hints': ['Betamax case 1981 news footage']}, 'image', 3)
+    assert qs == ['Betamax case 1981 news', 'Period news coverage of the 1981 Betamax appeals ruling'], qs
 
 
 # ------------------------------------------------------------------ install helpers

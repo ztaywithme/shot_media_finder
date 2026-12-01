@@ -6,6 +6,7 @@ searxng:
   dir: "~/workspace/searxng-test"      # holds settings.yml, venv/, searxng-src/, start.sh
   request_timeout_s: 20
   cache_ttl_s: 86400                   # the same query is not sent twice within this time
+  query_gap_s: 1.0                     # pause between the queries of one round (they are sent one after the other)
   engine_timeouts:
     "brave.images": 10
     "google cse images": 15

@@ -139,8 +139,9 @@ def live_query(cfg, lane):
     from smflib import searx
     sx = cfg['searxng']
     q = cfg['doctor']['test_video_query' if lane == 'video' else 'test_image_query']
-    out = {'query': q, 'seconds': 0.0, 'results': 0, 'per_engine': {}, 'engines_without_results': [],
-           'unresponsive_engines': [], 'not_asked_but_answered': [], 'group_seconds': {}, '_pictures': []}
+    out = {'query': q, 'seconds': 0.0, 'results': 0, 'per_engine': {}, 'on_topic': {}, 'off_query_engines': [],
+           'engines_without_results': [], 'unresponsive_engines': [], 'not_asked_but_answered': [], 'group_seconds': {},
+           '_pictures': []}
     for name, engines in engine_groups(cfg, lane):
         if not engines:
             continue
@@ -148,6 +149,10 @@ def live_query(cfg, lane):
         resp = searx.query(sx['url'], q, 'videos' if lane == 'video' else 'images', engines, 40)
         dur = round(time.monotonic() - t0, 1)
         per, silent, stray = summarize_group(resp, engines, lane)
+        # does each engine answer this question, or something else (its front page)? search.py drops the latter
+        _kept, share, off = searx.split_off_query(resp.get('results') or [], q)
+        out['on_topic'].update({e: f'{h}/{t}' for e, (h, t) in share.items()})
+        out['off_query_engines'] = sorted(set(out['off_query_engines']) | set(off))
         if lane == 'image':                          # one address per engine, for the download check
             first = {}
             for r in resp.get('results') or []:
@@ -521,6 +526,9 @@ def main():
                                     f"({', '.join(q['not_asked_but_answered'][:6])}); engine groups do not hold")
                 if q['engines_without_results']:
                     notes.append(f"{lane} engines without results here: {', '.join(q['engines_without_results'])}")
+                if q['off_query_engines']:
+                    notes.append(f"{lane} engines that answered something else than the query (their results are "
+                                 f"dropped by search.py): {', '.join(q['off_query_engines'])}")
             except Exception as e:  # noqa: BLE001
                 lanes[lane] = False
                 problems.append(f'{lane} query failed: {type(e).__name__}: {e}'[:160])

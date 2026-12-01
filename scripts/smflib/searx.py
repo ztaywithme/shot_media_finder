@@ -207,6 +207,43 @@ def tokens(*texts):
     return out
 
 
+# ------------------------------------------------------------------ did the engine answer the question?
+# Words that say nothing about the subject: any picture page may carry them.
+VAGUE = IA_STOP | {'photography', 'portrait', 'press', 'news', 'newspaper', 'headline', 'page', 'free', 'best', 'top',
+                   'new', 'hd', '4k', 'wallpaper', 'wallpapers', 'background', 'collection', 'history', 'from', 'by',
+                   'to', 'is', 'its', 'or', 'was', 'how', 'what', 'why', 'this', 'that', 'early', 'late', 'era'}
+
+
+def query_terms(q):
+    """The words of a query that an answer to it should show somewhere: 3+ characters, not vague."""
+    return sorted({w for w in re.findall(r'[a-z0-9]+', str(q or '').lower()) if len(w) >= 3 and w not in VAGUE})
+
+
+def on_query(r, terms):
+    text = ' '.join(str(r.get(k) or '') for k in ('title', 'content', 'url', 'img_src')).lower()
+    return any(t in text for t in terms)
+
+
+def split_off_query(results, q, min_batch=4, min_share=0.15):
+    """Some engines answer a question they cannot serve with their front page (trending pictures: cats, sunsets,
+    celebrities). One engine's answer to one query is dropped as a whole when almost none of its results shows any
+    word of that query. → (kept results, {engine: [results showing a query word, results]}, dropped engines)"""
+    terms = query_terms(q)
+    by = collections.OrderedDict()
+    for r in results or []:
+        by.setdefault(r.get('engine') or (r.get('engines') or ['?'])[0], []).append(r)
+    kept, share, off = [], {}, []
+    for eng, rows in by.items():
+        hits = sum(1 for r in rows if on_query(r, terms)) if terms else len(rows)
+        share[eng] = [hits, len(rows)]
+        if terms and len(rows) >= min_batch and hits < min_share * len(rows):
+            off.append(eng)
+    for r in results or []:
+        if (r.get('engine') or (r.get('engines') or ['?'])[0]) not in off:
+            kept.append(r)
+    return kept, share, off
+
+
 # ------------------------------------------------------------------ network
 def query(base_url, q, category, engines=None, timeout=20):
     """One SearXNG request → response dict. Raises on connection / HTTP / JSON errors.

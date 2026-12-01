@@ -27,11 +27,11 @@ Find one real video clip for a shot of a visual plan. If no clip passes, find on
 2. Open the shot: `bash run shot.py begin --shot /path/shot.json` (or `--plan PLAN.json --shot-id ID`). Read `brief`: it holds the narration, subject, truth class, duration needed, hard constraints and what must not appear. `lanes` says which lanes this shot allows. A `result` with status `skipped` means the shot has no searchable source: report it and stop.
 3. Run the video lane if `lanes` contains `video`.
 4. Run the image lane if no video is ready and `lanes` contains `image`.
-5. Close: `bash run shot.py finish`. Print its `result`.
+5. Close: `bash run shot.py finish`. Print its `result`. When nothing was found while work and time are left, `finish` answers `work_left` and lists `todo`: do what it names, then finish again. Only `finish --force` closes such a shot, and its result then says `incomplete`.
 
 ### Video lane
 
-1. `search.py --lane video`. It lists new candidates in reading order and names `unresponsive_engines`.
+1. `search.py --lane video`. It lists new candidates in reading order and names `unresponsive_engines`. When the titles already show that some candidates cannot serve the shot (a modern explainer where period footage is asked, another subject), dismiss them without downloading anything: `shot.py shortlist --lane video --keep v03,v08 --reject-rest OFF_INTENT` keeps the named ones in that reading order and rejects every other unread one.
 2. For the next unread candidate, `video_meta.py --cand vNN`. Read title, uploader, date, description and chapters. Decide the source kind:
    - `original`: the footage itself (period film, newsreel, advert, home movie, the uploader's own camera).
    - `compilation`: a recent explainer, documentary or nostalgia video narrated over pictures taken from elsewhere.
@@ -51,7 +51,7 @@ Prefer B-roll, product and mechanism footage over talking heads. Avoid takes wit
 ### Image lane
 
 1. `search.py --lane image`, then `image_thumbs.py`. Read the thumbnail sheets. Each cell shows the candidate id, its declared size and host.
-2. `shot.py shortlist --lane image --keep i03,i07,i11` with the best first, up to 6. Add `--reject i01:WRONG_SUBJECT,i02:WATERMARK` for clear failures. The rest stays in reserve.
+2. `shot.py shortlist --lane image --keep i03,i07,i11` with the best first, up to 6. Add `--reject i01:WRONG_SUBJECT,i02:WATERMARK` for clear failures. The rest stays in reserve. When nothing else on the sheets could serve, add `--reject-rest WRONG_SUBJECT` instead of leaving a reserve.
 3. `image_full.py`. It downloads the originals and measures them. Read the `view` file of each picture that passed.
 4. Judge each one: `shot.py judge --cand iNN --stage full --nf … --fi … --eq … --tf … --usable-as … --crop169 yes --obs "what is seen"`. For a document shot add `--text-readable yes|no`.
 5. When `stop_lane` is true, go to finish.

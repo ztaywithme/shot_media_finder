@@ -15,6 +15,7 @@ import concurrent.futures
 import pathlib
 import re
 import sys
+import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from smflib import common as C          # noqa: E402
@@ -35,17 +36,27 @@ def round_groups(cfg, lane, shot):
             for name in order]
 
 
+def entity_query(subj):
+    """The subject as a search query: its first alternative ("X, or its Y" → X), no punctuation, at most 10 words,
+    plus the first year of the era when the subject must be exact and does not name that year itself."""
+    entity = re.split(r',?\s+or\s+', str(subj.get('entity') or '').strip(), maxsplit=1)[0]
+    words = re.sub(r'[^\w\s\'&.-]', ' ', entity).split()[:10]
+    year = re.search(r'\b(1[5-9]\d\d|20\d\d)s?\b', str(subj.get('era') or '')) if subj.get('exact_required') else None
+    if year and year.group(1) not in ' '.join(words):
+        words.append(year.group(0))
+    return ' '.join(words)
+
+
 def build_queries(shot, lane, n):
     subj = shot.get('subject') or {}
     hints = [str(h).strip() for h in shot.get('search_hints') or [] if str(h).strip()]
     entity = str(subj.get('entity') or '').strip()
     if lane == SS.VIDEO:
-        qs = hints[:n] or ([entity + ' footage'] if entity else [])
+        qs = hints[:n] or ([entity_query(subj) + ' footage'] if entity else [])
     else:
         qs = [re.sub(r'\s+', ' ', VIDEO_WORDS.sub('', h)).strip() for h in hints[:max(1, n - 1)]]
         if entity:
-            era = str(subj.get('era') or '').split('-')[0] if subj.get('exact_required') else ''
-            qs.append(f'{entity} {era}'.strip())
+            qs.append(entity_query(subj))
     out = []
     for q in qs:
         if q and q.lower() not in [x.lower() for x in out]:
@@ -113,17 +124,27 @@ def main():
                         errors.append(f'archive.org: {type(e).__name__}')
             return out
 
-        per_query = []
+        per_query, on_topic, off_query = [], {}, {}
+        gap = float(sx.get('query_gap_s') or 0)
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-            futs = [ex.submit(ask, q) for q in queries] if g['engines'] else []
             api_futs = [ex.submit(ask_api, q) for q in queries] if g['api'] else []
-            for f in futs:
-                q, resp, err = f.result()
+            # One query after the other: three at once reach each engine as a burst, and engines answer a burst
+            # with a rate limit that SearXNG turns into an hour-long suspension.
+            for n, query in enumerate(queries if g['engines'] else []):
+                if n and gap and st.left(3) > gap + 5:
+                    time.sleep(gap)
+                q, resp, err = ask(query)
                 if err:
                     errors.append(f'{q[:40]}: {err}')
                     continue
                 cached += 1 if resp.get('_cached') else 0
-                per_query.append(resp.get('results') or [])
+                rows, share, off = searx.split_off_query(resp.get('results') or [], q)
+                per_query.append(rows)
+                for eng, (hits, total) in share.items():
+                    have = on_topic.setdefault(eng, [0, 0])
+                    have[0], have[1] = have[0] + hits, have[1] + total
+                for eng in off:
+                    off_query[eng] = off_query.get(eng, 0) + share[eng][1]
                 for item in resp.get('unresponsive_engines') or []:
                     name, why = (item + [''])[:2] if isinstance(item, list) else (str(item), '')
                     unresponsive[str(name)] = str(why)
@@ -154,9 +175,16 @@ def main():
             L['order'] = list(L.get('order') or []) + ids
         st.note = f'round {rnd}: {len(ids)} new'
 
+        if off_query:
+            dropped['off_query_engine'] = sum(off_query.values())
+        L['off_query'] = sorted(set(L.get('off_query') or []) | set(off_query))
         out = {'ok': True, 'lane': lane, 'round': rnd, 'rounds_total': len(groups), 'group': g['name'],
                'engines': g['engines'] + g['api'], 'queries': queries, 'new_candidates': len(ids),
                'kept_per_engine': count, 'dropped': dropped, 'unresponsive_engines': unresponsive,
+               # per engine: [results showing a word of their query, results]; an engine far below its
+               # neighbours answered something else
+               'on_topic': {e: f'{h}/{t}' for e, (h, t) in on_topic.items()},
+               'off_query_engines': sorted(off_query) or None,
                'errors': [C.scrub(e)[:160] for e in errors] or None, 'served_from_cache': cached or None}
         if lane == SS.VIDEO:
             top = int(cfg['video']['deep_read_max'])

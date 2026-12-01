@@ -134,7 +134,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 29 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 32 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Đọc metadata thật của một video YouTube qua code của skill, và chọn đúng storyboard 320×180, 5 giây mỗi ô.
 - Mở shot từ file `vs_sequence_plan.json` thật (201 shot).
 - Phần chẩn đoán TLS của `doctor.py` (trực tiếp và qua một proxy CONNECT dựng tạm), và yt-dlp thật đọc metadata bằng kho chứng chỉ của máy.
@@ -161,10 +161,20 @@ Lần chạy đầu của shot đó cho clip chỉ 640×360 dù nguồn có 1080
 
 Một shot thật chỉ cho phép ảnh (`b004_u01_s04`, hộp băng cassette trắng hãng Nhật) cũng chạy trọn trên Muse: hai lượt tìm, tải ảnh gốc, đo chất lượng, chấm, kết quả là một ảnh 1600×1600 cùng một ảnh dự phòng, dùng 96 trong 180 giây. Một ảnh tải về không đọc được; lý do nay được ghi rõ là máy chủ trả về cái gì thay vì một thông báo lỗi nội bộ.
 
+Một plan 5 shot chạy hết ở chế độ cả plan (`shot.py plan`), không lệnh nào lỗi: một shot `skipped`, một clip 1080p (shot hero), một ảnh bằng chứng từ Wikimedia Commons, hai shot không tìm được. Lần chạy đó lộ ba điểm yếu, đã sửa trong repo nhưng chưa chạy lại trên Muse:
+
+- Một số engine trả về kết quả không liên quan gì đến truy vấn (tranh mèo, ảnh hoàng hôn, người nổi tiếng), chiếm chỗ trên tấm thumbnail. Nay câu trả lời của một engine cho một truy vấn bị bỏ cả khi gần như không kết quả nào chứa từ nào của truy vấn; `search.py` và `doctor.py full` báo tỉ lệ này ở `on_topic`.
+- Truy vấn mặc định ghép nguyên văn tên chủ thể với mô tả thời kỳ, ra những câu như "… early 1980s preferred". Nay chỉ lấy vế đầu của chủ thể và một năm.
+- Một shot kết thúc ở giây 95 trong 480 dù còn ứng viên video chưa đọc. Nay `shot.py finish` từ chối khi chưa tìm được gì mà còn việc và còn giờ, nêu việc cần làm; ứng viên rõ ràng không hợp có thể loại theo tiêu đề bằng `shortlist --reject-rest`.
+
+Giới hạn đã biết:
+
+- Shot cần trang tài liệu (dự luật, Congressional Record) gần như không tìm được: tìm ảnh trên archive.org trả về logo và ảnh không liên quan, còn tài liệu scan nằm ở loại `texts` mà skill chưa tìm.
+- Phụ đề YouTube không lấy được từ máy Muse (YouTube trả 429). Bước phụ đề là tùy chọn nên shot vẫn chạy.
+- Chạy nhiều shot liên tiếp trên một máy làm các engine bị giới hạn tần suất và SearXNG tạm ngưng chúng: đến shot thứ năm, 7 trong 13 engine ảnh không trả lời. Các truy vấn của một lượt nay được gửi lần lượt, cách nhau một giây, thay vì cùng lúc.
+
 Chưa chạy:
 
-- Phụ đề YouTube qua client `web_embedded` (video thử không có phụ đề).
-- Shot có cả hai nhánh mà video không đạt, phải chuyển sang ảnh.
-- Shot kết thúc vì hết giờ hoặc không tìm được.
-- Chế độ chạy cả plan (`shot.py plan`) trên Muse.
+- Shot có cả hai nhánh mà video không đạt rồi ảnh đạt.
+- Shot kết thúc vì hết giờ.
 - Các mức thời gian trong `config/thresholds.yml` là ước tính. `doctor.py full` ghi số đo thật vào `measured.json`.

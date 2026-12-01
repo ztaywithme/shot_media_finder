@@ -189,14 +189,24 @@ def cmd_shortlist(args):
         if item.strip():
             cid, _, code = item.strip().partition(':')
             rejects[cid.strip()] = (code.strip() or 'WRONG_SUBJECT').upper()
+    rest = (args.reject_rest or '').strip().upper()
     if args.lane == SS.VIDEO:
         for cid in keep:
             s.cand(cid)
-        s.d['lanes'][SS.VIDEO]['order'] = keep
+        if keep:
+            s.d['lanes'][SS.VIDEO]['order'] = keep
         for cid, code in rejects.items():
             c = s.cand(cid)
             c.update(state='rejected', reject_reason=f'judge:{code}')
-        s.emit({'ok': True, 'order': keep, 'next': f'video_meta.py --cand {" ".join(keep[:2])}' if keep else None})
+        gone = []
+        if rest:                                     # the titles alone rule them out: nothing is downloaded for them
+            for c in s.cands(SS.VIDEO, 'new'):
+                if c['cand_id'] not in keep:
+                    c.update(state='rejected', reject_reason=f'judge:{rest} (by title)')
+                    gone.append(c['cand_id'])
+        s.emit({'ok': True, 'order': keep, 'rejected_by_title': len(gone) or None,
+                'next': f'video_meta.py --cand {" ".join(keep[:2])}' if keep else 'search.py --lane video --queries "…" (if a '
+                        'round is left), the image lane, or shot.py finish'})
     top = int(s.cfg['image']['confirm_top'])
     done = []
     for rank, cid in enumerate(keep):
@@ -210,7 +220,10 @@ def cmd_shortlist(args):
         if c.get('state') not in ('ready', 'blocked'):
             c.update(state='rejected', reject_reason=f'judge:{code}')
     for c in s.cands(SS.IMAGE, 'thumbed'):
-        c['state'] = 'reserve'
+        if rest:                                     # nothing else on the sheets is worth a download
+            c.update(state='rejected', reject_reason=f'judge:{rest} (by thumbnail)')
+        else:
+            c['state'] = 'reserve'
     s.emit({'ok': True, 'shortlisted': done, 'reserve': [c['cand_id'] for c in s.cands(SS.IMAGE, 'reserve')],
             'next': f'image_full.py --cand {" ".join(done[:top])}' if done else 'search.py --lane image'})
 
@@ -351,6 +364,45 @@ def lane_outcome(s, lane):
     return 'incomplete'
 
 
+def work_left(s, outcomes):
+    """What a shot without media could still do in the time it has, as one hint per unfinished lane."""
+    d, cfg = s.d, s.cfg
+    cheapest = min(float(v) for v in cfg['time']['step_cost_s'].values())
+    todo = []
+    for lane in d['lanes_allowed']:
+        if outcomes[lane] not in ('incomplete', 'not_run') or s.remaining(lane) < cheapest:
+            continue
+        L = d['lanes'][lane]
+        rounds = f"round {L['rounds_done'] + 1} of {L['rounds_total']}"
+        if outcomes[lane] == 'not_run':
+            todo.append(f'the {lane} lane was not started: search.py --lane {lane}')
+        elif lane == SS.VIDEO:
+            half = [c['cand_id'] for c in s.cands(lane, VIDEO_PENDING)]
+            new = [c['cand_id'] for c in s.cands(lane, 'new')]
+            if half:
+                todo.append(f"video {', '.join(half[:4])}: read on (video_coarse.py, video_fine.py), or reject with "
+                            f'shot.py judge --cand {half[0]} --stage coarse --reject CODE')
+            elif new:
+                todo.append(f'{len(new)} video candidates were never read: video_meta.py --cand {new[0]}, or dismiss '
+                            'all of them by their titles with shot.py shortlist --lane video --reject-rest OFF_INTENT')
+            else:
+                todo.append(f'video search {rounds} was not run: search.py --lane video --queries "…"')
+        else:
+            half = [c['cand_id'] for c in s.cands(lane, IMAGE_PENDING)]
+            if half:
+                todo.append(f"picture {', '.join(half[:4])}: image_full.py, then shot.py judge --stage full "
+                            '(or shot.py shortlist --reject …)')
+            elif s.cands(lane, 'thumbed'):
+                todo.append('the thumbnail sheets were not answered: shot.py shortlist --lane image --keep … '
+                            '(or --reject-rest WRONG_SUBJECT when nothing on them fits)')
+            elif (last := [c for c in s.cands(lane) if c.get('round') == L['rounds_done']]) and \
+                    all(c.get('state') == 'new' for c in last):
+                todo.append('the pictures of the last search round were never looked at: image_thumbs.py')
+            else:
+                todo.append(f'image search {rounds} was not run: search.py --lane image --queries "…"')
+    return todo
+
+
 def media_entry(s, c, copy_to=None):
     v = c.get('verdict') or {}
     e = {'cand_id': c['cand_id'], 'kind': c['lane'], 'source_url': c.get('url'), 'page_url': c.get('page_url'),
@@ -404,12 +456,18 @@ def cmd_finish(args):
         vals = [outcomes[lane] for lane in d['lanes_allowed']]
         reason = ('blocked' if 'blocked' in vals else 'time_limit' if 'time_limit' in vals
                   else 'exhausted' if all(v == 'none' for v in vals) else 'incomplete')
+        todo = work_left(s, outcomes) if reason == 'incomplete' and not args.force else []
+        if todo:
+            s.emit({'ok': False, 'error': 'work_left', 'time_left_s': round(float(d['limit_s']) - s.used(), 1), 'todo': todo,
+                    'hint': 'Nothing was found yet and there is time. Do what `todo` names, then finish. '
+                            'shot.py finish --force stops here; the result will then say "incomplete".'}, SS.EXIT_ERROR)
     out_shot = C.out_dir() / C.safe_name(s.sid)
-    rejected = [{'cand_id': c['cand_id'], 'kind': c['lane'], 'url': c.get('url'), 'title': (c.get('title') or '')[:90],
+    rejected = [{'cand_id': c['cand_id'], 'kind': c['lane'], 'engine': c.get('engine'), 'url': c.get('url'),
+                 'title': (c.get('title') or '')[:90],
                  'reason': (c.get('verdict') or {}).get('reject_reason') or c.get('reject_reason')}
                 for c in s.cands(state=('rejected', 'blocked', 'source_blocked'))][:40]
-    unread = [{'cand_id': c['cand_id'], 'kind': c['lane'], 'url': c.get('url'), 'title': (c.get('title') or '')[:90],
-               'state': c.get('state')}
+    unread = [{'cand_id': c['cand_id'], 'kind': c['lane'], 'engine': c.get('engine'), 'url': c.get('url'),
+               'title': (c.get('title') or '')[:90], 'state': c.get('state')}
               for c in s.cands(state=('new', 'thumbed', 'reserve', 'shortlisted', 'meta', 'coarse', 'windowed', 'fine',
                                       'full', 'accepted'))]
     unread_total, unread = len(unread), unread[:10]
@@ -462,6 +520,8 @@ def main():
     p.add_argument('--lane', choices=[SS.VIDEO, SS.IMAGE], default=SS.IMAGE)
     p.add_argument('--keep')
     p.add_argument('--reject')
+    p.add_argument('--reject-rest', metavar='CODE',
+                   help='reject every candidate not named in --keep: videos by their titles, pictures by their thumbnails')
     p.set_defaults(fn=cmd_shortlist)
 
     p = sub.add_parser('judge')
@@ -487,6 +547,7 @@ def main():
 
     p = sub.add_parser('finish')
     p.add_argument('--shot-id')
+    p.add_argument('--force', action='store_true', help='finish although nothing was found and work and time are left')
     p.set_defaults(fn=cmd_finish)
 
     args = ap.parse_args()
