@@ -133,6 +133,10 @@ def cmd_begin(args):
         C.emit({'ok': True, 'shot_id': sid, 'result': result})
     limit, cap = SS.limits_for('hero' if shot.get('tier') == 'hero' else 'standard', lanes, cfg,
                                args.time_limit or limit_in)
+    if not (args.time_limit or limit_in) and SS.IMAGE in lanes and stills.is_document(shot):
+        # a document page is found by rewriting the query, round after round; each round also asks the scanned
+        # pages of archive.org, which takes longer than the picture engines
+        limit += float(cfg['time'].get('document_extra_s') or 0)
     d = SS.new_state(shot, ctx, list(exclude) + list(args.exclude or []), lanes, limit, cap)
     s = SS.Shot(sid, d)
     SS.set_active(sid)

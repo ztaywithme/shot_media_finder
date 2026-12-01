@@ -66,6 +66,7 @@ time:
     standard: {image: 180, video: 300, both: 480}
     hero: {image: 300, video: 420, both: 720}
   video_cap_s: {standard: 300, hero: 420}   # shots with both lanes: the video lane stops here
+  document_extra_s: 120            # added to the limit of a document shot (a Radio Shack ad took 143 of 180 s)
   finalize_reserve_s: 20
   max_gap_s: 120                   # a pause between two commands counts at most this much (VM restarts do not eat the limit)
   active_stale_s: 900              # an active shot with no command for this long no longer blocks another shot

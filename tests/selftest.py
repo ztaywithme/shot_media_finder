@@ -1404,8 +1404,17 @@ def test_document_pages_by_printed_words():
     rows = T.rank_leaves([par(2, 'CATALOG ' + hit('Realistic')), par(40, hit('Realistic') + ' stereo ' + hit('199.95')),
                           par(33, 'Dual-Cassette With ' + hit('High-Speed') + ' ' + hit('Dubbing') + ' only ' + hit('199.95')),
                           par(40, 'more ' + hit('Realistic')), {'text': 'no page', 'par': [{}]}], most=2)
-    assert [r['leaf'] for r in rows] == [33, 2], 'most different words first; the front-matter match keeps second place'
+    assert [r['leaf'] for r in rows] == [33, 2], 'the leaf with the rare words first; the front-matter match keeps second place'
     assert rows[0]['terms'] == 3 and rows[0]['text'].startswith('Dual-Cassette With High-Speed Dubbing') and rows[0]['w'] == 2550
+    # a volume of hearings on a bill: the bill number stands on every page, in several OCR spellings; the words that
+    # stand on one page only ("Be it enacted") name the printed bill
+    volume = [par(n, hit('S. 1739') + ' was discussed, ' + hit('S- 1739') + ' and ' + hit('S$.1739')) for n in range(20, 60)]
+    volume += [par(915, hit('Home Audio Recording Act') + ' ' + hit('S$.1739') + ' ' + hit('S.1739')),
+               par(11, hit('S. 1739') + ' A BILL ' + hit('Be it enacted') + ' by the Senate'),
+               par(11, 'may be cited as the ' + hit('Home Audio Recording Act')), par(2, hit('HOME AUDIO RECORDING ACT'))]
+    rows = T.rank_leaves(volume, most=2)
+    assert [r['leaf'] for r in rows] == [11, 2], [(r['leaf'], r['terms']) for r in rows]
+    assert rows[0]['terms'] == 3, 'three OCR spellings of the bill number are one term'
 
     shot = {'doc_quote': 'one cent for each minute', 'doc_query': 'S. 1739 bill text', 'subject': {'era': '1985'}}
     assert T.shot_queries(shot, ['Mathias royalty hearing', 'blank tape levy', 'Senate Judiciary']) == [
@@ -1459,8 +1468,13 @@ def test_document_pages_by_printed_words():
     assert r['thumbnail_src'].endswith('/page/leaf33_w400.jpg') and r['resolution'] == '2550x3300' and r['author'] == 'Tandy'
     assert r['url'] == 'https://archive.org/details/cat1984/page/leaf33' and r['content'].startswith('High-Speed Dubbing 199.95')
     assert sum('/metadata/' in u for u in asked) == 2, 'only the items that are kept are opened'
-    kept, count, dropped = searx.process(rows, 'image', 15, C.config()['blocklist'], [], set(), limits={'min_short': 400})
+    assert r['key'] == 'iapage:cat1984/cat1984/33'
+    seen = set()
+    kept, count, dropped = searx.process(rows, 'image', 15, C.config()['blocklist'], [], seen, limits={'min_short': 400})
     assert len(kept) == 4 and count == {'archive.org text': 4} and kept[0]['declared_w'] == 2550, (count, dropped)
+    again = [dict(rows[0], img_src=rows[0]['img_src'].replace('archive.org', 'ia601509.us.archive.org'))]
+    kept, count, dropped = searx.process(again, 'image', 15, C.config()['blocklist'], [], seen, limits={'min_short': 400})
+    assert kept == [] and dropped == {'duplicate': 1}, 'the same page from another server of the item is the same page'
 
     import search as S                                   # a document shot is told so, and archives come first
     doc = dict(SHOT, subject={'entity': 'Printed S. 1739', 'entity_type': 'document'}, allowed_sources=['document_page'])
@@ -1468,6 +1482,13 @@ def test_document_pages_by_printed_words():
     import shot as SH
     assert SH.brief({'shot': dict(doc, doc_quote='one cent for each minute')})['document_shot'] is True
     assert 'document_shot' not in SH.brief({'shot': SHOT})
+    close_active()                                       # a document shot gets more time; a given limit is kept as given
+    rc, j = cli('shot.py', 'begin', '--shot', shot_file(dict(doc, shot_id='t010_doc')))
+    assert rc == 0 and j['clock']['limit_s'] == 300 and j['brief']['document_shot'] is True, j
+    cli('shot.py', 'finish', '--force')
+    rc, j = cli('shot.py', 'begin', '--shot', shot_file(dict(doc, shot_id='t010_doc2')), '--time-limit', '200')
+    assert rc == 0 and j['clock']['limit_s'] == 200, j
+    cli('shot.py', 'finish', '--force')
 
 
 def test_doctor_tls_through_proxy():

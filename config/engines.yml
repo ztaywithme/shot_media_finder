@@ -128,4 +128,4 @@ image:
 # allowed_sources of the plan -> which lane may run
 lanes:
   video: [youtube_real, stock_video]
-  image: [archive_scan, press_photo, product_photo, stock_photo, commons]
+  image: [archive_scan, press_photo, product_photo, stock_photo, commons, document_page]

@@ -243,9 +243,15 @@ def main():
     if args.no_restart and not args.check:
         C.emit(dict(report, ok=True, verified=False))
     try:
-        live = live_registry(sx['url'])
-    except Exception as e:  # noqa: BLE001
-        C.emit(dict(report, ok=False, error='registry_unreachable', detail=str(e)[:200]), 1)
+        live = live_registry(sx['url'], wait_s=8)
+    except Exception:  # noqa: BLE001
+        # SearXNG is simply not running (a replaced VM keeps the files, not the processes): start it, then ask again
+        r = C.run(['bash', str(C.SKILL_DIR / 'install' / 'searxng_start.sh')], 90, env=C.searxng_env(cfg))
+        report['started'] = 'ok' if r['rc'] == 0 else C.tail(r['err'] or r['out'], 200)
+        try:
+            live = live_registry(sx['url'], wait_s=40)
+        except Exception as e:  # noqa: BLE001
+            C.emit(dict(report, ok=False, error='registry_unreachable', detail=str(e)[:200]), 1)
     on = sorted(n for n, dis in want.items() if not dis and live.get(n) is True)
     off = sorted(n for n, dis in want.items() if dis and live.get(n) is False)
     absent = sorted(n for n in want if n not in live)

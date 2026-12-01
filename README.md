@@ -173,13 +173,15 @@ Shot mà plan đánh dấu là tài liệu (dự luật, trang bìa báo cáo, q
 
 API này đọc truy vấn theo luật riêng, đo ngày 2026-12-01: nhiều từ viết liền là một cụm chính xác; mỗi từ đặt trong ngoặc kép riêng thì tất cả phải có trong cùng một tài liệu. `Copycode evaluation` không ra gì, còn `"Copycode" "evaluation"` ra 187 tài liệu. Skill tự viết lại truy vấn theo dạng đó và rút ngắn dần cho tới khi có kết quả; `text_search` trong câu trả lời của `search.py` cho biết dạng nào đã trả lời.
 
-Đã thử thật trên máy Windows này với plan thật, chưa chạy trên Muse:
+Trong một tài liệu, trang được chọn theo từ hiếm: một từ của truy vấn chỉ có ở vài trang thì chỉ ra đúng trang, còn từ có ở hàng trăm trang (số dự luật trong tập điều trần về chính dự luật đó) thì không nói lên gì. Các cách viết khác nhau do OCR của cùng một từ ("S. 1739", "S- 1739") được tính là một.
 
-- "Printed S. 1739, Home Audio Recording Act of 1985": ra trang bìa tập điều trần Thượng viện về S. 1739, bản scan 2550×4206, đi trọn tới kết quả.
-- "Radio Shack Realistic dual-cassette deck advertisement": ra các trang catalog Radio Shack 1985 đến 1987 có mục "Dual-Cassette With High-Speed Dubbing" và một trang báo có quảng cáo Radio Shack. Catalog 1984 cũng ra, nhưng chưa đúng trang.
-- Câu trích không có nguyên văn trong tài liệu (ví dụ điều khoản được diễn đạt lại) thì phải dựa vào truy vấn Muse tự viết.
+Đã chạy trên Muse với ba shot của plan thật (`document_search` của doctor báo `ok`, tức API và ảnh trang đi qua được proxy của máy):
 
-Sách còn bản quyền chỉ cho mượn trên archive.org bị bỏ qua, vì trang của chúng không tải được.
+- "Radio Shack Realistic dual-cassette deck advertisement, $199.95 (1984)": tìm được đúng quảng cáo nguyên trang năm 1984 ("Only $199.95 at Radio Shack", Realistic SCT-70), in trong một cuốn lịch học của Memphis State University. Trang này đến từ truy vấn Muse tự viết ở lượt thứ ba, dùng 143 trong 180 giây; shot tài liệu nay được thêm 120 giây.
+- "Text of 17 U.S.C. § 1008": tìm được trang U.S. Code in nguyên văn điều khoản, ở ngay lượt đầu.
+- "Printed S. 1739, Home Audio Recording Act of 1985": lần đó không tìm được. Bản in dự luật nằm ở trang scan 11 của tập điều trần, nhưng cách xếp hạng trang cũ không đưa nó ra. Cách xếp hạng theo từ hiếm đã sửa việc này (thử trên máy Windows: trang 11 đứng đầu với chính truy vấn của Muse); chưa chạy lại trên Muse.
+
+Câu trích không có nguyên văn trong tài liệu (ví dụ điều khoản được diễn đạt lại) thì phải dựa vào truy vấn Muse tự viết. Sách còn bản quyền chỉ cho mượn trên archive.org bị bỏ qua, vì trang của chúng không tải được.
 
 Giới hạn đã biết:
 - Phụ đề YouTube không lấy được từ máy Muse (YouTube trả 429). Bước phụ đề là tùy chọn nên shot vẫn chạy.

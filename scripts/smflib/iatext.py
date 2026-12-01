@@ -129,9 +129,13 @@ def fts(q, size=8, timeout=15):
 
 def rank_leaves(matches, most=3):
     """The answer of a search inside one item -> its best leaves, as rows {'leaf', 'w', 'h', 'hits', 'terms', 'text'}.
-    The leaf that holds the most different words of the query is the page meant. A match within the first leaves is
-    the title page or the contents, which a "title page" shot wants: it keeps the second place."""
-    by_leaf = {}
+    A term of the query that stands on few leaves says where the page is; one that stands on hundreds (the bill
+    number in a volume of hearings on that bill) says nothing. So each term weighs 1 / (leaves it stands on) and a
+    leaf scores the sum over its terms: in the hearings on S. 1739, "Be it enacted" stands on one leaf, the printed
+    bill. OCR spellings of one term ("S. 1739", "S- 1739", "S$.1739") count as that one term.
+    A match within the first leaves is the title page or the contents, which a "title page" shot wants: it keeps
+    the second place."""
+    by_leaf, where = {}, {}
     for m in matches or []:
         par = (m.get('par') or [{}])[0]
         if par.get('page') is None:
@@ -140,14 +144,19 @@ def rank_leaves(matches, most=3):
         row = by_leaf.setdefault(leaf, {'leaf': leaf, 'w': int(par.get('page_width') or 0),
                                         'h': int(par.get('page_height') or 0), 'hits': 0, 'terms': set(), 'text': ''})
         raw = str(m.get('text') or '')
-        found = {t.strip().lower() for t in MATCHED.findall(raw)}
+        found = {re.sub(r'[^a-z0-9]+', '', t.lower()) for t in MATCHED.findall(raw)} - {''}
         row['hits'] += max(1, len(found))
-        if not row['text'] or len(found) > len(row['terms']):
+        if not row['text'] or len(found) > 1:
             row['text'] = re.sub(r'\s+', ' ', MARK.sub('', raw)).strip()[:240]
         row['terms'] |= found
+        for t in found:
+            where.setdefault(t, set()).add(leaf)
     if not by_leaf:
         return []
-    order = sorted(by_leaf, key=lambda k: (-len(by_leaf[k]['terms']), -by_leaf[k]['hits'], k))
+
+    def score(leaf):
+        return sum(1.0 / len(where[t]) for t in by_leaf[leaf]['terms'])
+    order = sorted(by_leaf, key=lambda k: (-score(k), -by_leaf[k]['hits'], k))
     front = min(by_leaf)
     if front <= 5 and front in order[1:]:
         order.remove(front)
@@ -170,11 +179,13 @@ def pages(item, q, most=3, timeout=15):
         {'item_id': ident, 'doc': doc, 'path': folder, 'q': q}), timeout)
     rows = rank_leaves(inside.get('matches'), most)
     has_zip = any(f.get('name') == f'{doc}_jp2.zip' for f in meta.get('files') or [])
+    name = doc.rsplit('/', 1)[-1]                    # a book in a sub-folder: inside its zip the folder is not repeated
     for row in rows:
         leaf = row['leaf']
+        row['key'] = f'iapage:{ident}/{doc}/{leaf}'  # the same page whichever of the item's servers answers
         if doc != ident and has_zip:                 # a second book inside the item: name its own scan file
             base = (f'https://{server}/BookReader/BookReaderImages.php?' + urllib.parse.urlencode(
-                {'zip': f'{folder}/{doc}_jp2.zip', 'file': f'{doc}_jp2/{doc}_{leaf:04d}.jp2', 'id': ident, 'rotate': 0}))
+                {'zip': f'{folder}/{doc}_jp2.zip', 'file': f'{name}_jp2/{name}_{leaf:04d}.jp2', 'id': ident, 'rotate': 0}))
             row.update(full=base + '&scale=1', thumb=base + '&scale=4')
         else:
             base = f'https://archive.org/download/{urllib.parse.quote(ident)}/page/leaf{leaf}'
@@ -214,7 +225,7 @@ def candidates(q, era=None, items=4, pages_per_item=3, left=lambda: 30.0):
             year = item['year'] if isinstance(item['year'], int) else None
             for row in rows:
                 out.append({
-                    'engine': ENGINE, 'engines': [ENGINE],
+                    'engine': ENGINE, 'engines': [ENGINE], 'key': row.get('key'),
                     'title': f"{item['title'][:70]}{f' ({year})' if year else ''}, scan page {row['leaf']}",
                     'content': row['text'] or item['snippet'][:240], 'author': item['creator'][:80],
                     'publishedDate': str(year or ''), 'img_src': row['full'], 'thumbnail_src': row['thumb'],

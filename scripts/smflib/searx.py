@@ -136,7 +136,9 @@ def process(results, lane, per_engine, blocklist, exclude, seen, allowed_hosts=N
             if not (src.startswith('http') or src.startswith('ia:')):
                 dropped['no_img_src'] += 1
                 continue
-            key, host, media_url = image_key(src), ('archive.org' if src.startswith('ia:') else host_of(src)), src
+            # a result may name its own key: one scanned page is one picture whichever server hands it out
+            key = str(r.get('key') or image_key(src))
+            host, media_url = ('archive.org' if src.startswith('ia:') else host_of(src)), src
         author = str(r.get('author') or r.get('source') or '')
         if host_in(host, domains) or host_in(host_of(page), domains):
             dropped['blocklist_domain'] += 1
