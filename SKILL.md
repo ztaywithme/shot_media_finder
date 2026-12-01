@@ -56,7 +56,17 @@ Prefer B-roll, product and mechanism footage over talking heads. Avoid takes wit
 4. Judge each one: `shot.py judge --cand iNN --stage full --nf … --fi … --eq … --tf … --usable-as … --crop169 yes --obs "what is seen"`. For a document shot add `--text-readable yes|no`.
 5. When `stop_lane` is true, go to finish.
 6. If every shortlisted picture failed, shortlist the next best from the reserve and run `image_full.py` again before searching another round.
-7. Next round: `search.py --lane image --queries "…" "…"` with rewritten queries. There are three rounds: web engines, archives, backup engines (archives come first for archive or commons shots).
+7. Next round: `search.py --lane image --queries "…" "…"` with rewritten queries. There are three rounds: web engines, archives, backup engines (archives come first for archive, commons or document shots).
+
+### Document shots
+
+When `brief` says `document_shot: true`, the shot wants a page with printed words on it: a bill, a report's title page, an advertisement, a newspaper page. In every round `search.py` then also searches the scanned books, magazines, catalogues and hearings of archive.org by the words printed on their pages. Those candidates have the engine `archive.org text`; each is one scanned page.
+
+- `text_search` in the answer lists, per query: what was `asked`, the form that answered (`query`; null when nothing did), and how many items and pages it gave.
+- The first query is always the plan's `doc_quote`, the words it expects to read on the document.
+- Write your own queries for it in this form: `--queries '"dual cassette" "199.95" "high-speed dubbing"'`. Every term stands in double quotes of its own and all of them must be printed somewhere in the same item; words written next to each other without quotes count as one exact phrase. Use two to four terms: a phrase printed on the document, a name, a number. No sentences, no bare years, no words like scan, pdf, advertisement or report.
+- `image_thumbs.py` lays document pages out upright and lists, for each scanned page, its `title` (item, year, scan page) and `text` (the printed words that answered). Shortlist the page that shows what the shot names, not one that merely mentions it.
+- Judge with `--text-readable yes|no`. A page from a later reprint, a book quoting the document or a hearing printing the bill is `representative` at best unless the shot's `evidence_contract` accepts it; say which it is in `--obs`.
 
 ## How to score
 
@@ -88,7 +98,7 @@ In `--obs` write what is actually visible: subjects, readable text, brands and m
 |---|---|
 | `doctor.py preflight` | 70000 |
 | `shot.py begin`, `status`, `shortlist`, `judge`, `finish`, `plan` | 15000 |
-| `search.py --lane video\|image [--queries …]` | 50000 |
+| `search.py --lane video\|image [--queries …]` | 65000 |
 | `video_meta.py --cand vNN [vNN]` | 45000 |
 | `video_subs.py --cand vNN [--terms …] [--dump]` | 30000 |
 | `video_coarse.py --cand vNN [--spans a-b,…]` | 95000 |

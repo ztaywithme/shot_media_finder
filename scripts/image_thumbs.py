@@ -16,8 +16,14 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from smflib import common as C          # noqa: E402
+from smflib import iatext               # noqa: E402
 from smflib import sheets               # noqa: E402
 from smflib import shotstate as SS      # noqa: E402
+from smflib import stills               # noqa: E402
+
+
+def scanned(c):
+    return c.get('engine') == iatext.ENGINE
 
 
 def main():
@@ -77,14 +83,19 @@ def main():
             c.update(state='thumbed', dhash=h, thumb=str(path))
             size = f"{c['declared_w']}x{c['declared_h']}" if c.get('declared_w') else '?'
             cells.append((small, f"{c['cand_id']}  {size}  {c.get('host', '')[:20]}", False))
-            table.append({'id': c['cand_id'], 'title': (c.get('title') or '')[:80], 'host': c.get('host'),
-                          'page': c.get('page_url'), 'declared': size, 'engine': c.get('engine')})
+            row = {'id': c['cand_id'], 'title': (c.get('title') or '')[:110 if scanned(c) else 80], 'host': c.get('host'),
+                   'page': c.get('page_url'), 'declared': size, 'engine': c.get('engine')}
+            if scanned(c):                           # the words of the page that answered the query
+                row['text'] = (c.get('content') or '')[:200]
+            table.append(row)
         if not cells:
             st.note = 'no thumbnails'
             s.emit({'ok': False, 'error': 'no_thumbnails', 'failed': failed, 'duplicates': dups,
                     'hint': 'search.py --lane image for the next round.'}, SS.EXIT_ERROR)
         n = len(list(s.sub('sheets').glob('thumbs_*_1.jpg'))) + 1
-        paths = sheets.sheets(cells, s.sub('sheets') / f'thumbs_{n}', 4, 12, (320, 240))
+        # document pages are upright and carry text: taller cells, fewer per sheet
+        layout = (4, 8, (320, 440)) if stills.is_document(s.d['shot']) else (4, 12, (320, 240))
+        paths = sheets.sheets(cells, s.sub('sheets') / f'thumbs_{n}', *layout)
         st.note = f'{len(cells)} thumbnails'
         s.emit({'ok': True, 'sheets': paths, 'candidates': table, 'thumbnails': len(cells), 'failed': failed,
                 'duplicates_removed': dups, 'still_unread': len(s.cands(SS.IMAGE, 'new')),

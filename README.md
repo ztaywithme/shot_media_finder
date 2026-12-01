@@ -134,7 +134,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 32 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 33 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Đọc metadata thật của một video YouTube qua code của skill, và chọn đúng storyboard 320×180, 5 giây mỗi ô.
 - Mở shot từ file `vs_sequence_plan.json` thật (201 shot).
 - Phần chẩn đoán TLS của `doctor.py` (trực tiếp và qua một proxy CONNECT dựng tạm), và yt-dlp thật đọc metadata bằng kho chứng chỉ của máy.
@@ -167,9 +167,21 @@ Một plan 5 shot chạy hết ở chế độ cả plan (`shot.py plan`), khôn
 - Truy vấn mặc định ghép nguyên văn tên chủ thể với mô tả thời kỳ, ra những câu như "… early 1980s preferred". Nay chỉ lấy vế đầu của chủ thể và một năm.
 - Một shot kết thúc ở giây 95 trong 480 dù còn ứng viên video chưa đọc. Nay `shot.py finish` từ chối khi chưa tìm được gì mà còn việc và còn giờ, nêu việc cần làm; ứng viên rõ ràng không hợp có thể loại theo tiêu đề bằng `shortlist --reject-rest`. Lần chạy lại kết thúc `exhausted` với mọi ứng viên đã được xử lý.
 
-Giới hạn đã biết:
+## Shot cần trang tài liệu
 
-- Shot cần trang tài liệu (dự luật, Congressional Record) gần như không tìm được: tìm ảnh trên archive.org trả về logo và ảnh không liên quan, còn tài liệu scan nằm ở loại `texts` mà skill chưa tìm.
+Shot mà plan đánh dấu là tài liệu (dự luật, trang bìa báo cáo, quảng cáo in, trang báo) được tìm thêm bằng một nguồn riêng: các trang scan trên archive.org, tìm theo chữ in trên trang. Skill hỏi API tìm toàn văn của archive.org, rồi hỏi tiếp trong từng tài liệu xem trang nào chứa các từ đó, và đưa ảnh của trang đó vào làm ứng viên (engine `archive.org text`). Truy vấn đầu tiên luôn là `doc_quote` của plan.
+
+API này đọc truy vấn theo luật riêng, đo ngày 2026-12-01: nhiều từ viết liền là một cụm chính xác; mỗi từ đặt trong ngoặc kép riêng thì tất cả phải có trong cùng một tài liệu. `Copycode evaluation` không ra gì, còn `"Copycode" "evaluation"` ra 187 tài liệu. Skill tự viết lại truy vấn theo dạng đó và rút ngắn dần cho tới khi có kết quả; `text_search` trong câu trả lời của `search.py` cho biết dạng nào đã trả lời.
+
+Đã thử thật trên máy Windows này với plan thật, chưa chạy trên Muse:
+
+- "Printed S. 1739, Home Audio Recording Act of 1985": ra trang bìa tập điều trần Thượng viện về S. 1739, bản scan 2550×4206, đi trọn tới kết quả.
+- "Radio Shack Realistic dual-cassette deck advertisement": ra các trang catalog Radio Shack 1985 đến 1987 có mục "Dual-Cassette With High-Speed Dubbing" và một trang báo có quảng cáo Radio Shack. Catalog 1984 cũng ra, nhưng chưa đúng trang.
+- Câu trích không có nguyên văn trong tài liệu (ví dụ điều khoản được diễn đạt lại) thì phải dựa vào truy vấn Muse tự viết.
+
+Sách còn bản quyền chỉ cho mượn trên archive.org bị bỏ qua, vì trang của chúng không tải được.
+
+Giới hạn đã biết:
 - Phụ đề YouTube không lấy được từ máy Muse (YouTube trả 429). Bước phụ đề là tùy chọn nên shot vẫn chạy.
 - Chạy nhiều shot liên tiếp trên một máy làm các engine bị giới hạn tần suất và SearXNG tạm ngưng chúng: đến shot thứ năm, 7 trong 13 engine ảnh không trả lời. Các truy vấn của một lượt nay được gửi lần lượt, cách nhau một giây, thay vì cùng lúc.
 

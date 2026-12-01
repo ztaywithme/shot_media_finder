@@ -82,7 +82,7 @@ time:
     image_full: 25
   # Hard cap of one step. Every child process is killed at min(this, time left).
   step_timeout_s:
-    search: 45
+    search: 60
     video_meta: 40
     video_subs: 25
     video_coarse: 90
@@ -119,4 +119,5 @@ doctor:
   tls_hosts: [www.youtube.com, i.ytimg.com, github.com]   # the last one is a comparison: is every host re-signed?
   test_video_url: "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
   test_image_query: "Howard Johnson restaurant 1965"
+  test_text_query: '"Home Audio Recording Act"'              # scanned pages of archive.org, for document shots
   test_video_query: "1960s diner interior footage"

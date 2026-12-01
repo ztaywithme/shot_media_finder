@@ -19,8 +19,10 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from smflib import common as C          # noqa: E402
+from smflib import iatext               # noqa: E402
 from smflib import searx                # noqa: E402
 from smflib import shotstate as SS      # noqa: E402
+from smflib import stills               # noqa: E402
 
 VIDEO_WORDS = re.compile(r'\b(video|videos|footage|clip|clips|b-roll|broll)\b', re.I)
 
@@ -116,7 +118,8 @@ def main():
         def ask_api(q):
             out = []
             for api in g['api']:
-                if api == 'archive_org' and st.left(3) > 4:
+                # for a document shot the scanned-page search replaces archive.org's picture items (logos, drawings)
+                if api == 'archive_org' and st.left(3) > 4 and not (lane == SS.IMAGE and text_queries):
                     try:
                         out += searx.ia_search(q, 'movies' if lane == SS.VIDEO else 'image', int(lc['per_engine']),
                                                min(15, st.left(3)))
@@ -124,9 +127,30 @@ def main():
                         errors.append(f'archive.org: {type(e).__name__}')
             return out
 
+        # A document shot (a bill, a report, an advertisement, a newspaper page) is also searched by the words printed
+        # on it: scanned pages on archive.org, in every round.
+        tc = cfg['image'].get('text_search') or {}
+        text_queries = (iatext.shot_queries(shot, queries, int(tc.get('queries') or 4), own=bool(args.queries))
+                        if lane == SS.IMAGE and tc.get('enabled', True) and stills.is_document(shot) else [])
+        text_info = []
+
+        def ask_text(q):
+            if st.left(3) < 8:
+                return []
+            try:
+                rows, info = iatext.cached_candidates(q, (shot.get('subject') or {}).get('era'), int(tc.get('items') or 4),
+                                                      int(tc.get('pages_per_item') or 2), lambda: st.left(4),
+                                                      float(sx['cache_ttl_s']))
+                text_info.append({k: info.get(k) for k in ('asked', 'query', 'items_found', 'pages')})
+                return rows
+            except Exception as e:  # noqa: BLE001
+                errors.append(f'archive.org text: {type(e).__name__}')
+                return []
+
         per_query, on_topic, off_query = [], {}, {}
         gap = float(sx.get('query_gap_s') or 0)
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            text_futs = [ex.submit(ask_text, q) for q in text_queries]
             api_futs = [ex.submit(ask_api, q) for q in queries] if g['api'] else []
             # One query after the other: three at once reach each engine as a burst, and engines answer a burst
             # with a rate limit that SearXNG turns into an hour-long suspension.
@@ -150,6 +174,7 @@ def main():
                     unresponsive[str(name)] = str(why)
             for f in api_futs:
                 per_query.append(f.result())
+            per_query = [f.result() for f in text_futs] + per_query      # scanned pages are read first
 
         if g['engines'] and not per_query and errors:
             st.note = 'searxng unreachable'
@@ -179,12 +204,16 @@ def main():
             dropped['off_query_engine'] = sum(off_query.values())
         L['off_query'] = sorted(set(L.get('off_query') or []) | set(off_query))
         out = {'ok': True, 'lane': lane, 'round': rnd, 'rounds_total': len(groups), 'group': g['name'],
-               'engines': g['engines'] + g['api'], 'queries': queries, 'new_candidates': len(ids),
+               'engines': g['engines'] + g['api'] + ([iatext.ENGINE] if text_queries else []), 'queries': queries,
+               'new_candidates': len(ids),
                'kept_per_engine': count, 'dropped': dropped, 'unresponsive_engines': unresponsive,
                # per engine: [results showing a word of their query, results]; an engine far below its
                # neighbours answered something else
                'on_topic': {e: f'{h}/{t}' for e, (h, t) in on_topic.items()},
                'off_query_engines': sorted(off_query) or None,
+               # document shots: what the full-text search of scanned pages was asked, the form that answered
+               # (null = nothing did) and how many items and pages it gave
+               'text_search': text_info or None,
                'errors': [C.scrub(e)[:160] for e in errors] or None, 'served_from_cache': cached or None}
         if lane == SS.VIDEO:
             top = int(cfg['video']['deep_read_max'])

@@ -1380,6 +1380,96 @@ def test_picture_that_is_no_picture():
     assert raw is None and pic is None and note.startswith('the server sent a web page') and 'names no og:image' in note, note
 
 
+def test_document_pages_by_printed_words():
+    """Document shots: scanned pages of archive.org found by their printed words. Queries are written the way that
+    search reads them (each term in quotes of its own), shortened until something answers; inside an item the page
+    with the most different words wins; borrow-only books and films are left out."""
+    from smflib import iatext as T
+    assert T.relax('"dual cassette" "199.95"') == ['"dual cassette" "199.95"', '"199.95" "cassette" "dual"', '"199.95" "cassette"']
+    assert T.relax('Radio Shack Realistic dual cassette deck $199.95 advertisement 1984 high-speed dubbing') == [
+        '"Realistic" "199.95" "Radio" "Shack" "cassette"', '"Realistic" "199.95" "Radio"', '"Realistic" "199.95"']
+    assert T.relax('"high-speed dubbing $199.95 less than many ordinary decks"')[:2] == [
+        '"high-speed dubbing $199.95 less than many ordinary decks"', '"199.95" "high-speed" "dubbing" "ordinary" "less"']
+    forms = T.relax('S. 1739 99th Congress 1985 "Home Audio Recording Act" bill text Mathias')
+    assert forms[1] == '"Home Audio Recording Act" "1739" "99th" "Congress"' and forms[2] == '"Home Audio Recording Act"', \
+        f'a bill number is no year: {forms}'
+    assert T.telling('National Bureau of Standards evaluation of CBS Copycode system report 1988')[:3] == ['National', 'Standards', 'Copycode']
+    assert T.relax('') == [] and len(T.relax('one two three four five six seven "a phrase" eight')) <= 5
+    assert (T.era_window('1978-1980'), T.era_window('late 1980s'), T.era_window('1992-present'), T.era_window('1981'),
+            T.era_window('undated')) == ((1978, 1980), (1980, 1989), (1992, 2100), (1981, 1981), None)
+
+    def par(leaf, text):
+        return {'text': text, 'par': [{'page': leaf, 'page_width': 2550, 'page_height': 3300}]}
+    hit = '<IA_FTS_MATCH>{}</IA_FTS_MATCH>'.format
+    rows = T.rank_leaves([par(2, 'CATALOG ' + hit('Realistic')), par(40, hit('Realistic') + ' stereo ' + hit('199.95')),
+                          par(33, 'Dual-Cassette With ' + hit('High-Speed') + ' ' + hit('Dubbing') + ' only ' + hit('199.95')),
+                          par(40, 'more ' + hit('Realistic')), {'text': 'no page', 'par': [{}]}], most=2)
+    assert [r['leaf'] for r in rows] == [33, 2], 'most different words first; the front-matter match keeps second place'
+    assert rows[0]['terms'] == 3 and rows[0]['text'].startswith('Dual-Cassette With High-Speed Dubbing') and rows[0]['w'] == 2550
+
+    shot = {'doc_quote': 'one cent for each minute', 'doc_query': 'S. 1739 bill text', 'subject': {'era': '1985'}}
+    assert T.shot_queries(shot, ['Mathias royalty hearing', 'blank tape levy', 'Senate Judiciary']) == [
+        '"one cent for each minute"', 'S. 1739 bill text', 'Mathias royalty hearing', 'blank tape levy']
+    assert T.shot_queries(shot, ['"blank tape" "one cent"'], own=True)[0] == '"blank tape" "one cent"', 'the judge own queries go first'
+    assert T.shot_queries({}, ['only this']) == ['only this']
+    assert T.shot_queries({'doc_query': 'Radio Shack Realistic dual cassette deck $199.95 advertisement 1984'},
+                          ['Radio Shack Realistic dual cassette deck 199.95 ad', 'Realistic SCR dual cassette']) == [
+        'Radio Shack Realistic dual cassette deck $199.95 advertisement 1984', 'Realistic SCR dual cassette'], \
+        'two wordings that become the same search are asked once'
+
+    asked = []
+
+    def fake(url, timeout):
+        asked.append(url)
+        if url.startswith(T.FTS_URL):
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)['q'][0]
+            if q.startswith('"high-speed dubbing $199.95'):          # the plan's quote is not printed word for word
+                return {'hits': {'total': 0, 'hits': []}}
+
+            def item(ident, year, mediatype='texts', collection=('magazine_rack',), title=None):
+                return {'_id': ident + '|x', 'highlight': {'text': ['{{{High-Speed}}} dubbing']},
+                        'fields': {'identifier': [ident], 'filename': [ident + '_hocr_searchtext.txt.gz'], 'meta_year': [year],
+                                   'meta_mediatype': [mediatype], 'meta_collection': list(collection),
+                                   'meta_title': [title or f'Catalog {year}'], 'meta_publisher': ['Tandy']}}
+            return {'hits': {'total': 474, 'hits': [item('cat1990', 1990), item('lendme', 1984, collection=('inlibrary',)),
+                                                    item('film1984', 1984, mediatype='movies'), item('cat1984', 1984),
+                                                    item('cat1984', 1984)]}}
+        if '/metadata/' in url:
+            ident = url.rsplit('/', 1)[1]
+            return {'server': 'ia8.example', 'dir': f'/1/items/{ident}', 'files': [{'name': f'{ident}_jp2.zip'}]}
+        if '/fulltext/inside.php' in url:
+            return {'indexed': True, 'matches': [par(2, hit('199.95')), par(33, hit('High-Speed') + ' ' + hit('Dubbing') + ' ' + hit('199.95'))]}
+        raise AssertionError(url)
+
+    import urllib.parse
+    real = T._get_json
+    T._get_json = fake
+    try:
+        rows, info = T.candidates('"high-speed dubbing $199.95 less than many ordinary decks"', '1984', items=3,
+                                  pages_per_item=2, left=lambda: 30.0)
+    finally:
+        T._get_json = real
+    assert info['tried'] == ['"high-speed dubbing $199.95 less than many ordinary decks"', '"199.95" "high-speed" "dubbing" "ordinary" "less"']
+    assert info['query'] == info['tried'][1] and info['items_found'] == 474 and info['pages'] == 4, info
+    assert [r['title'] for r in rows] == ['Catalog 1984 (1984), scan page 33', 'Catalog 1984 (1984), scan page 2',
+                                          'Catalog 1990 (1990), scan page 33', 'Catalog 1990 (1990), scan page 2'], \
+        'the shot years first; the borrow-only book, the film and the repeated item are left out'
+    r = rows[0]
+    assert r['engine'] == 'archive.org text' and r['img_src'] == 'https://archive.org/download/cat1984/page/leaf33.jpg'
+    assert r['thumbnail_src'].endswith('/page/leaf33_w400.jpg') and r['resolution'] == '2550x3300' and r['author'] == 'Tandy'
+    assert r['url'] == 'https://archive.org/details/cat1984/page/leaf33' and r['content'].startswith('High-Speed Dubbing 199.95')
+    assert sum('/metadata/' in u for u in asked) == 2, 'only the items that are kept are opened'
+    kept, count, dropped = searx.process(rows, 'image', 15, C.config()['blocklist'], [], set(), limits={'min_short': 400})
+    assert len(kept) == 4 and count == {'archive.org text': 4} and kept[0]['declared_w'] == 2550, (count, dropped)
+
+    import search as S                                   # a document shot is told so, and archives come first
+    doc = dict(SHOT, subject={'entity': 'Printed S. 1739', 'entity_type': 'document'}, allowed_sources=['document_page'])
+    assert [g['name'] for g in S.round_groups(C.config(), 'image', doc)] == ['archive', 'web', 'backup']
+    import shot as SH
+    assert SH.brief({'shot': dict(doc, doc_quote='one cent for each minute')})['document_shot'] is True
+    assert 'document_shot' not in SH.brief({'shot': SHOT})
+
+
 def test_doctor_tls_through_proxy():
     """A machine that reaches the internet only through HTTPS_PROXY: the TLS probe must open its stream the same way."""
     import base64

@@ -24,6 +24,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from smflib import common as C          # noqa: E402
 from smflib import scoring              # noqa: E402
 from smflib import shotstate as SS      # noqa: E402
+from smflib import stills               # noqa: E402
 
 VIDEO_PENDING = ('meta', 'coarse', 'windowed', 'fine', 'accepted')
 IMAGE_PENDING = ('shortlisted', 'full')
@@ -75,7 +76,9 @@ def brief(d):
          'hard_constraints': s.get('hard_constraints'), 'must_not': idn.get('must_not'),
          'must_show': s.get('must_show') or idn.get('must_show'), 'forbidden_literals': s.get('forbidden_literals'),
          'unit_must_avoid': ctx.get('must_avoid'), 'unit_must_preserve': ctx.get('must_preserve'),
-         'soft_prefs': s.get('soft_prefs'), 'search_hints': s.get('search_hints'), 'evidence_contract': ev or None}
+         'soft_prefs': s.get('soft_prefs'), 'search_hints': s.get('search_hints'), 'evidence_contract': ev or None,
+         # a document shot wants a page with printed words on it; doc_quote is what the plan expects to read there
+         'document_shot': stills.is_document(s) or None, 'doc_quote': s.get('doc_quote'), 'doc_query': s.get('doc_query')}
     return {k: v for k, v in b.items() if v not in (None, [], {}, '')}
 
 

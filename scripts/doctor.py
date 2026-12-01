@@ -184,6 +184,28 @@ def picture_fetch(urls):
     return last or {'ok': False, 'error': 'the answers held no picture address'}
 
 
+def document_search(cfg):
+    """Document shots: scanned pages on archive.org found by their printed words. One search, one page lookup and
+    the small picture of the page it names."""
+    from smflib import iatext
+    q = cfg['doctor'].get('test_text_query') or '"Home Audio Recording Act"'
+    out = {'query': q}
+    t0 = time.monotonic()
+    t_end = t0 + 60
+    try:
+        rows, info = iatext.candidates(q, None, items=2, pages_per_item=1, left=lambda: t_end - time.monotonic())
+        out.update(items_found=info['items_found'], pages=len(rows), search_seconds=round(time.monotonic() - t0, 1))
+        if rows:
+            t1 = time.monotonic()
+            data, _u, ctype = C.http_get(rows[0]['thumbnail_src'], timeout=20, max_bytes=4_000_000)
+            out.update(page=rows[0]['title'][:100], page_size=rows[0]['resolution'], thumbnail_bytes=len(data),
+                       thumbnail_type=ctype.split(';')[0], thumbnail_seconds=round(time.monotonic() - t1, 1))
+        out['ok'] = bool(rows) and out.get('thumbnail_bytes', 0) > 2000
+    except Exception as e:  # noqa: BLE001
+        out.update(ok=False, error=f'{type(e).__name__}: {e}'[:200])
+    return out
+
+
 # ------------------------------------------------------------------ TLS: who signs what this network presents?
 def cert_name(rdns):
     """issuer / subject as ssl.getpeercert() gives it → 'O=…, CN=…'"""
@@ -540,6 +562,10 @@ def main():
             except Exception as e:  # noqa: BLE001
                 lanes[lane] = False
                 problems.append(f'{lane} query failed: {type(e).__name__}: {e}'[:160])
+        report['document_search'] = document_search(cfg)
+        if not report['document_search']['ok']:
+            notes.append('document shots: scanned pages of archive.org cannot be searched from this machine; such '
+                         'shots have only the picture engines')
         try:
             report['tls'] = tls_report(cfg)
         except Exception as e:  # noqa: BLE001

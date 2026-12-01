@@ -116,7 +116,14 @@ image:
       engines: [yandex images, pinterest, ipernity]
   order_default: [web, archive, backup]
   order_archive_first: [archive, web, backup]
-  archive_first_sources: [archive_scan, commons]
+  archive_first_sources: [archive_scan, commons, document_page]
+  # Document shots (a bill, a report, an advertisement, a newspaper page): scanned pages on archive.org, found by the
+  # words printed on them. Asked in every round, next to the engines.
+  text_search:
+    enabled: true
+    queries: 4                         # per round: the plan's doc_quote and doc_query, then the round's queries
+    items: 4                           # scanned items read per query
+    pages_per_item: 2
 
 # allowed_sources of the plan -> which lane may run
 lanes:
