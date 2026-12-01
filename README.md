@@ -175,15 +175,16 @@ API này đọc truy vấn theo luật riêng, đo ngày 2026-12-01: nhiều t�
 
 Trong một tài liệu, trang được chọn theo từ hiếm: một từ của truy vấn chỉ có ở vài trang thì chỉ ra đúng trang, còn từ có ở hàng trăm trang (số dự luật trong tập điều trần về chính dự luật đó) thì không nói lên gì. Các cách viết khác nhau do OCR của cùng một từ ("S. 1739", "S- 1739") được tính là một.
 
-Đã chạy trên Muse với ba shot của plan thật (`document_search` của doctor báo `ok`, tức API và ảnh trang đi qua được proxy của máy):
+Đã chạy trên Muse với bốn shot của plan thật (`document_search` của doctor báo `ok`, tức API và ảnh trang đi qua được proxy của máy):
 
 - "Radio Shack Realistic dual-cassette deck advertisement, $199.95 (1984)": tìm được đúng quảng cáo nguyên trang năm 1984 ("Only $199.95 at Radio Shack", Realistic SCT-70), in trong một cuốn lịch học của Memphis State University. Trang này đến từ truy vấn Muse tự viết ở lượt thứ ba, dùng 143 trong 180 giây; shot tài liệu nay được thêm 120 giây.
 - "Text of 17 U.S.C. § 1008": tìm được trang U.S. Code in nguyên văn điều khoản, ở ngay lượt đầu.
-- "Printed S. 1739, Home Audio Recording Act of 1985" và "1981 congressional bill on home video recording": hai lần chạy trên Muse đều không tìm được, kể cả sau khi đổi sang xếp hạng theo từ hiếm. Nguyên nhân nằm ở OCR, xem mục dưới.
+- "Printed S. 1739, Home Audio Recording Act of 1985": trang in đầu của S. 1739, ở ngay lượt tìm đầu (52 trên 420 giây, điểm 0,91). Hai lần chạy trước đó không tìm được; lý do và cách sửa ở mục dưới.
+- "1981 congressional bill on home video recording": trang in đầu của S. 1758, đề ngày 21/10/1981, ở ngay lượt tìm đầu (54 trên 300 giây, điểm 0,942). Lần chạy trước đó không tìm được, cùng lý do.
 
 ### Trang in của một dự luật
 
-Bản in dự luật có trên archive.org, in lại trong tập điều trần về chính nó: S. 1739 ở trang scan 11 của tập năm 1986, S. 1758 (đề ngày 21/10/1981) ở trang scan 18 của tập năm 1982. Mọi truy vấn của Muse đều tìm ra đúng hai tập này nhưng không lần nào ra đúng trang, vì:
+Bản in dự luật có trên archive.org, in lại trong tập điều trần về chính nó: S. 1739 ở trang scan 11 của tập năm 1986, S. 1758 (đề ngày 21/10/1981) ở trang scan 18 của tập năm 1982. Trước bản sửa, mọi truy vấn của Muse đều tìm ra đúng hai tập này nhưng không lần nào ra đúng trang, vì:
 
 - Số dự luật và tên dự luật ở đầu trang in bằng chữ cỡ lớn, và OCR đọc sai chúng: "S. 1739" thành "e 1 739". Tìm "S. 1739" hay "Home Audio Recording Act" trong tập điều trần chỉ ra các trang lời khai nhắc tới dự luật (hơn 300 trang), không ra trang của chính dự luật.
 - Dòng mở đầu in chữ thường, "Be it enacted by the Senate and House of Representatives…", thì OCR đọc đúng, và trong cả tập nó chỉ có ở đúng một trang.
@@ -199,9 +200,11 @@ bash run search.py --lane image --inside i07 --leaves 9-16
 
 Lệnh đầu tìm các trang của tập đó có in các từ đã cho; lệnh sau bày ra một dãy trang theo số trang scan. Tên tập lấy từ mục `volumes` trong câu trả lời của `search.py`, hoặc dùng mã một ứng viên thuộc tập đó.
 
-Thử trên máy Windows với archive.org thật (SearXNG tắt), dùng nguyên các truy vấn mặc định của plan: cả hai shot có trang in dự luật là ứng viên đầu tiên ngay lượt tìm thứ nhất, sau khoảng 20 giây; shot S. 1739 đi hết quy trình và trả về trang scan 11 (2602×4258, điểm 0,888). Chưa chạy lại trên Muse.
+Chạy trên Muse ở commit `2ea9988`, dùng nguyên các truy vấn mặc định của plan: ở cả hai shot, trang in dự luật là ứng viên đầu tiên của lượt tìm thứ nhất; Muse không cần viết truy vấn riêng, không cần lượt hai, không cần `--inside`, và lượt tìm không báo lỗi nào. Lệnh `--inside` mới chỉ được thử trên máy Windows với archive.org thật, chưa có shot nào trên Muse cần đến nó.
 
-Câu trích không có nguyên văn trong tài liệu (ví dụ điều khoản được diễn đạt lại) thì phải dựa vào truy vấn Muse tự viết. Ảnh quét từ vi phim của các tập điều trần chỉ giữ được chừng 600 điểm ảnh chi tiết ở cạnh ngắn dù tệp lớn hơn 2500; skill ghi nhận bằng mã mềm `SOFT_UPSCALED`, không loại. Sách còn bản quyền chỉ cho mượn trên archive.org bị bỏ qua, vì trang của chúng không tải được.
+Mặt trái đã thấy: tập nào có "Be it enacted" ở ít trang cũng được đưa trang đó ra, kể cả tập không liên quan. Ở shot dự luật 1981, một tập về ghi âm điện thoại chiếm 5 trong 15 chỗ của tấm thumbnail. Muse phải đọc số dự luật trên trang để chọn; cả hai lần nó chọn đúng.
+
+Câu trích không có nguyên văn trong tài liệu (ví dụ điều khoản được diễn đạt lại) thì phải dựa vào truy vấn Muse tự viết. Ảnh quét từ vi phim của các tập điều trần giữ được ít chi tiết hơn kích thước tệp: trang S. 1739 đo được 611 điểm ảnh ở cạnh ngắn, trang S. 1758 được 879, trong khi tệp rộng hơn 2600; skill ghi nhận bằng mã mềm `SOFT_UPSCALED`, không loại. Sách còn bản quyền chỉ cho mượn trên archive.org bị bỏ qua, vì trang của chúng không tải được.
 
 Giới hạn đã biết:
 - Phụ đề YouTube không lấy được từ máy Muse (YouTube trả 429). Bước phụ đề là tùy chọn nên shot vẫn chạy.
