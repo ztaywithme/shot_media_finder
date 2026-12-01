@@ -124,6 +124,21 @@ image:
     queries: 4                         # per round: the plan's doc_quote and doc_query, then the round's queries
     items: 4                           # scanned items read per query
     pages_per_item: 2
+    # Where a kind of document begins it prints fixed words. When the shot's subject names that kind (`when`, a
+    # regular expression on subject.entity, upper and lower case alike), every volume found is also searched for
+    # those words (`ask`) and the leaves that hold them are offered first.
+    # Why: the heading of a printed bill is set in large type that OCR misreads ("S. 1739" was read as "e 1 739"),
+    # so a search for the bill number or its title reaches the testimony about the bill and never its own page.
+    # "Be it enacted" stands on that page and nowhere else in a volume of hearings.
+    starts:
+      - when: '\b(bill|act|public law|S\.\s?\d+|H\.\s?R\.\s?\d+)\b'
+        ask: ['"Be it enacted"']
+    start_pages: 3                     # such leaves offered per volume
+    start_max_leaves: 12               # the words stand on more leaves of a volume than this: they mark no place there
+    # search.py --inside VOLUME: more pages of one volume, asked for by the judge
+    inside_queries: 4
+    inside_pages: 8                    # leaves offered per query
+    inside_leaves: 16                  # leaves of one --leaves run
 
 # allowed_sources of the plan -> which lane may run
 lanes:

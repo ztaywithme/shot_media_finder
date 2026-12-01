@@ -179,9 +179,29 @@ Trong một tài liệu, trang được chọn theo từ hiếm: một từ củ
 
 - "Radio Shack Realistic dual-cassette deck advertisement, $199.95 (1984)": tìm được đúng quảng cáo nguyên trang năm 1984 ("Only $199.95 at Radio Shack", Realistic SCT-70), in trong một cuốn lịch học của Memphis State University. Trang này đến từ truy vấn Muse tự viết ở lượt thứ ba, dùng 143 trong 180 giây; shot tài liệu nay được thêm 120 giây.
 - "Text of 17 U.S.C. § 1008": tìm được trang U.S. Code in nguyên văn điều khoản, ở ngay lượt đầu.
-- "Printed S. 1739, Home Audio Recording Act of 1985": lần đó không tìm được. Bản in dự luật nằm ở trang scan 11 của tập điều trần, nhưng cách xếp hạng trang cũ không đưa nó ra. Cách xếp hạng theo từ hiếm đã sửa việc này (thử trên máy Windows: trang 11 đứng đầu với chính truy vấn của Muse); chưa chạy lại trên Muse.
+- "Printed S. 1739, Home Audio Recording Act of 1985" và "1981 congressional bill on home video recording": hai lần chạy trên Muse đều không tìm được, kể cả sau khi đổi sang xếp hạng theo từ hiếm. Nguyên nhân nằm ở OCR, xem mục dưới.
 
-Câu trích không có nguyên văn trong tài liệu (ví dụ điều khoản được diễn đạt lại) thì phải dựa vào truy vấn Muse tự viết. Sách còn bản quyền chỉ cho mượn trên archive.org bị bỏ qua, vì trang của chúng không tải được.
+### Trang in của một dự luật
+
+Bản in dự luật có trên archive.org, in lại trong tập điều trần về chính nó: S. 1739 ở trang scan 11 của tập năm 1986, S. 1758 (đề ngày 21/10/1981) ở trang scan 18 của tập năm 1982. Mọi truy vấn của Muse đều tìm ra đúng hai tập này nhưng không lần nào ra đúng trang, vì:
+
+- Số dự luật và tên dự luật ở đầu trang in bằng chữ cỡ lớn, và OCR đọc sai chúng: "S. 1739" thành "e 1 739". Tìm "S. 1739" hay "Home Audio Recording Act" trong tập điều trần chỉ ra các trang lời khai nhắc tới dự luật (hơn 300 trang), không ra trang của chính dự luật.
+- Dòng mở đầu in chữ thường, "Be it enacted by the Senate and House of Representatives…", thì OCR đọc đúng, và trong cả tập nó chỉ có ở đúng một trang.
+
+Vì vậy với shot có chủ thể là dự luật hay đạo luật (tên chủ thể chứa "bill", "act", "S. 1739", "H.R. 4808"…), skill nay tự hỏi thêm `"Be it enacted"` bên trong mỗi tập tìm được và đưa các trang chứa cụm đó lên đầu. Tập nào có cụm đó ở quá 12 trang (một tập Congressional Record in nó dưới mọi dự luật) thì bỏ qua, vì ở đó nó không chỉ ra chỗ nào. Quy tắc nằm ở `image.text_search.starts` trong `config/engines.yml`, có thể thêm loại tài liệu khác.
+
+Muse cũng có thể tự tìm bên trong một tập khi thấy đúng tập mà sai trang, không tốn lượt tìm nào:
+
+```bash
+bash run search.py --lane image --inside micro_IA41152836_0257 --queries '"Be it enacted"'
+bash run search.py --lane image --inside i07 --leaves 9-16
+```
+
+Lệnh đầu tìm các trang của tập đó có in các từ đã cho; lệnh sau bày ra một dãy trang theo số trang scan. Tên tập lấy từ mục `volumes` trong câu trả lời của `search.py`, hoặc dùng mã một ứng viên thuộc tập đó.
+
+Thử trên máy Windows với archive.org thật (SearXNG tắt), dùng nguyên các truy vấn mặc định của plan: cả hai shot có trang in dự luật là ứng viên đầu tiên ngay lượt tìm thứ nhất, sau khoảng 20 giây; shot S. 1739 đi hết quy trình và trả về trang scan 11 (2602×4258, điểm 0,888). Chưa chạy lại trên Muse.
+
+Câu trích không có nguyên văn trong tài liệu (ví dụ điều khoản được diễn đạt lại) thì phải dựa vào truy vấn Muse tự viết. Ảnh quét từ vi phim của các tập điều trần chỉ giữ được chừng 600 điểm ảnh chi tiết ở cạnh ngắn dù tệp lớn hơn 2500; skill ghi nhận bằng mã mềm `SOFT_UPSCALED`, không loại. Sách còn bản quyền chỉ cho mượn trên archive.org bị bỏ qua, vì trang của chúng không tải được.
 
 Giới hạn đã biết:
 - Phụ đề YouTube không lấy được từ máy Muse (YouTube trả 429). Bước phụ đề là tùy chọn nên shot vẫn chạy.

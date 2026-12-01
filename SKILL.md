@@ -65,6 +65,12 @@ When `brief` says `document_shot: true`, the shot wants a page with printed word
 - `text_search` in the answer lists, per query: what was `asked`, the form that answered (`query`; null when nothing did), and how many items and pages it gave.
 - The first query is always the plan's `doc_quote`, the words it expects to read on the document.
 - Write your own queries for it in this form: `--queries '"dual cassette" "199.95" "high-speed dubbing"'`. Every term stands in double quotes of its own and all of them must be printed somewhere in the same item; words written next to each other without quotes count as one exact phrase. Use two to four terms: a phrase printed on the document, a name, a number. No sentences, no bare years, no words like scan, pdf, advertisement or report.
+- `volumes` lists the scanned volumes those pages were cut from, each with its `id`, title and year.
+- For a bill or an act the search also looks inside each volume for the words such a document opens with (`start_words`, "Be it enacted") and offers the pages that hold them first; `starts` in `volumes` counts them. Such a page is the first page of a printed bill; read on the sheet whether it is the bill the shot names. A bill's number and title are set in large type that the text recognition often misreads, so queries for the bill number mostly return testimony about the bill.
+- A volume is the right one (the hearings on the bill, the catalogue of that year, the report itself) but none of its offered pages is the page the shot needs: look inside that volume before you search another round.
+  - By words printed on the wanted page: `search.py --lane image --inside VOLUME --queries '"Be it enacted"' '"one cent for each minute"'`. `VOLUME` is an `id` from `volumes`, or a candidate of that volume such as `i07`. Use words of the page's running text, not its large heading.
+  - By leaf numbers, to page through a part of it: `search.py --lane image --inside VOLUME --leaves 9-16` (up to 16 leaves; a candidate's title names its scan page, and the document a hearing is about is usually printed within its first 30 leaves).
+  - Then `image_thumbs.py` as usual. Looking inside is not a search round and uses none of the three rounds.
 - `image_thumbs.py` lays document pages out upright and lists, for each scanned page, its `title` (item, year, scan page) and `text` (the printed words that answered). Shortlist the page that shows what the shot names, not one that merely mentions it.
 - Judge with `--text-readable yes|no`. A page from a later reprint, a book quoting the document or a hearing printing the bill is `representative` at best unless the shot's `evidence_contract` accepts it; say which it is in `--obs`.
 
@@ -99,6 +105,7 @@ In `--obs` write what is actually visible: subjects, readable text, brands and m
 | `doctor.py preflight` | 70000 |
 | `shot.py begin`, `status`, `shortlist`, `judge`, `finish`, `plan` | 15000 |
 | `search.py --lane video\|image [--queries …]` | 65000 |
+| `search.py --lane image --inside VOLUME --queries … \| --leaves a-b` | 65000 |
 | `video_meta.py --cand vNN [vNN]` | 45000 |
 | `video_subs.py --cand vNN [--terms …] [--dump]` | 30000 |
 | `video_coarse.py --cand vNN [--spans a-b,…]` | 95000 |

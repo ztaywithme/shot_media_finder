@@ -11,6 +11,13 @@ terms that each stand in double quotes of their own must all be present somewher
 `Copycode evaluation` finds nothing while `"Copycode" "evaluation"` finds 187 items, and
 `"dual cassette" "199.95" "high-speed dubbing"` finds the Radio Shack catalogue. AND / OR are read as words.
 relax() writes queries in the quoted form and shortens them step by step until something answers.
+
+What OCR does to a page (measured on two volumes of Senate hearings, 2026-12): the heading of a printed bill, set
+in large type, is misread ("S. 1739" became "e 1 739"), so the bill number and the bill's title find the testimony
+about the bill and never the bill's own first page. The words such a page opens with in ordinary type ("Be it
+enacted") are read correctly and stand on that one leaf. Hence start_words() / start_rows(): for a shot whose subject
+is a bill, each volume found is also searched for those words. The judge can do the same with words of its own, or
+page through a volume by leaf numbers (search.py --inside).
 """
 from __future__ import annotations
 
@@ -18,6 +25,7 @@ import concurrent.futures
 import hashlib
 import json
 import re
+import threading
 import time
 import urllib.parse
 
@@ -128,7 +136,8 @@ def fts(q, size=8, timeout=15):
 
 
 def rank_leaves(matches, most=3):
-    """The answer of a search inside one item -> its best leaves, as rows {'leaf', 'w', 'h', 'hits', 'terms', 'text'}.
+    """The answer of a search inside one item -> its best leaves, as rows {'leaf', 'w', 'h', 'hits', 'terms', 'text'}
+    (most=None: all of them).
     A term of the query that stands on few leaves says where the page is; one that stands on hundreds (the bill
     number in a volume of hearings on that bill) says nothing. So each term weighs 1 / (leaves it stands on) and a
     leaf scores the sum over its terms: in the hearings on S. 1739, "Be it enacted" stands on one leaf, the printed
@@ -161,41 +170,178 @@ def rank_leaves(matches, most=3):
     if front <= 5 and front in order[1:]:
         order.remove(front)
         order.insert(1, front)
-    rows = [by_leaf[k] for k in order[:most]]
+    rows = [by_leaf[k] for k in (order if most is None else order[:most])]
     for row in rows:
         row['terms'] = len(row['terms'])
     return rows
 
 
-def pages(item, q, most=3, timeout=15):
-    """The leaves of one item that hold the query, each with the address of its scan ('full') and of a small copy
-    ('thumb')."""
-    ident, doc = item['identifier'], item.get('doc') or item['identifier']
-    meta = _get_json(f'https://archive.org/metadata/{urllib.parse.quote(ident)}', timeout)
-    server, folder = meta.get('server'), meta.get('dir')
-    if not server or not folder:
+def start_rows(matches, main, most=3, max_leaves=12):
+    """The leaves on which a kind of document begins: `matches` answers a search inside one volume for the words such
+    a document opens with ("Be it enacted" for a bill). Words that stand on many leaves mark no place (a volume of
+    the Congressional Record prints them under every bill): then nothing is returned.
+    `main` = the leaves of the shot's own query in that volume: a start that also holds its words comes first, the
+    others follow in the order of the volume."""
+    rows = rank_leaves(matches, None)
+    if not rows or len(rows) > max_leaves:
         return []
-    inside = _get_json(f'https://{server}/fulltext/inside.php?' + urllib.parse.urlencode(
-        {'item_id': ident, 'doc': doc, 'path': folder, 'q': q}), timeout)
-    rows = rank_leaves(inside.get('matches'), most)
-    has_zip = any(f.get('name') == f'{doc}_jp2.zip' for f in meta.get('files') or [])
+    terms = {r['leaf']: r['terms'] for r in main or []}
+    rows.sort(key=lambda r: (-terms.get(r['leaf'], 0), r['leaf']))
+    return rows[:most]
+
+
+_ONCE, _ONCE_LOCK = {}, threading.Lock()
+
+
+def _once_json(url, timeout):
+    """One run asks an address once. The queries of a round find the same volume; without this each of them would
+    fetch its metadata and search inside it again, all at the same moment."""
+    with _ONCE_LOCK:
+        slot = _ONCE.setdefault(url, {'lock': threading.Lock()})
+    if not slot['lock'].acquire(timeout=max(1.0, float(timeout))):
+        raise TimeoutError('the same request of another query did not return')
+    try:
+        if 'answer' not in slot:
+            slot['answer'] = _get_json(url, timeout)
+        return slot['answer']
+    finally:
+        slot['lock'].release()
+
+
+def parse_volume(text):
+    """How a volume may be named: its identifier, 'identifier/file' (a second book inside an item), the key of one
+    of its pages ('iapage:identifier/file/11') or its archive.org address -> (identifier, file), or None."""
+    t = str(text or '').strip()
+    m = re.match(r'https?://(?:www\.)?archive\.org/(?:details|download)/([^/?#]+)', t)
+    if m:
+        ident = doc = urllib.parse.unquote(m.group(1))
+    elif t.startswith('iapage:') and t.count('/') >= 2:
+        ident, rest = t[len('iapage:'):].split('/', 1)
+        doc = rest.rsplit('/', 1)[0]
+    else:
+        ident, _, doc = t.partition('/')
+    if not re.fullmatch(r'[A-Za-z0-9][\w.-]{1,120}', ident or ''):
+        return None
+    return ident, (doc.strip('/') or ident)
+
+
+def parse_leaves(text, most=16):
+    """'9-16' / '11' / '9-12,18' -> [9, 10, ...], at most `most` leaves."""
+    out = []
+    for part in re.split(r'[,\s]+', str(text or '').strip()):
+        m = re.fullmatch(r'(\d{1,5})(?:\s*-\s*(\d{1,5}))?', part)
+        if not m:
+            continue
+        a, b = int(m.group(1)), int(m.group(2) or m.group(1))
+        out += [n for n in range(min(a, b), max(a, b) + 1) if n not in out]
+    return out[:most]
+
+
+def volume(ident, timeout=15):
+    """What an item is and where its scans are: {'server', 'dir', 'files', 'title', 'year', 'creator'}."""
+    meta = _once_json(f'https://archive.org/metadata/{urllib.parse.quote(ident)}', timeout)
+    md = meta.get('metadata') or {}
+    year = re.search(r'\b(1[5-9]\d\d|20\d\d)\b', f"{_first(md.get('year')) or ''} {_first(md.get('date')) or ''}")
+    return {'server': meta.get('server'), 'dir': meta.get('dir'),
+            'files': {f.get('name') for f in meta.get('files') or []},
+            'title': str(_first(md.get('title')) or ident), 'year': int(year.group(1)) if year else None,
+            'creator': str(_first(md.get('creator')) or _first(md.get('publisher')) or '')}
+
+
+def inside(ident, doc, q, timeout=15):
+    """Search inside one item -> its matches, one per paragraph, each naming its leaf."""
+    vol = volume(ident, timeout)
+    if not vol['server'] or not vol['dir']:
+        return []
+    answer = _once_json(f"https://{vol['server']}/fulltext/inside.php?" + urllib.parse.urlencode(
+        {'item_id': ident, 'doc': doc, 'path': vol['dir'], 'q': q}), timeout)
+    return answer.get('matches') or []
+
+
+def _addresses(row, ident, doc, vol):
+    """Adds to a leaf its key and the addresses of its scan ('full') and of a small copy ('thumb')."""
+    leaf = row['leaf']
+    row['key'] = f'iapage:{ident}/{doc}/{leaf}'      # the same page whichever of the item's servers answers
     name = doc.rsplit('/', 1)[-1]                    # a book in a sub-folder: inside its zip the folder is not repeated
-    for row in rows:
-        leaf = row['leaf']
-        row['key'] = f'iapage:{ident}/{doc}/{leaf}'  # the same page whichever of the item's servers answers
-        if doc != ident and has_zip:                 # a second book inside the item: name its own scan file
-            base = (f'https://{server}/BookReader/BookReaderImages.php?' + urllib.parse.urlencode(
-                {'zip': f'{folder}/{doc}_jp2.zip', 'file': f'{name}_jp2/{name}_{leaf:04d}.jp2', 'id': ident, 'rotate': 0}))
-            row.update(full=base + '&scale=1', thumb=base + '&scale=4')
-        else:
-            base = f'https://archive.org/download/{urllib.parse.quote(ident)}/page/leaf{leaf}'
-            row.update(full=base + '.jpg', thumb=base + '_w400.jpg')
-    return rows
+    if doc != ident and f'{doc}_jp2.zip' in vol['files']:   # a second book inside the item: name its own scan file
+        base = (f"https://{vol['server']}/BookReader/BookReaderImages.php?" + urllib.parse.urlencode(
+            {'zip': f"{vol['dir']}/{doc}_jp2.zip", 'file': f'{name}_jp2/{name}_{leaf:04d}.jp2', 'id': ident, 'rotate': 0}))
+        row.update(full=base + '&scale=1', thumb=base + '&scale=4')
+    else:
+        base = f'https://archive.org/download/{urllib.parse.quote(ident)}/page/leaf{leaf}'
+        row.update(full=base + '.jpg', thumb=base + '_w400.jpg')
+    return row
 
 
-def candidates(q, era=None, items=4, pages_per_item=3, left=lambda: 30.0):
+def pages(item, q, most=3, timeout=15, starts=(), start_pages=3, start_max_leaves=12, left=lambda: 30.0):
+    """The leaves of one item to offer: those on which a document of the wanted kind begins (`starts`: its opening
+    words, searched inside the item), then the best leaves for the query. The heading of a printed bill is set in
+    large type that OCR misreads ("S. 1739" was read as "e 1 739"), so the bill number never finds the bill's own
+    page; "Be it enacted" stands on that page and nowhere else in a volume of hearings."""
+    ident, doc = item['identifier'], item.get('doc') or item['identifier']
+    vol = volume(ident, timeout)
+    if not vol['server'] or not vol['dir']:
+        return []
+    ranked = rank_leaves(inside(ident, doc, q, timeout), None) if q else []
+    first = []
+    for words in starts or ():
+        if left() < 5 or len(first) >= start_pages:
+            break
+        try:
+            found = start_rows(inside(ident, doc, words, min(timeout, max(3, left()))), ranked, start_pages, start_max_leaves)
+        except Exception:  # noqa: BLE001      (the leaves of the query itself are still worth having)
+            found = []
+        first += [dict(r, start=words) for r in found if r['leaf'] not in [x['leaf'] for x in first]]
+    first = first[:start_pages]
+    rows = first + [r for r in ranked if r['leaf'] not in [x['leaf'] for x in first]][:most]
+    return [_addresses(r, ident, doc, vol) for r in rows]
+
+
+def leaf_run(item, leaves, timeout=15):
+    """Leaves of one item by their numbers, without a search: for paging through a volume."""
+    ident, doc = item['identifier'], item.get('doc') or item['identifier']
+    vol = volume(ident, timeout)
+    if not vol['server'] or not vol['dir']:
+        return []
+    return [_addresses({'leaf': int(n), 'w': 0, 'h': 0, 'hits': 0, 'terms': 0, 'text': ''}, ident, doc, vol)
+            for n in leaves]
+
+
+def volume_id(item):
+    doc = item.get('doc') or item['identifier']
+    return item['identifier'] if doc == item['identifier'] else f"{item['identifier']}/{doc}"
+
+
+def as_candidates(item, rows):
+    """Leaves of one item -> picture candidates shaped like SearXNG image results."""
+    year = item.get('year') if isinstance(item.get('year'), int) else None
+    title = f"{str(item.get('title') or item['identifier'])[:70]}{f' ({year})' if year else ''}"
+    return [{'engine': ENGINE, 'engines': [ENGINE], 'key': row.get('key'), 'title': f"{title}, scan page {row['leaf']}",
+             'content': row['text'] or str(item.get('snippet') or '')[:240], 'author': str(item.get('creator') or '')[:80],
+             'publishedDate': str(year or ''), 'img_src': row['full'], 'thumbnail_src': row['thumb'],
+             'url': f"https://archive.org/details/{item['identifier']}/page/leaf{row['leaf']}",
+             'resolution': f"{row['w']}x{row['h']}" if row['w'] and row['h'] else ''} for row in rows]
+
+
+def start_words(shot, tc):
+    """The opening words to search inside each volume, when the shot's subject names a kind of document that has
+    them (config image.text_search.starts: `when` is a regular expression on subject.entity)."""
+    subject = str((shot.get('subject') or {}).get('entity') or '')
+    out = []
+    for rule in (tc or {}).get('starts') or []:
+        try:
+            hit = bool(rule.get('when')) and re.search(str(rule['when']), subject, re.I)
+        except re.error:
+            hit = False
+        if hit:
+            out += [str(w).strip() for w in rule.get('ask') or [] if str(w).strip() and str(w).strip() not in out]
+    return out[:2]
+
+
+def candidates(q, era=None, items=4, pages_per_item=3, left=lambda: 30.0, starts=(), start_pages=3,
+               start_max_leaves=12):
     """One query -> (picture candidates shaped like SearXNG image results, what was asked and what answered)."""
-    info = {'asked': q, 'query': None, 'items_found': 0, 'pages': 0, 'tried': []}
+    info = {'asked': q, 'query': None, 'items_found': 0, 'pages': 0, 'tried': [], 'volumes': []}
     found = []
     for form in relax(q):
         if left() < 6:
@@ -215,34 +361,32 @@ def candidates(q, era=None, items=4, pages_per_item=3, left=lambda: 30.0):
         if left() < 5:
             return item, []
         try:
-            return item, pages(item, info['query'], pages_per_item, timeout=min(10, max(3, left())))
+            return item, pages(item, info['query'], pages_per_item, timeout=min(10, max(3, left())), starts=starts,
+                               start_pages=start_pages, start_max_leaves=start_max_leaves, left=left)
         except Exception:  # noqa: BLE001      (one unreadable item must not cost the others)
             return item, []
 
     out = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
         for item, rows in ex.map(read, found[:items]):
-            year = item['year'] if isinstance(item['year'], int) else None
-            for row in rows:
-                out.append({
-                    'engine': ENGINE, 'engines': [ENGINE], 'key': row.get('key'),
-                    'title': f"{item['title'][:70]}{f' ({year})' if year else ''}, scan page {row['leaf']}",
-                    'content': row['text'] or item['snippet'][:240], 'author': item['creator'][:80],
-                    'publishedDate': str(year or ''), 'img_src': row['full'], 'thumbnail_src': row['thumb'],
-                    'url': f"https://archive.org/details/{item['identifier']}/page/leaf{row['leaf']}",
-                    'resolution': f"{row['w']}x{row['h']}" if row['w'] and row['h'] else ''})
+            out += as_candidates(item, rows)
+            if rows:
+                info['volumes'].append({'id': volume_id(item), 'title': item['title'][:70],
+                                        'year': item['year'] if isinstance(item['year'], int) else None,
+                                        'pages': len(rows), 'starts': sum(1 for r in rows if r.get('start')) or None})
     info['pages'] = len(out)
     return out, info
 
 
-def cached_candidates(q, era, items, pages_per_item, left, ttl):
+def cached_candidates(q, era, items, pages_per_item, left, ttl, starts=(), start_pages=3, start_max_leaves=12):
     """The same question is not sent twice within ttl (answers with pages only)."""
-    key = hashlib.sha1(json.dumps(['t2', q, str(era), items, pages_per_item]).encode()).hexdigest()[:20]
+    key = hashlib.sha1(json.dumps(['t3', q, str(era), items, pages_per_item, list(starts or ()), start_pages,
+                                   start_max_leaves]).encode()).hexdigest()[:20]
     path = C.cache_dir('search') / f'text_{key}.json'
     hit = C.read_json(path)
     if hit and time.time() - float(hit.get('t') or 0) < ttl:
         return hit['rows'], dict(hit['info'], cached=True)
-    rows, info = candidates(q, era, items, pages_per_item, left)
+    rows, info = candidates(q, era, items, pages_per_item, left, starts, start_pages, start_max_leaves)
     if rows:
         C.write_json(path, {'t': time.time(), 'q': q, 'rows': rows, 'info': info})
     return rows, info

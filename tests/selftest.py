@@ -1453,6 +1453,7 @@ def test_document_pages_by_printed_words():
     import urllib.parse
     real = T._get_json
     T._get_json = fake
+    T._ONCE.clear()
     try:
         rows, info = T.candidates('"high-speed dubbing $199.95 less than many ordinary decks"', '1984', items=3,
                                   pages_per_item=2, left=lambda: 30.0)
@@ -1488,6 +1489,139 @@ def test_document_pages_by_printed_words():
     cli('shot.py', 'finish', '--force')
     rc, j = cli('shot.py', 'begin', '--shot', shot_file(dict(doc, shot_id='t010_doc2')), '--time-limit', '200')
     assert rc == 0 and j['clock']['limit_s'] == 200, j
+    cli('shot.py', 'finish', '--force')
+
+
+def test_bill_page_inside_its_volume():
+    """The heading of a printed bill is set in large type that OCR misreads, so the bill number finds the testimony
+    about the bill and never the bill's own page. The words a bill opens with are therefore searched inside every
+    volume found, and the judge can ask inside one volume, by words or by leaf numbers."""
+    import argparse
+    import contextlib
+    import io
+    import urllib.parse
+    import search as S
+    from smflib import iatext as T
+    from smflib import shotstate as SS
+    tc = C.config()['image']['text_search']
+    ask = ['"Be it enacted"']
+    assert T.start_words({'subject': {'entity': 'Printed S. 1739, Home Audio Recording Act of 1985'}}, tc) == ask
+    assert T.start_words({'subject': {'entity': '1981 congressional bill on home video recording'}}, tc) == ask
+    assert T.start_words({'subject': {'entity': 'H.R. 4808 as introduced'}}, tc) == ask
+    assert T.start_words({'subject': {'entity': 'Radio Shack 1984 catalog page, compact dual cassette deck, actual price'}}, tc) == []
+    assert T.start_words({'subject': {'entity': 'a bill'}}, {'starts': [{'when': '(', 'ask': ['x']}]}) == [], 'a broken pattern asks nothing'
+    assert T.start_words({}, tc) == [] and T.start_words({'subject': {'entity': 'a bill'}}, {}) == []
+
+    assert T.parse_volume('hear1986') == ('hear1986', 'hear1986') and T.parse_volume('art-10/Art10') == ('art-10', 'Art10')
+    assert T.parse_volume('iapage:art-10/Art10/2') == ('art-10', 'Art10')
+    assert T.parse_volume('iapage:box/sub/book/14') == ('box', 'sub/book')
+    assert T.parse_volume('https://archive.org/details/hear1986/page/leaf11') == ('hear1986', 'hear1986')
+    assert T.parse_volume('two words') is None and T.parse_volume('') is None
+    assert T.parse_leaves('9-12,18') == [9, 10, 11, 12, 18] and T.parse_leaves('11') == [11] and T.parse_leaves('x') == []
+    assert T.parse_leaves('1-100', 16) == list(range(1, 17)) and T.parse_leaves('12-9') == [9, 10, 11, 12]
+
+    def par(leaf, text, w=2600):
+        return {'text': text, 'par': [{'page': leaf, 'page_width': w, 'page_height': 4200}]}
+    hit = '<IA_FTS_MATCH>{}</IA_FTS_MATCH>'.format
+    testimony = [par(n, 'when you introduced ' + hit('S. 1739')) for n in range(30, 70)]
+    testimony += [par(37, 'the ' + hit('Home Audio Recording Act')), par(2, hit('HOME AUDIO RECORDING ACT'))]
+    main = T.rank_leaves(testimony, None)
+    assert len(main) == 41 and [r['leaf'] for r in main[:2]] == [37, 2]
+    opening = [par(11, 'and for other purposes. 1 ' + hit('Be it enacted') + ' by the Senate and House of Representa-')]
+    assert [r['leaf'] for r in T.start_rows(opening, main)] == [11]
+    several = [par(n, hit('Be it enacted')) for n in (90, 12, 37, 21, 80)]
+    assert [r['leaf'] for r in T.start_rows(several, main, most=3)] == [37, 12, 21], \
+        'a start that also holds the words of the query first, the others in the order of the volume'
+    assert T.start_rows([par(n, hit('Be it enacted')) for n in range(100, 140)], main) == [], \
+        'words that stand under every bill of a volume mark no place in it'
+    assert T.start_rows([], main) == []
+
+    asked = []
+
+    def fake(url, timeout):
+        asked.append(url)
+        if url.startswith(T.FTS_URL):
+            return {'hits': {'total': 62, 'hits': [{'_id': 'hear1986|x', 'highlight': {'text': ['{{{S. 1739}}}']}, 'fields': {
+                'identifier': ['hear1986'], 'filename': ['hear1986_hocr_searchtext.txt.gz'], 'meta_year': [1986],
+                'meta_mediatype': ['texts'], 'meta_collection': ['us_congress'], 'meta_title': ['Home Audio Recording Act: Hearings']}}]}}
+        if '/metadata/' in url:
+            ident = url.rsplit('/', 1)[1]
+            if ident == 'nothere':
+                return {}
+            return {'server': 'ia8.example', 'dir': f'/1/items/{ident}', 'files': [{'name': f'{ident}_jp2.zip'}],
+                    'metadata': {'title': 'Home Audio Recording Act: Hearings', 'date': '1986-01-01', 'creator': ['Senate', 'x']}}
+        if '/fulltext/inside.php' in url:
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)['q'][0]
+            if q == '"Be it enacted"':
+                return {'matches': opening}
+            if q == '"one cent"':
+                return {'matches': [par(13, 'a royalty of ' + hit('one cent') + ' for each minute')]}
+            if q == '"never printed"':
+                return {'matches': []}
+            return {'matches': testimony}
+        raise AssertionError(url)
+
+    real = T._get_json
+    T._get_json = fake
+    T._ONCE.clear()
+    try:
+        rows = T.pages({'identifier': 'hear1986'}, '"S. 1739" "Home Audio Recording Act"', most=2, starts=ask)
+        assert [(r['leaf'], r.get('start')) for r in rows] == [(11, '"Be it enacted"'), (37, None), (2, None)], rows
+        assert rows[0]['key'] == 'iapage:hear1986/hear1986/11' and rows[0]['full'].endswith('/hear1986/page/leaf11.jpg')
+        assert [r['leaf'] for r in T.pages({'identifier': 'hear1986'}, '"S. 1739"', most=2)] == [37, 2], 'no start words, no start page'
+        cands, info = T.candidates('"S. 1739" "Home Audio Recording Act"', '1985', items=4, pages_per_item=2,
+                                   left=lambda: 30.0, starts=ask)
+        assert [c['title'] for c in cands] == [f'Home Audio Recording Act: Hearings (1986), scan page {n}' for n in (11, 37, 2)]
+        assert cands[0]['content'].startswith('and for other purposes. 1 Be it enacted') and cands[0]['resolution'] == '2600x4200'
+        assert info['volumes'] == [{'id': 'hear1986', 'title': 'Home Audio Recording Act: Hearings', 'year': 1986,
+                                    'pages': 3, 'starts': 1}], info
+        assert sum('/metadata/' in u for u in asked) == 1 and sum('inside.php' in u for u in asked) == 3, \
+            'one run asks an address once, however many queries find the volume'
+        about = T.volume('hear1986')
+        assert (about['title'], about['year'], about['creator']) == ('Home Audio Recording Act: Hearings', 1986, 'Senate')
+        run = T.leaf_run({'identifier': 'hear1986'}, [9, 10])
+        assert [r['key'] for r in run] == ['iapage:hear1986/hear1986/9', 'iapage:hear1986/hear1986/10'] and run[0]['w'] == 0
+
+        # the judge asks inside one volume
+        close_active()
+        doc = dict(SHOT, shot_id='t011_bill', subject={'entity': 'Printed S. 1739', 'entity_type': 'document', 'era': '1985'},
+                   allowed_sources=['document_page'], doc_quote='Home Audio Recording Act')
+        assert cli('shot.py', 'begin', '--shot', shot_file(doc))[0] == 0
+
+        def inside(volume, queries=None, leaves=None):
+            out = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out):
+                    S.look_inside(SS.load('t011_bill'), argparse.Namespace(inside=volume, queries=queries, leaves=leaves))
+            except SystemExit as e:
+                return int(e.code or 0), json.loads(out.getvalue())
+            raise AssertionError('look_inside must answer')
+
+        rc, j = inside('hear1986', ['"Be it enacted"', '"one cent"'])
+        assert rc == 0 and j['new_candidates'] == 2 and j['inside'] == 'hear1986' and j['year'] == 1986, j
+        assert j['asked'] == [{'query': '"Be it enacted"', 'leaves': [11]}, {'query': '"one cent"', 'leaves': [13]}]
+        assert j['next'] == 'image_thumbs.py'
+        d = state_of('t011_bill')
+        first = d['cands']['i01']
+        assert first['key'] == 'iapage:hear1986/hear1986/11' and first['engine'] == 'archive.org text' and first['inside'] is True
+        assert first['title'] == 'Home Audio Recording Act: Hearings (1986), scan page 11' and first['declared_w'] == 2600
+        assert d['lanes']['image']['rounds_done'] == 0, 'looking inside a volume is no search round'
+        rc, j = inside('i01', leaves='10-13')            # a candidate stands for its volume; leaves by number
+        assert rc == 0 and j['leaves'] == [10, 11, 12, 13] and j['new_candidates'] == 2 and j['already_offered'] == 2, j
+        assert state_of('t011_bill')['cands']['i03']['page_url'] == 'https://archive.org/details/hear1986/page/leaf10'
+        rc, j = inside('hear1986', ['"never printed"'])
+        assert rc == 0 and j['new_candidates'] == 0 and 'misread by OCR' in j['hint'], j
+        rc, j = inside('hear1986', ['"Be it enacted"'])
+        assert rc == 0 and j['new_candidates'] == 0 and j['already_offered'] == 1 and 'offered before' in j['next'], j
+        assert inside('hear1986')[1]['error'] == 'inside_needs_words_or_leaves'
+        assert inside('i77', ['"x y"'])[1]['error'] == 'unknown_volume', 'an unknown candidate is no volume'
+        rc, j = inside('nothere', ['"x y"'])
+        assert rc == 1 and j['error'] == 'unknown_volume' and j['volume'] == 'nothere', j
+    finally:
+        T._get_json = real
+        T._ONCE.clear()
+    rc, j = cli('search.py', '--lane', 'image', '--leaves', '3-5')
+    assert rc == 1 and j['error'] == 'unknown_volume' and '--inside VOLUME' in j['hint'], j
     cli('shot.py', 'finish', '--force')
 
 

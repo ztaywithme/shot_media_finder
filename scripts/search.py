@@ -3,6 +3,8 @@
 
   search.py --lane video                      next round, queries from the shot's search_hints
   search.py --lane image --queries "q1" "q2"  next round with your own queries (use this after a round found nothing)
+  search.py --lane image --inside VOLUME --queries '"Be it enacted"'     more pages of one scanned volume, found by
+  search.py --lane image --inside VOLUME --leaves 9-16                   words printed on them, or a run of its leaves
 
 Each round asks one group of engines (config/engines.yml). Results are filtered by the blocklist, duplicates are removed,
 each engine keeps at most per_engine results. The answer lists `unresponsive_engines`; a suspended engine is simply
@@ -74,16 +76,92 @@ def interleave(lists):
     return out
 
 
+INSIDE_HINT = ('search.py --lane image --inside VOLUME --queries \'"words printed on the page you want"\'  or  '
+               '--inside VOLUME --leaves 9-16. VOLUME is an id from `volumes` or a candidate of that volume (i07).')
+
+
+def look_inside(s, args):
+    """More pages of one scanned volume: the leaves that hold the given words, and/or a run of leaves by number.
+    It is no search round: it asks no engine and can be used at any time of the image lane."""
+    cfg = s.cfg
+    tc = cfg['image'].get('text_search') or {}
+    with s.step('search', SS.IMAGE) as st:
+        name = str(args.inside).strip()
+        if name in s.d['cands']:                     # a candidate stands for the volume it was cut from
+            vol = iatext.parse_volume(s.d['cands'][name].get('key')) \
+                if str(s.d['cands'][name].get('key') or '').startswith('iapage:') else None
+        else:
+            vol = None if re.fullmatch(r'[iv]\d{1,3}', name) else iatext.parse_volume(name)
+        queries = [q.strip() for q in (args.queries or []) if q.strip()][:int(tc.get('inside_queries') or 4)]
+        leaves = iatext.parse_leaves(args.leaves, int(tc.get('inside_leaves') or 16))
+        if not vol or not (queries or leaves):
+            st.note = 'inside: nothing to ask'
+            s.emit({'ok': False, 'error': 'inside_needs_words_or_leaves' if vol else 'unknown_volume',
+                    'hint': INSIDE_HINT}, SS.EXIT_ERROR)
+        item = {'identifier': vol[0], 'doc': vol[1]}
+        try:
+            about = iatext.volume(vol[0], min(12, max(3, st.left(3))))
+        except Exception as e:  # noqa: BLE001
+            st.note = 'inside: volume unreadable'
+            s.emit({'ok': False, 'error': 'volume_unreadable', 'detail': f'{type(e).__name__}: {C.scrub(str(e))[:160]}',
+                    'hint': 'archive.org did not answer for this volume. Try once more, or go on with search.py.'},
+                   SS.EXIT_ERROR)
+        if not about.get('server') or not about.get('dir'):
+            st.note = 'inside: unknown volume'
+            s.emit({'ok': False, 'error': 'unknown_volume', 'volume': vol[0], 'hint': INSIDE_HINT}, SS.EXIT_ERROR)
+        item.update(title=about['title'], year=about['year'], creator=about['creator'])
+        rows, asked, errors = [], [], []
+        for q in queries:
+            if st.left(3) < 5:
+                errors.append(f'{q[:40]}: no time')
+                continue
+            try:
+                found = iatext.pages(item, q, int(tc.get('inside_pages') or 8), timeout=min(12, st.left(3)))
+            except Exception as e:  # noqa: BLE001
+                errors.append(f'{q[:40]}: {type(e).__name__}')
+                continue
+            asked.append({'query': q, 'leaves': [r['leaf'] for r in found]})
+            rows += found
+        if leaves:
+            rows += iatext.leaf_run(item, leaves, timeout=min(12, max(3, st.left(3))))
+        seen = set(s.d.get('seen_keys') or [])
+        kept, _count, dropped = searx.process(iatext.as_candidates(item, rows), SS.IMAGE, max(1, len(rows)), cfg['blocklist'],
+                                              s.d.get('exclude_media'), seen, limits={'min_short': cfg['image']['min_short']})
+        L = s.d['lanes'][SS.IMAGE]
+        ids = [s.new_cand(SS.IMAGE, round=L['rounds_done'], inside=True, **c) for c in kept]
+        s.d['seen_keys'] = sorted(seen)
+        L.setdefault('queries', []).append({'round': L['rounds_done'], 'group': 'inside ' + iatext.volume_id(item),
+                                            'queries': queries + ([f'leaves {args.leaves}'] if leaves else [])})
+        st.note = f'inside {vol[0]}: {len(ids)} new'
+        out = {'ok': True, 'lane': SS.IMAGE, 'inside': iatext.volume_id(item), 'title': about['title'][:110],
+               'year': about['year'], 'asked': asked or None, 'leaves': leaves or None, 'new_candidates': len(ids),
+               'already_offered': dropped.get('duplicate') or None, 'errors': errors or None}
+        if ids:
+            out['next'] = 'image_thumbs.py'
+        elif dropped.get('duplicate'):
+            out['next'] = 'Every one of these pages was offered before. Ask for other words or other leaves.'
+        else:
+            out['hint'] = ('No leaf of this volume holds these words. Large headings are often misread by OCR (a bill number, '
+                           'a title): ask for words of the running text of the page you want, or page through with --leaves.')
+        s.emit(out)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--shot-id')
     ap.add_argument('--lane', choices=[SS.VIDEO, SS.IMAGE], required=True)
     ap.add_argument('--queries', nargs='*')
     ap.add_argument('--round', type=int)
+    ap.add_argument('--inside', help='image lane: a scanned volume of archive.org (an id from `volumes`, or a candidate of it)')
+    ap.add_argument('--leaves', help='with --inside: leaves to lay out, for example 9-16')
     args = ap.parse_args()
 
     s = SS.load(args.shot_id)
     cfg, lane, shot = s.cfg, args.lane, s.d['shot']
+    if args.inside or args.leaves:
+        if lane != SS.IMAGE or not args.inside:
+            s.emit({'ok': False, 'error': 'unknown_volume', 'hint': INSIDE_HINT}, SS.EXIT_ERROR)
+        return look_inside(s, args)
     with s.step('search', lane) as st:
         L = s.d['lanes'][lane]
         groups = round_groups(cfg, lane, shot)
@@ -132,7 +210,9 @@ def main():
         tc = cfg['image'].get('text_search') or {}
         text_queries = (iatext.shot_queries(shot, queries, int(tc.get('queries') or 4), own=bool(args.queries))
                         if lane == SS.IMAGE and tc.get('enabled', True) and stills.is_document(shot) else [])
-        text_info = []
+        # a bill, an act: every volume found is also searched for the words such a document opens with
+        starts = iatext.start_words(shot, tc) if text_queries else []
+        text_info, volumes = [], {}
 
         def ask_text(q):
             if st.left(3) < 8:
@@ -140,8 +220,13 @@ def main():
             try:
                 rows, info = iatext.cached_candidates(q, (shot.get('subject') or {}).get('era'), int(tc.get('items') or 4),
                                                       int(tc.get('pages_per_item') or 2), lambda: st.left(4),
-                                                      float(sx['cache_ttl_s']))
+                                                      float(sx['cache_ttl_s']), starts, int(tc.get('start_pages') or 3),
+                                                      int(tc.get('start_max_leaves') or 12))
                 text_info.append({k: info.get(k) for k in ('asked', 'query', 'items_found', 'pages')})
+                for v in info.get('volumes') or []:
+                    have = volumes.setdefault(v['id'], dict(v, pages=0, starts=0))
+                    have['pages'] = max(have['pages'], v.get('pages') or 0)
+                    have['starts'] = max(have['starts'], v.get('starts') or 0)
                 return rows
             except Exception as e:  # noqa: BLE001
                 errors.append(f'archive.org text: {type(e).__name__}')
@@ -214,6 +299,10 @@ def main():
                # document shots: what the full-text search of scanned pages was asked, the form that answered
                # (null = nothing did) and how many items and pages it gave
                'text_search': text_info or None,
+               # the scanned volumes those pages come from. `starts`: pages offered because a document of the wanted
+               # kind begins on them (its opening words, `start_words`, stand there)
+               'volumes': [{k: v for k, v in vol.items() if v not in (None, 0)} for vol in list(volumes.values())[:8]] or None,
+               'start_words': starts or None,
                'errors': [C.scrub(e)[:160] for e in errors] or None, 'served_from_cache': cached or None}
         if lane == SS.VIDEO:
             top = int(cfg['video']['deep_read_max'])
@@ -224,6 +313,8 @@ def main():
                            else 'search.py --lane video (next round, with --queries) or go to the image lane')
         else:
             out['next'] = 'image_thumbs.py' if ids else 'search.py --lane image (next round, with --queries) or shot.py finish'
+            if volumes:
+                out['more_pages_of_a_volume'] = INSIDE_HINT
         s.emit(out)
 
 
