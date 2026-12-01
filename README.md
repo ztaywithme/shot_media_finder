@@ -134,7 +134,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 26 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 27 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Đọc metadata thật của một video YouTube qua code của skill, và chọn đúng storyboard 320×180, 5 giây mỗi ô.
 - Mở shot từ file `vs_sequence_plan.json` thật (201 shot).
 - Phần chẩn đoán TLS của `doctor.py` (trực tiếp và qua một proxy CONNECT dựng tạm), và yt-dlp thật đọc metadata bằng kho chứng chỉ của máy.
@@ -147,10 +147,11 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 - yt-dlp qua được bước chứng chỉ TLS nhờ dùng kho chứng chỉ của máy. Máy Muse ra mạng qua một proxy ký lại TLS ("Hatch Sandbox Egress CA"); CA của proxy nằm trong file mà biến `SSL_CERT_FILE` trỏ tới.
 - Tải một ảnh gốc thật (2,8 MB trong 2,4 giây).
 - YouTube từ chối các client mặc định và `android_vr` từ IP của máy Muse (bot check), nhưng trả lời client `web_embedded` không cần đăng nhập: có định dạng tới 1080p và có storyboard.
+- Với client `web_embedded`, skill tự chuyển sang nó sau bot check, tải được tấm storyboard (0,8 giây) và một đoạn video 5 giây ở 480p (17,9 giây). `doctor.py full` báo `problems` rỗng, cả hai nhánh `true`.
 
 Chưa chạy:
 
-- Trên máy Muse, các bước sau metadata với client `web_embedded`: tải tấm storyboard, tải đoạn video, tải cả video. `doctor.py full` thử cả ba.
-- Các lệnh ffmpeg thật (trích frame, dò chỗ đổi cú máy, cắt).
+- Các lệnh ffmpeg thật của bước đọc frame và cắt clip (trích frame, dò chỗ đổi cú máy, cắt H.264). `doctor.py full` nay chạy thử chúng trên đoạn video vừa tải và báo ở `youtube.ffmpeg_steps`.
+- Phụ đề YouTube qua client `web_embedded` (video thử không có phụ đề).
 - Một shot thật từ đầu đến cuối trên Muse.
 - Các mức thời gian trong `config/thresholds.yml` là ước tính. `doctor.py full` ghi số đo thật vào `measured.json`.

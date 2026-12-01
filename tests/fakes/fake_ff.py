@@ -14,6 +14,9 @@ kind, argv = sys.argv[1], sys.argv[2:]
 if '-version' in argv:
     print(f'{kind} version 0-fake')
     sys.exit(0)
+if '-encoders' in argv:
+    print(' V....D libx264              libx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 (codec h264)')
+    sys.exit(0)
 if kind == 'ffprobe':
     print(json.dumps({'streams': [{'width': 1920, 'height': 1080}],
                       'format': {'duration': os.environ.get('SMF_FAKE_DUR', '26.0')}}))

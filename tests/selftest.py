@@ -1143,6 +1143,31 @@ def test_doctor_client_ladder():
             os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
 
 
+def test_doctor_ffmpeg_steps():
+    """doctor runs the ffmpeg work of the video steps on its probe file and names what fails."""
+    try:
+        from PIL import Image  # noqa: F401
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    import doctor as D
+    cfg = C.config()
+    fake = str(ROOT / 'tests' / 'fakes' / 'fake_ff.py')
+    keep = {k: list(cfg['tools'][k]) for k in ('ffmpeg', 'ffprobe')}
+    cfg['tools'].update(ffmpeg=[sys.executable, fake, 'ffmpeg'], ffprobe=[sys.executable, fake, 'ffprobe'])
+    try:
+        src = TMP / 'probe_section.mp4'
+        src.write_bytes(b'\0' * 20000)
+        got = D.ffmpeg_steps(cfg, src)
+        assert got == {'libx264': True, 'frames': 8, 'sheet': True, 'scene_scan': True,
+                       'cut': {'w': 1920, 'h': 1080, 'dur': 26.0}, 'ok': True}, got
+    finally:
+        cfg['tools'].update(keep)
+    assert D.youtube_problem({'metadata': True, 'section': True, 'ffmpeg_steps': got}) is None
+    bad = dict(got, cut=False, libx264=False, ok=False)
+    why = D.youtube_problem({'metadata': True, 'section': True, 'ffmpeg_steps': bad})
+    assert 'cut failed' in why and 'no libx264' in why, why
+
+
 def test_doctor_tls_through_proxy():
     """A machine that reaches the internet only through HTTPS_PROXY: the TLS probe must open its stream the same way."""
     import base64

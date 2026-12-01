@@ -360,6 +360,9 @@ def youtube_probe(cfg):
     out.update(section=bool(path), section_blocked=blocked or None, section_detail=None if path else C.scrub(err or '')[:300])
     if path:
         out['section_probe'] = ff.probe(path)
+        t0 = time.monotonic()
+        out['ffmpeg_steps'] = ffmpeg_steps(cfg, path)
+        timing['ffmpeg_steps'] = round(time.monotonic() - t0, 1)
     elif not blocked:
         # what video_fine.py falls back on: the whole video with yt-dlp's own downloader, cut on this machine
         key = 'doctor:probe'
@@ -371,6 +374,29 @@ def youtube_probe(cfg):
             out['whole_video_probe'] = ff.probe(full)
         shutil.rmtree(C.cache_dir('video', C.safe_name(key)), ignore_errors=True)
     return out, timing
+
+
+def ffmpeg_steps(cfg, path):
+    """What video_fine.py and video_clip.py do with a downloaded section, on the probe file: one frame per second,
+    a contact sheet, the scan for changes of take, an exact H.264 cut."""
+    from smflib import ff, sheets
+    tmp = C.cache_dir('doctor')
+    out = {}
+    enc = C.run(ff.tool('ffmpeg') + ['-hide_banner', '-encoders'], 15)
+    out['libx264'] = 'libx264' in (enc['out'] or '')
+    frames = ff.frames(path, tmp / 'frames', 'probe', 1.0, 480, 40)
+    out['frames'] = len(frames)
+    try:
+        made = sheets.sheets([(p, f'{n}s', False) for n, p in enumerate(frames)], tmp / 'probe_fine', 4, 12, (384, 216))
+        out['sheet'] = bool(made) and all(pathlib.Path(p).stat().st_size > 1000 for p in made)
+    except Exception as e:  # noqa: BLE001
+        out.update(sheet=False, sheet_error=f'{type(e).__name__}: {e}'[:120])
+    # threshold 0: every changed frame is reported, so an empty answer means the scan itself does not work here
+    out['scene_scan'] = len(ff.scene_cuts(path, 0.0, 40)) > 0
+    cut = ff.cut(path, 1.0, 3.0, tmp / 'probe_cut.mp4', 60)
+    out['cut'] = ff.probe(cut) if cut else False
+    out['ok'] = bool(out['frames'] and out['sheet'] and out['scene_scan'] and out['cut'])
+    return out
 
 
 def youtube_problem(y):
@@ -386,6 +412,11 @@ def youtube_problem(y):
     if not y.get('section') and not y.get('whole_video'):
         return (f"YouTube metadata works but no download does. Section: {str(y.get('section_detail') or '')[:160]} | "
                 f"whole video: {str(y.get('whole_video_detail') or 'not tried')[:160]}")
+    steps = y.get('ffmpeg_steps')
+    if steps and not steps.get('ok'):
+        failed = [k for k in ('frames', 'sheet', 'scene_scan', 'cut') if not steps.get(k)]
+        return (f"ffmpeg cannot do what the video steps need on this machine: {', '.join(failed)} failed"
+                + ('' if steps.get('libx264') else ' (this ffmpeg has no libx264 encoder)'))
     return None
 
 
