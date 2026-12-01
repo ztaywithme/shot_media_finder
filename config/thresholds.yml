@@ -42,7 +42,11 @@ video:
   fine_max_frames: 36
   scene_cut_threshold: 0.35
   clip_max_height: 1080
+  clip_retry_heights: [720]        # tried, in order, when the clip download at clip_max_height fails
   clip_max_s: 30
+  # ffmpeg output options for every section download (fine sections and clips): one fast, high-quality H.264 pass
+  # without sound. Empty = ffmpeg's defaults (slower, lower quality).
+  section_encode: "-c:v libx264 -preset veryfast -crf 18 -an"
   full_download_max_s: 1800        # range download failed: whole video is fetched only up to this duration
 
 image:
@@ -83,7 +87,7 @@ time:
     video_subs: 25
     video_coarse: 90
     video_fine: 120
-    video_clip: 75
+    video_clip: 120
     image_thumbs: 45
     image_full: 60
 

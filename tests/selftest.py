@@ -1158,7 +1158,7 @@ def test_doctor_ffmpeg_steps():
         src = TMP / 'probe_section.mp4'
         src.write_bytes(b'\0' * 20000)
         got = D.ffmpeg_steps(cfg, src)
-        assert got == {'libx264': True, 'frames': 8, 'sheet': True, 'scene_scan': True,
+        assert got == {'libx264': True, 'av1_decoders': ['libdav1d'], 'frames': 8, 'sheet': True, 'scene_scan': True,
                        'cut': {'w': 1920, 'h': 1080, 'dur': 26.0}, 'ok': True}, got
     finally:
         cfg['tools'].update(keep)
@@ -1166,6 +1166,68 @@ def test_doctor_ffmpeg_steps():
     bad = dict(got, cut=False, libx264=False, ok=False)
     why = D.youtube_problem({'metadata': True, 'section': True, 'ffmpeg_steps': bad})
     assert 'cut failed' in why and 'no libx264' in why, why
+
+
+def test_clip_download_heights_and_video_debug():
+    """The clip is asked at clip_max_height, then at the retry heights; what failed is kept. Every section download
+    names the encoder. doctor.py video reports formats, picks and a section per height."""
+    import copy
+    import doctor as D
+    import video_clip as VC
+    from smflib import ytdlp as Y
+    glob = C.config()
+    keep_tools = {k: list(glob['tools'][k]) for k in ('ffmpeg', 'ffprobe', 'ytdlp')}
+    keep_pace = glob['ytdlp']['pace_s']
+    fake_ff = str(ROOT / 'tests' / 'fakes' / 'fake_ff.py')
+    glob['tools'].update(ffmpeg=[sys.executable, fake_ff, 'ffmpeg'], ffprobe=[sys.executable, fake_ff, 'ffprobe'],
+                         ytdlp=[sys.executable, str(ROOT / 'tests' / 'fakes' / 'fake_ytdlp.py')])
+    glob['ytdlp']['pace_s'] = 0
+    cfg = copy.deepcopy(glob)
+    url = 'https://www.youtube.com/watch?v=GOODVIDEO01'
+    log = TMP / 'fake_clip.log'
+    names = ('SMF_FAKE_MAX_SECTION_H', 'SMF_FAKE_BASE', 'SMF_FAKE_LOG')
+    keep = {k: os.environ.get(k) for k in names}
+    os.environ.update(SMF_FAKE_BASE='http://127.0.0.1:9', SMF_FAKE_LOG=str(log))
+
+    def left(margin=0.0):
+        return 100.0 - margin
+
+    try:
+        out = TMP / 'clip_a.mp4'
+        path, blocked, failed = VC.download_clip(url, 5.0, 10.5, out, left, cfg)
+        assert path == str(out) and not blocked and failed == [], (path, failed)
+        call = [json.loads(ln) for ln in log.read_text(encoding='utf-8').splitlines()][-1]
+        assert call[call.index('--downloader-args') + 1] == 'ffmpeg_o:-c:v libx264 -preset veryfast -crf 18 -an', call
+        # the clip: the highest resolution first, H.264 only between equals
+        assert call[call.index('-f') + 1] == 'bv*[height<=1080]/b[height<=1080]/wv*/w' and '--force-keyframes-at-cuts' in call, call
+        assert call[call.index('-S') + 1] == 'res,codec:h264', call
+        # frames to read: H.264 unless it is much smaller than asked
+        assert Y.select(480) == ['-f', 'bv*[height<=480][height>=336][vcodec^=avc1]/bv*[height<=480]/b[height<=480]/wv*/w']
+
+        os.environ['SMF_FAKE_MAX_SECTION_H'] = '720'         # 1080p is refused, 720p works
+        out = TMP / 'clip_b.mp4'
+        path, blocked, failed = VC.download_clip(url, 5.0, 10.5, out, left, cfg)
+        assert path == str(out) and failed == [{'height': 1080, 'error': 'ERROR: unable to download video data: HTTP Error 403: Forbidden'}], failed
+
+        os.environ['SMF_FAKE_MAX_SECTION_H'] = '0'           # nothing downloads: the caller cuts from the fine section
+        path, blocked, failed = VC.download_clip(url, 5.0, 10.5, TMP / 'clip_c.mp4', left, cfg)
+        assert path is None and not blocked and [f['height'] for f in failed] == [1080, 720], failed
+        path, blocked, failed = VC.download_clip(url, 5.0, 10.5, TMP / 'clip_d.mp4', lambda margin=0.0: 30.0 - margin, cfg)
+        assert path is None and [f['height'] for f in failed] == [1080], 'no time for a second height'
+
+        os.environ['SMF_FAKE_MAX_SECTION_H'] = '720'
+        rep = D.video_debug(cfg, url, 5.0, 10.0)
+        assert rep['formats']['count'] == 2 and rep['max_height'] == 1080 and rep['client'] == 'default', rep
+        assert list(rep['picks']) == ['1080', '720', '480'] and rep['picks']['1080'].startswith('137 | mp4'), rep['picks']
+        assert [(s['asked_height'], s['ok']) for s in rep['sections']] == [(1080, False), (720, True), (480, True)], rep['sections']
+        assert '403' in rep['sections'][0]['error'] and rep['sections'][1]['h'] == 1080 and not rep['ok'], rep['sections']
+    finally:
+        glob['tools'].update(keep_tools)
+        glob['ytdlp']['pace_s'] = keep_pace
+        for k, v in keep.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        (C.state_dir() / 'yt_client.json').unlink(missing_ok=True)
+        (C.state_dir() / 'yt_block.json').unlink(missing_ok=True)
 
 
 def test_doctor_tls_through_proxy():

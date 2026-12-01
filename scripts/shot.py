@@ -360,7 +360,8 @@ def media_entry(s, c, copy_to=None):
     if c['lane'] == SS.VIDEO:
         e.update(key=f"{c['key']}@{v.get('in_s')}-{v.get('out_s')}", in_s=v.get('in_s'), out_s=v.get('out_s'),
                  clip_s=c.get('clip_s'), uploader=c.get('uploader'), upload_date=c.get('upload_date'),
-                 source_kind=v.get('source_kind'), source_max_height=c.get('max_height'), fallback=c.get('clip_fallback'))
+                 source_kind=v.get('source_kind'), source_max_height=c.get('max_height'), fallback=c.get('clip_fallback'),
+                 fallback_reason=c.get('clip_fallback_reason'))
     else:
         e.update(key=f"img:{int(c.get('dhash') or 0):016x}", eff_short=c.get('eff_short'), source=c.get('author'))
     src = c.get('file')
@@ -410,13 +411,14 @@ def cmd_finish(args):
     unread = [{'cand_id': c['cand_id'], 'kind': c['lane'], 'url': c.get('url'), 'title': (c.get('title') or '')[:90],
                'state': c.get('state')}
               for c in s.cands(state=('new', 'thumbed', 'reserve', 'shortlisted', 'meta', 'coarse', 'windowed', 'fine',
-                                      'full', 'accepted'))][:30]
+                                      'full', 'accepted'))]
+    unread_total, unread = len(unread), unread[:10]
     timed = any(L.get('no_time') for L in d['lanes'].values()) or float(d['limit_s']) - s.used() <= 0
     result = {
         'shot_id': s.sid, 'status': status, 'reason': reason,
         'media': media_entry(s, pick, out_shot) if pick else None,
         'alternates': [media_entry(s, c) for c in usable if c is not pick][:4],
-        'lanes': outcomes, 'rejected': rejected, 'unread': unread,
+        'lanes': outcomes, 'rejected': rejected, 'unread': unread, 'unread_total': unread_total,
         'search': {lane: {'rounds_done': L['rounds_done'], 'rounds_total': L['rounds_total'],
                           'queries': L.get('queries') or [], 'unresponsive_engines': L.get('unresponsive') or []}
                    for lane, L in d['lanes'].items()},

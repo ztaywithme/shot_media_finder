@@ -134,7 +134,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 27 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 28 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Đọc metadata thật của một video YouTube qua code của skill, và chọn đúng storyboard 320×180, 5 giây mỗi ô.
 - Mở shot từ file `vs_sequence_plan.json` thật (201 shot).
 - Phần chẩn đoán TLS của `doctor.py` (trực tiếp và qua một proxy CONNECT dựng tạm), và yt-dlp thật đọc metadata bằng kho chứng chỉ của máy.
@@ -149,9 +149,18 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 - YouTube từ chối các client mặc định và `android_vr` từ IP của máy Muse (bot check), nhưng trả lời client `web_embedded` không cần đăng nhập: có định dạng tới 1080p và có storyboard.
 - Với client `web_embedded`, skill tự chuyển sang nó sau bot check, tải được tấm storyboard (0,8 giây) và một đoạn video 5 giây ở 480p (17,9 giây). `doctor.py full` báo `problems` rỗng, cả hai nhánh `true`.
 
+- Các lệnh ffmpeg thật của bước đọc frame và cắt clip: trích frame, ghép tấm frame, dò chỗ đổi cú máy, cắt H.264 (`youtube.ffmpeg_steps`).
+- Một shot thật từ đầu đến cuối (`b003_u03_s03`, đầu ghi Sony Betamax): mọi lệnh trả `ok`, kết quả là một clip video, dùng 165 trong 480 giây.
+
+Shot thật đó lộ một lỗi chất lượng: clip chỉ 640×360 dù nguồn có 1080p, vì lần tải clip 1080p lỗi và skill lùi về cắt từ đoạn xem kỹ. Đã sửa trong repo nhưng chưa chạy lại trên Muse:
+
+- ffmpeg mã hóa lại mỗi đoạn tải bằng một lượt H.264 nhanh, chất lượng cao (`video.section_encode`) thay cho mặc định chậm của nó; bước cắt clip được 120 giây thay vì 75.
+- Clip 1080p lỗi thì thử lại ở 720p trước khi lùi về đoạn xem kỹ, và kết quả ghi lý do ở `fallback_reason`.
+- Clip chọn độ phân giải cao nhất trước; đoạn để đọc frame ưu tiên H.264. YouTube không có mọi độ phân giải ở H.264 (video đó có 360p và 720p, còn 480p chỉ có AV1).
+- `doctor.py video --url URL` cho biết máy nhận được những định dạng nào và tải thử một đoạn ở từng độ phân giải.
+
 Chưa chạy:
 
-- Các lệnh ffmpeg thật của bước đọc frame và cắt clip (trích frame, dò chỗ đổi cú máy, cắt H.264). `doctor.py full` nay chạy thử chúng trên đoạn video vừa tải và báo ở `youtube.ffmpeg_steps`.
 - Phụ đề YouTube qua client `web_embedded` (video thử không có phụ đề).
-- Một shot thật từ đầu đến cuối trên Muse.
+- Nhánh ảnh trong một shot thật trên Muse (shot đầu tiên dừng ở video).
 - Các mức thời gian trong `config/thresholds.yml` là ước tính. `doctor.py full` ghi số đo thật vào `measured.json`.

@@ -151,7 +151,7 @@ def supports_js_runtimes():
 def cli(cfg, extra, ca=None):
     y = cfg['ytdlp']
     base = [str(x) for x in (cfg.get('tools') or {}).get('ytdlp') or []] or [sys.executable, '-m', 'yt_dlp']
-    cmd = base + ['--no-playlist', '--no-warnings', '--no-progress',
+    cmd = base + ['--no-playlist', *([] if y.get('show_warnings') else ['--no-warnings']), '--no-progress',
                   '--socket-timeout', str(y['socket_timeout_s']), '--retries', '2']
     if y.get('js_runtime') and supports_js_runtimes():
         cmd += ['--js-runtimes', str(y['js_runtime'])]
@@ -296,14 +296,22 @@ def _produced(stem):
                  if p.suffix in ('.mp4', '.webm', '.mkv') and ff.ok_file(p)), None)
 
 
-def _fmt(height):
+def select(height, prefer='h264'):
+    """yt-dlp arguments choosing the picture, never above `height`. YouTube does not offer every height in H.264
+    (a video can have 360p and 720p in H.264 and 480p only in AV1), so "best" needs a rule:
+      'h264'  for frames to read: H.264, the cheapest to decode on a 1.5-CPU machine, unless it is much smaller
+              than asked (below 70 % of `height`); then the best picture in any codec.
+      'res'   for the final clip: the highest resolution first; H.264 only decides between equals."""
     h = int(height)
-    return f'bv*[height<={h}][ext=mp4]/bv*[height<={h}]/b[height<={h}]/wv*/w'
+    rest = f'bv*[height<={h}]/b[height<={h}]/wv*/w'
+    if prefer == 'res':
+        return ['-f', rest, '-S', 'res,codec:h264']
+    return ['-f', f'bv*[height<={h}][height>={int(h * 0.7)}][vcodec^=avc1]/{rest}']
 
 
-def section(url, a, b, height, out, timeout, cfg):
+def section(url, a, b, height, out, timeout, cfg, prefer='h264'):
     """Download only [a, b] (source seconds), cut exactly at a (keyframes forced), video only, as mp4.
-    → (path | None, error | None, blocked). The file's time 0 is source time a."""
+    → (path | None, error | None, blocked). The file's time 0 is source time a. `prefer`: see select()."""
     out = pathlib.Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     if ff.ok_file(out):
@@ -311,8 +319,12 @@ def section(url, a, b, height, out, timeout, cfg):
     stem = out.with_name(out.stem + '.dl')
     _clear(stem)
     t_end = time.monotonic() + float(timeout)
-    r, blocked = call(url, ['-f', _fmt(height), '--download-sections', f'*{float(a):.2f}-{float(b):.2f}',
-                            '--force-keyframes-at-cuts', '--merge-output-format', 'mp4', '-o', str(stem) + '.%(ext)s'],
+    # --force-keyframes-at-cuts makes ffmpeg re-encode the section; left alone it does so at its slow default
+    # settings. video.section_encode sets the encoder (yt-dlp hands these to ffmpeg as output options).
+    enc = str(cfg['video'].get('section_encode') or '').strip()
+    r, blocked = call(url, [*select(height, prefer), '--download-sections', f'*{float(a):.2f}-{float(b):.2f}',
+                            '--force-keyframes-at-cuts', *(['--downloader-args', f'ffmpeg_o:{enc}'] if enc else []),
+                            '--merge-output-format', 'mp4', '-o', str(stem) + '.%(ext)s'],
                       timeout, cfg)
     got = _produced(stem)
     if not got:
@@ -335,7 +347,7 @@ def full(url, key, height, max_s, timeout, cfg):
     stem = out.with_name(out.stem + '.dl')
     _clear(stem)
     t_end = time.monotonic() + float(timeout)
-    r, blocked = call(url, ['-f', _fmt(height), '--match-filter', f'duration <= {int(max_s)}',
+    r, blocked = call(url, [*select(height), '--match-filter', f'duration <= {int(max_s)}',
                             '--merge-output-format', 'mp4', '-o', str(stem) + '.%(ext)s'], timeout, cfg)
     got = _produced(stem)
     if not got:

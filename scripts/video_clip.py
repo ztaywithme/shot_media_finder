@@ -4,8 +4,9 @@
   video_clip.py --cand v01
 
 Needs an accepted --stage final verdict. Downloads exactly [in, out] at the best height up to video.clip_max_height,
-video only, as mp4. When that download fails, the clip is cut from the section already on disk (lower resolution;
-reported as `fallback`). The candidate becomes `ready` only when the file exists and passes the height gate.
+video only, as mp4. When that download fails it is tried again at video.clip_retry_heights, and after those the clip
+is cut from the section already on disk (lower resolution). `fallback` says which of these happened and
+`fallback_reason` why. The candidate becomes `ready` only when the file exists and passes the height gate.
 """
 from __future__ import annotations
 
@@ -18,6 +19,27 @@ from smflib import common as C          # noqa: E402
 from smflib import ff                   # noqa: E402
 from smflib import shotstate as SS      # noqa: E402
 from smflib import ytdlp as Y           # noqa: E402
+
+
+def download_clip(url, a, b, out, left, cfg):
+    """[a, b] at clip_max_height, then at each lower retry height while time is left.
+    left(margin) → seconds this step still has. → (path | None, blocked, [{'height', 'error'}] of what failed)"""
+    v = cfg['video']
+    top = int(v['clip_max_height'])
+    heights = [top] + [int(h) for h in v.get('clip_retry_heights') or [] if int(v['fine_height']) < int(h) < top]
+    failed = []
+    for n, h in enumerate(heights):
+        if n and left() < 40:
+            break
+        last = n == len(heights) - 1
+        budget = left(12) if last else min(left(12), max(45.0, left() * 0.6))   # keep time for the next height
+        path, err, blocked = Y.section(url, a, b, h, out, budget, cfg, prefer='res')
+        if path:
+            return path, False, failed
+        failed.append({'height': h, 'error': C.scrub(err or 'download failed')[:160]})
+        if blocked:
+            return None, True, failed
+    return None, False, failed
 
 
 def main():
@@ -42,18 +64,19 @@ def main():
         out = s.sub('video') / f"{c['cand_id']}_clip.mp4"
         out.unlink(missing_ok=True)
         L = s.d['lanes'][SS.VIDEO]
-        path, err, blocked = Y.section(c['url'], a, b, v['clip_max_height'], out, st.left(12), cfg)
-        fallback = None
+        path, blocked, failed = download_clip(c['url'], a, b, out, st.left, cfg)
+        fallback = f"downloaded at a lower height after {failed[0]['height']}p failed" if path and failed else None
+        why = '; '.join(f"{f['height']}p: {f['error']}" for f in failed) or None
         if not path:
             if blocked:
                 L['blocked'] = True
             sec = next((f for f in c.get('fine') or [] if f['t0'] - 0.05 <= a and b <= f['t1'] + 0.05 and ff.ok_file(f.get('file'))), None)
             if sec and st.left() > 5:
                 path = ff.cut(sec['file'], a - sec['t0'], b - sec['t0'], out, st.left(2))
-                fallback = f"cut from the {v['fine_height']}p section"
+                fallback = 'cut from the section downloaded for the fine frames'
         if not path:
             st.note = 'clip failed'
-            s.emit({'ok': False, 'error': 'clip_failed', 'detail': C.scrub(err or '')[:200],
+            s.emit({'ok': False, 'error': 'clip_failed', 'detail': why,
                     'hint': 'Run video_clip.py again if time allows, or use another candidate.'}, SS.EXIT_ERROR)
         pr = ff.probe(path, min(15, st.left(1)))
         h = pr.get('h')
@@ -66,11 +89,13 @@ def main():
             pen = float(v['lowres_penalty']) * (v['soft_height'] - h) / max(1, v['soft_height'] - v['min_height'])
             vd['score'] = round(float(vd.get('score') or 0) - pen, 3)
             vd['soft_issues'] = list(dict.fromkeys((vd.get('soft_issues') or []) + ['LOW_RESOLUTION_CLIP']))
-        c.update(file=path, width=pr.get('w'), height=h, clip_s=pr.get('dur'), clip_fallback=fallback, state='ready')
+        c.update(file=path, width=pr.get('w'), height=h, clip_s=pr.get('dur'), clip_fallback=fallback,
+                 clip_fallback_reason=why if fallback else None, state='ready')
         stop = s.should_stop(SS.VIDEO)
         st.note = 'clip ready'
         s.emit({'ok': True, 'cand': c['cand_id'], 'file': path, 'width': pr.get('w'), 'height': h, 'clip_s': pr.get('dur'),
-                'in_s': a, 'out_s': b, 'fallback': fallback, 'score': vd.get('score'), 'stop_lane': stop,
+                'in_s': a, 'out_s': b, 'fallback': fallback, 'fallback_reason': why if fallback else None,
+                'score': vd.get('score'), 'stop_lane': stop,
                 'next': 'shot.py finish' if stop else 'shot.py finish, or read one more candidate if time is left'})
 
 

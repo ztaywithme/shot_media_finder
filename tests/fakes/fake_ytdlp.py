@@ -22,6 +22,9 @@ if log:
 if '--version' in argv:
     print('2099.01.01')
     sys.exit(0)
+if '--load-info-json' in argv:                       # format selection from a saved answer
+    print('137 | mp4 | 1920x1080 | avc1.640028 | https | 1080p')
+    sys.exit(0)
 url = argv[-1] if argv else ''
 trusted = os.environ.get('SMF_FAKE_CA')
 if trusted and trusted != ('system' if 'no-certifi' in argv else 'certifi'):
@@ -55,6 +58,13 @@ if '-J' in argv:
         'subtitles': {'en': [{'ext': 'json3', 'url': f'{base}/subs.json'}, {'ext': 'vtt', 'url': f'{base}/subs.vtt'}]},
     }))
     sys.exit(0)
+top = os.environ.get('SMF_FAKE_MAX_SECTION_H')        # section downloads above this height are refused
+if top is not None and '--download-sections' in argv and '-f' in argv:
+    import re
+    asked = re.search(r'height<=(\d+)', argv[argv.index('-f') + 1])
+    if asked and int(asked.group(1)) > int(top):
+        sys.stderr.write('ERROR: unable to download video data: HTTP Error 403: Forbidden\n')
+        sys.exit(1)
 if '-o' in argv:
     out = argv[argv.index('-o') + 1].replace('%(ext)s', 'mp4')
     with open(out, 'wb') as f:

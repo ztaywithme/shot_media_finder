@@ -93,7 +93,7 @@ In `--obs` write what is actually visible: subjects, readable text, brands and m
 | `video_subs.py --cand vNN [--terms …] [--dump]` | 30000 |
 | `video_coarse.py --cand vNN [--spans a-b,…]` | 95000 |
 | `video_fine.py --cand vNN [--window a-b]` | 125000 |
-| `video_clip.py --cand vNN` | 80000 |
+| `video_clip.py --cand vNN` | 125000 |
 | `image_thumbs.py` | 50000 |
 | `image_full.py [--cand iNN …]` | 65000 |
 | `doctor.py full` | 300000 |
@@ -107,6 +107,8 @@ In `--obs` write what is actually visible: subjects, readable text, brands and m
 - `status`: `video`, `image`, `not_found` or `skipped`.
 - `reason` when nothing was found: `exhausted` (every round searched, every shortlisted candidate judged), `time_limit`, `blocked` (YouTube could not be used from this machine: its IP was refused, or no certificate list on the machine trusts what the network presents for YouTube, shown as `tls_untrusted`; the shot may succeed from another machine or later) or `incomplete` (you finished early).
 - `media.file` is the clip or picture in `~/workspace/shotfinder-out/<shot_id>/`. `alternates` lists other candidates that passed. `lanes` gives each lane's own outcome.
+- `media.fallback` is set when the clip is smaller than the source could give: the download at full height failed and a lower height, or a cut from the fine section, was used. `media.fallback_reason` says what failed. Report both.
+- `unread` holds the first 10 candidates nobody judged; `unread_total` is how many there were.
 - A shot that ended on `time_limit` or `blocked` keeps its cache. `shot.py begin --force` starts it again and reuses downloaded metadata and search answers.
 
 ## A whole plan

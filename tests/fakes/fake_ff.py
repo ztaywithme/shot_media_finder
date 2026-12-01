@@ -17,6 +17,10 @@ if '-version' in argv:
 if '-encoders' in argv:
     print(' V....D libx264              libx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 (codec h264)')
     sys.exit(0)
+if '-decoders' in argv:
+    print(' V....D h264                 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10')
+    print(' V....D libdav1d             dav1d AV1 decoder by VideoLAN (codec av1)')
+    sys.exit(0)
 if kind == 'ffprobe':
     print(json.dumps({'streams': [{'width': 1920, 'height': 1080}],
                       'format': {'duration': os.environ.get('SMF_FAKE_DUR', '26.0')}}))

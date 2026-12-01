@@ -6,6 +6,9 @@
                         + one real picture download + who signs TLS on this network + a YouTube probe (metadata,
                         storyboard sheet, 5 s section; when YouTube refuses the IP, a few other player clients).
                         Writes <state>/measured.json.
+  doctor.py video --url URL [--from 5 --to 10]
+                        one video in depth: the formats this machine is given, yt-dlp's warnings, what the skill
+                        picks at each height, and a real section download at each height. For "why is the clip small?"
 
 Exit code 0 when `problems` is empty, 1 otherwise. `preflight` lists what stops any shot; `full` adds what breaks a
 lane (see `lanes`), and for YouTube says which layer fails: the certificate, the IP, or the download.
@@ -384,6 +387,9 @@ def ffmpeg_steps(cfg, path):
     out = {}
     enc = C.run(ff.tool('ffmpeg') + ['-hide_banner', '-encoders'], 15)
     out['libx264'] = 'libx264' in (enc['out'] or '')
+    dec = C.run(ff.tool('ffmpeg') + ['-hide_banner', '-decoders'], 15)
+    # YouTube offers some heights only in AV1; without a software AV1 decoder those cannot be read
+    out['av1_decoders'] = sorted({w for ln in (dec['out'] or '').splitlines() for w in ln.split()[1:2] if 'av1' in w})
     frames = ff.frames(path, tmp / 'frames', 'probe', 1.0, 480, 40)
     out['frames'] = len(frames)
     try:
@@ -396,6 +402,59 @@ def ffmpeg_steps(cfg, path):
     cut = ff.cut(path, 1.0, 3.0, tmp / 'probe_cut.mp4', 60)
     out['cut'] = ff.probe(cut) if cut else False
     out['ok'] = bool(out['frames'] and out['sheet'] and out['scene_scan'] and out['cut'])
+    return out
+
+
+def video_debug(cfg, url, a, b):
+    """Why does one video download the way it does on this machine? The formats as this machine is given them,
+    yt-dlp's warnings, what the skill's selector takes at each height, and a real section download [a, b] at each."""
+    import copy
+    from smflib import ff, ytdlp as Y
+    cfg = copy.deepcopy(cfg)
+    cfg['ytdlp']['show_warnings'] = True
+    v = cfg['video']
+    tmp = C.cache_dir('doctor')
+    for p in tmp.glob('debug_*'):
+        p.unlink(missing_ok=True)
+    out = {'url': url, 'section_encode': v.get('section_encode')}
+    r, blocked = Y.call(url, ['-J', '--skip-download'], 90, cfg)
+    out.update(client=Y.client_now() or 'default', attempts=r.get('attempts') or [],
+               warnings=[ln.strip()[:260] for ln in (r['err'] or '').splitlines() if ln.strip().startswith('WARNING')][:12])
+    if r['rc'] != 0 or r['timed_out']:
+        out.update(ok=False, blocked=blocked, detail=Y.err_text(r, 500))
+        return out
+    j = json.loads(r['out'])
+    info = tmp / 'debug_info.json'
+    info.write_text(r['out'], encoding='utf-8')
+    rows = []
+    for f in j.get('formats') or []:
+        if str(f.get('format_id', '')).startswith('sb'):
+            continue
+        rows.append(' | '.join(str(x) for x in (
+            f.get('format_id'), f.get('ext'), f"{f.get('width') or '-'}x{f.get('height') or '-'}", f"{f.get('fps') or '-'}fps",
+            str(f.get('vcodec') or '-')[:14], 'sound' if f.get('acodec') not in (None, 'none') else 'no sound',
+            f.get('protocol'), f"{round(float(f.get('tbr') or 0))}k", f"pref={f.get('preference')}",
+            str(f.get('format_note') or '')[:40])))
+    out.update(duration_s=j.get('duration'), max_height=Y.max_height(j), formats={'count': len(rows), 'rows': rows[:70]})
+    fine = int(v['fine_height'])
+    heights = sorted({int(v['clip_max_height']), fine, *(int(h) for h in v.get('clip_retry_heights') or [])}, reverse=True)
+    out['picks'] = {}
+    for h in heights:                                # from the saved answer: no request to YouTube
+        prefer = 'h264' if h == fine else 'res'      # as video_fine.py and video_clip.py ask
+        p = C.run(Y.cli(cfg, ['--load-info-json', str(info), *Y.select(h, prefer), '--simulate', '--print',
+                              '%(format_id)s | %(ext)s | %(width)sx%(height)s | %(vcodec)s | %(protocol)s | %(format_note)s']), 40)
+        out['picks'][str(h)] = (p['out'].strip().splitlines() or [Y.err_text(p, 200)])[-1][:200]
+    out['sections'] = []
+    for h in heights:
+        t0 = time.monotonic()
+        path, err, _blocked = Y.section(url, a, b, h, tmp / f'debug_{h}.mp4', 110, cfg, prefer='h264' if h == fine else 'res')
+        row = {'asked_height': h, 'ok': bool(path), 'seconds': round(time.monotonic() - t0, 1)}
+        if path:
+            row.update(ff.probe(path), bytes=pathlib.Path(path).stat().st_size)
+        else:
+            row['error'] = C.scrub(err or '')[:300]
+        out['sections'].append(row)
+    out['ok'] = bool(out['sections'] and out['sections'][0]['ok'])
     return out
 
 
@@ -422,9 +481,17 @@ def youtube_problem(y):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('mode', choices=['preflight', 'full'])
+    ap.add_argument('mode', choices=['preflight', 'full', 'video'])
+    ap.add_argument('--url', help='video: the video to examine')
+    ap.add_argument('--from', dest='a', type=float, default=5.0, help='video: section start, seconds')
+    ap.add_argument('--to', dest='b', type=float, default=10.0, help='video: section end, seconds')
     args = ap.parse_args()
     cfg = C.config()
+    if args.mode == 'video':
+        if not args.url or args.b <= args.a:
+            C.emit({'ok': False, 'error': 'bad_arguments', 'hint': 'doctor.py video --url URL [--from 5 --to 10]'}, 1)
+        report = video_debug(cfg, args.url, args.a, args.b)
+        C.emit(report, 0 if report.get('ok') else 1)
     checks, problems = preflight(cfg)
     report = {'ok': not problems, 'checks': checks, 'problems': problems}
     if args.mode == 'full' and checks.get('searxng'):
