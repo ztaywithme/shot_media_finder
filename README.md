@@ -161,11 +161,11 @@ Lần chạy đầu của shot đó cho clip chỉ 640×360 dù nguồn có 1080
 
 Một shot thật chỉ cho phép ảnh (`b004_u01_s04`, hộp băng cassette trắng hãng Nhật) cũng chạy trọn trên Muse: hai lượt tìm, tải ảnh gốc, đo chất lượng, chấm, kết quả là một ảnh 1600×1600 cùng một ảnh dự phòng, dùng 96 trong 180 giây. Một ảnh tải về không đọc được; lý do nay được ghi rõ là máy chủ trả về cái gì thay vì một thông báo lỗi nội bộ.
 
-Một plan 5 shot chạy hết ở chế độ cả plan (`shot.py plan`), không lệnh nào lỗi: một shot `skipped`, một clip 1080p (shot hero), một ảnh bằng chứng từ Wikimedia Commons, hai shot không tìm được. Lần chạy đó lộ ba điểm yếu, đã sửa trong repo nhưng chưa chạy lại trên Muse:
+Một plan 5 shot chạy hết ở chế độ cả plan (`shot.py plan`), không lệnh nào lỗi: một shot `skipped`, một clip 1080p (shot hero), một ảnh bằng chứng từ Wikimedia Commons, hai shot không tìm được. Lần chạy đó lộ ba điểm yếu; cả ba đã sửa và đã chạy lại trên Muse với shot `b003_u03_s02`:
 
-- Một số engine trả về kết quả không liên quan gì đến truy vấn (tranh mèo, ảnh hoàng hôn, người nổi tiếng), chiếm chỗ trên tấm thumbnail. Nay câu trả lời của một engine cho một truy vấn bị bỏ cả khi gần như không kết quả nào chứa từ nào của truy vấn; `search.py` và `doctor.py full` báo tỉ lệ này ở `on_topic`.
+- Một số engine trả về kết quả không liên quan gì đến truy vấn (tranh mèo, ảnh hoàng hôn, người nổi tiếng), chiếm chỗ trên tấm thumbnail. Nay câu trả lời của một engine cho một truy vấn bị bỏ cả khi gần như không kết quả nào chứa từ nào của truy vấn; `search.py` và `doctor.py full` báo tỉ lệ này ở `on_topic`. Lần chạy lại chỉ ra thủ phạm: `bing images` trả 79 kết quả mà không cái nào đúng đề (`0/79`) cho ba truy vấn hẹp, trong khi với truy vấn thông thường nó đúng 11/12.
 - Truy vấn mặc định ghép nguyên văn tên chủ thể với mô tả thời kỳ, ra những câu như "… early 1980s preferred". Nay chỉ lấy vế đầu của chủ thể và một năm.
-- Một shot kết thúc ở giây 95 trong 480 dù còn ứng viên video chưa đọc. Nay `shot.py finish` từ chối khi chưa tìm được gì mà còn việc và còn giờ, nêu việc cần làm; ứng viên rõ ràng không hợp có thể loại theo tiêu đề bằng `shortlist --reject-rest`.
+- Một shot kết thúc ở giây 95 trong 480 dù còn ứng viên video chưa đọc. Nay `shot.py finish` từ chối khi chưa tìm được gì mà còn việc và còn giờ, nêu việc cần làm; ứng viên rõ ràng không hợp có thể loại theo tiêu đề bằng `shortlist --reject-rest`. Lần chạy lại kết thúc `exhausted` với mọi ứng viên đã được xử lý.
 
 Giới hạn đã biết:
 

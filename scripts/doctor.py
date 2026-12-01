@@ -330,13 +330,21 @@ def client_ladder(cfg, url):
     return out
 
 
+def clear_dir(folder):
+    """Empty a work folder: the files and the folders an earlier run left in it."""
+    for p in pathlib.Path(folder).glob('*'):
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
+
+
 def youtube_probe(cfg):
     from smflib import ff, storyboard as SB, ytdlp as Y
     url = cfg['doctor']['test_video_url']
     out, timing = {'url': url}, {}
     tmp = C.cache_dir('doctor')
-    for p in tmp.glob('*'):
-        p.unlink(missing_ok=True)
+    clear_dir(tmp)
     if Y.block_why() == 'tls':
         (C.state_dir() / 'yt_block.json').unlink(missing_ok=True)       # not a rate limit: test it again now
     t0 = time.monotonic()
@@ -568,6 +576,9 @@ def main():
         else:
             lanes['video'] = False
         if measured:
+            # a step this run could not measure keeps the value of an earlier run
+            old = (C.read_json(C.state_dir() / 'measured.json') or {}).get('step_cost_s') or {}
+            measured = {**{k: v for k, v in old.items() if isinstance(v, (int, float))}, **measured}
             C.write_json(C.state_dir() / 'measured.json', {'step_cost_s': measured, 'measured_at': time.time()})
             report['measured_step_cost_s'] = measured
         report.update(ok=not problems, lanes=lanes, notes=notes)

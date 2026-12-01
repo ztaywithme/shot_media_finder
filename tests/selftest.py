@@ -492,6 +492,16 @@ def test_engine_that_answers_another_question():
     engines with real answers keep everything, also their off-topic stragglers."""
     q = 'Chris Wright Chrysalis BPI chairman portrait'
     assert searx.query_terms(q) == ['bpi', 'chairman', 'chris', 'chrysalis', 'wright']      # "portrait" says nothing
+    assert searx.query_terms('Betamax ruling 1981 news broadcast') == ['betamax', 'ruling'], 'a year and "broadcast" fit anything'
+    assert searx.query_terms('Howard Johnson restaurant 1965') == ['howard', 'johnson', 'restaurant']
+    assert searx.query_terms('1960s diner interior footage') == ['1960s', 'diner', 'interior']
+    assert searx.query_terms('1981 1984 news') == ['1981', '1984'], 'numbers count when there is nothing else'
+    wrestling = [{'engine': 'dailymotion', 'title': t, 'url': f'https://www.dailymotion.com/video/x{n}'}
+                 for n, t in enumerate(['WWF CHAMPIONSHIP WRESTLING - SATURDAY AUGUST 15, 1981 BROADCAST',
+                                        'WWF ALL STAR WRESTLING - SATURDAY AUGUST 15, 1981 BROADCAST',
+                                        "Cronkite's Last Broadcast", 'TEDDY DAVIS - CHRISTMAS BELLS 1981 12"'])]
+    kept, share, off = searx.split_off_query(wrestling, 'Betamax ruling 1981 news broadcast')
+    assert off == ['dailymotion'] and kept == [], (share, off)
     feed = [{'engine': 'bing images', 'title': t, 'img_src': f'https://x.example/{n}.jpg', 'url': f'https://x.example/{n}'}
             for n, t in enumerate(['ArtStation - Cat', 'Abstract Cat Paintings On Ca…', 'Nicole Kidman - Wikipedia',
                                    '[1700+] Sunset Sky Backgrounds', 'Jennifer Lawrence Red Carpet', 'Cat Print Art'])]
@@ -1263,6 +1273,11 @@ def test_doctor_ffmpeg_steps():
         got = D.ffmpeg_steps(cfg, src)
         assert got == {'libx264': True, 'av1_decoders': ['libdav1d'], 'frames': 8, 'sheet': True, 'scene_scan': True,
                        'cut': {'w': 1920, 'h': 1080, 'dur': 26.0}, 'ok': True}, got
+        work = C.cache_dir('doctor')                         # the next run starts by emptying what this one left:
+        assert (work / 'frames').is_dir() and any(work.glob('*.jpg')), 'the first run leaves a folder and files'
+        D.clear_dir(work)                                    # a folder among the files must not stop it
+        assert work.is_dir() and not list(work.glob('*'))
+        assert D.ffmpeg_steps(cfg, src)['ok'], 'a second run works'
     finally:
         cfg['tools'].update(keep)
     assert D.youtube_problem({'metadata': True, 'section': True, 'ffmpeg_steps': got}) is None

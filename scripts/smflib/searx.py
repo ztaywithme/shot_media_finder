@@ -211,12 +211,17 @@ def tokens(*texts):
 # Words that say nothing about the subject: any picture page may carry them.
 VAGUE = IA_STOP | {'photography', 'portrait', 'press', 'news', 'newspaper', 'headline', 'page', 'free', 'best', 'top',
                    'new', 'hd', '4k', 'wallpaper', 'wallpapers', 'background', 'collection', 'history', 'from', 'by',
-                   'to', 'is', 'its', 'or', 'was', 'how', 'what', 'why', 'this', 'that', 'early', 'late', 'era'}
+                   'to', 'is', 'its', 'or', 'was', 'how', 'what', 'why', 'this', 'that', 'early', 'late', 'era',
+                   'broadcast', 'television', 'report', 'coverage', 'period', 'evening', 'show', 'full', 'official',
+                   'original', 'documentary', 'interview', 'youtube'}
 
 
 def query_terms(q):
-    """The words of a query that an answer to it should show somewhere: 3+ characters, not vague."""
-    return sorted({w for w in re.findall(r'[a-z0-9]+', str(q or '').lower()) if len(w) >= 3 and w not in VAGUE})
+    """The words of a query that an answer to it should show somewhere: 3+ characters, not vague. A year alone
+    proves nothing (anything can be "1981"), so numbers count only when the query has fewer than two other words."""
+    words = {w for w in re.findall(r'[a-z0-9]+', str(q or '').lower()) if len(w) >= 3 and w not in VAGUE}
+    named = {w for w in words if not w.isdigit()}
+    return sorted(named if len(named) >= 2 else words)
 
 
 def on_query(r, terms):
