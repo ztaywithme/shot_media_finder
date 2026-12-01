@@ -234,9 +234,24 @@ class Shot:
         """Candidates that passed the judge and have their media file on disk, best first."""
         return sorted(self.cands(lane, 'ready'), key=lambda c: -float((c.get('verdict') or {}).get('score') or 0))
 
-    def should_stop(self, lane):
-        best = self.ready(lane)
-        return bool(best) and float(best[0]['verdict']['score']) >= float(self.cfg['scoring']['early_stop_score'])
+    def want(self):
+        """How many media this shot should return: 1 unless `shot.py begin --min-media N` asked for more."""
+        return max(1, int(self.d.get('want') or 1))
+
+    def enough(self):
+        """The shot can stop: the wanted number of media is ready (videos and pictures count together) and the best
+        of them reaches scoring.early_stop_score. With one media wanted this is the rule the lanes always had."""
+        best = self.ready()
+        return (len(best) >= self.want()
+                and float(best[0]['verdict']['score']) >= float(self.cfg['scoring']['early_stop_score']))
+
+    def progress(self):
+        """For the answers of judge and video_clip: how far the shot is, and whether it can stop."""
+        return {'media_ready': len(self.ready()), 'media_wanted': self.want(), 'stop_lane': self.enough()}
+
+    def read_max(self):
+        """Videos to read in depth per shot: two more for every media wanted beyond the first."""
+        return int(self.cfg['video']['deep_read_max']) + 2 * (self.want() - 1)
 
     # ---------------------------------------------------------------- output
     def emit(self, payload, code=0):

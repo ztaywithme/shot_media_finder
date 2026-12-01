@@ -17,8 +17,10 @@ import argparse
 import datetime
 import json
 import pathlib
+import re
 import shutil
 import sys
+import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from smflib import common as C          # noqa: E402
@@ -65,17 +67,49 @@ def read_input(args):
     raw = sys.stdin.read() if args.shot == '-' else pathlib.Path(args.shot).read_text(encoding='utf-8')
     j = json.loads(raw)
     if isinstance(j.get('shot'), dict):
+        args.min_media = args.min_media or j.get('min_media')
         return j['shot'], j.get('unit_context') or {}, j.get('exclude_media') or [], j.get('time_limit_s'), None
     return j, {}, [], None, None
 
 
 def answer(no, result):
-    """The short answer for whoever asked for the shot: the media that was chosen, or that there is none."""
+    """The short answer for whoever asked for the shot: the media that were chosen, best first, at most as many as
+    were wanted, and why the shot stopped. `media` is always a list; it is empty when nothing was found."""
     result = result or {}
-    found = result.get('status') in ('video', 'image') and bool(result.get('media'))
+    wanted = max(1, int(result.get('wanted') or 1))
+    media = []
+    if result.get('status') in ('video', 'image') and result.get('media'):
+        media = ([result['media']] + list(result.get('alternates') or []))[:wanted]
+    found = bool(media)
     out = {'shot_no': no, 'shot_id': result.get('shot_id'), 'found': found, 'status': result.get('status'),
-           'reason': None if found else result.get('reason'), 'media': result.get('media') if found else None}
+           'wanted': wanted, 'count': len(media), 'complete': len(media) >= wanted,
+           'stopped_by': result.get('stopped_by') or ('enough' if found else result.get('reason')),
+           'reason': None if found else result.get('reason'), 'media': media}
     return {k: v for k, v in out.items() if v is not None}
+
+
+def shot_limits(shot, lanes, cfg, want, given=None):
+    """(the shot's time limit, the video lane's share of it) in seconds. A limit that was given is kept as given."""
+    tier = 'hero' if shot.get('tier') == 'hero' else 'standard'
+    limit, cap = SS.limits_for(tier, lanes, cfg, given)
+    if not given and want > 1:
+        # every media wanted beyond the first adds a share of the limit; the video lane's share grows with it
+        limit, cap = SS.limits_for(tier, lanes, cfg, limit * (1 + float(cfg['time'].get('extra_per_media') or 0) * (want - 1)))
+    if not given and SS.IMAGE in lanes and stills.is_document(shot):
+        # a document page is found by rewriting the query, round after round; each round also asks the scanned
+        # pages of archive.org, which takes longer than the picture engines
+        limit += float(cfg['time'].get('document_extra_s') or 0)
+    return limit, cap
+
+
+def wanted_media(args, cfg):
+    """How many media the shot should return: --min-media (or the envelope's min_media), else result.min_media."""
+    rc = cfg.get('result') or {}
+    try:
+        n = int(args.min_media or rc.get('min_media') or 1)
+    except (TypeError, ValueError):
+        n = 1
+    return max(1, min(int(rc.get('max_media') or 6), n))
 
 
 def brief(d):
@@ -119,6 +153,21 @@ def cmd_begin(args):
         C.emit({'ok': False, 'error': 'shot_without_id'}, SS.EXIT_ERROR)
     sdir = SS.shot_dir(sid)
     old = C.read_json(sdir / 'state.json')
+    want = wanted_media(args, cfg)
+    reopened = None
+    if old and old.get('status') == 'done' and old.get('lanes_allowed') and not args.force:
+        before = answer(None, old.get('result'))
+        if (want > before['wanted'] and before['count'] < want
+                and before.get('stopped_by') not in ('exhausted', 'no_searchable_source')):
+            # It was finished for fewer media than are asked for now: its result cannot answer this request. It is
+            # opened again where it stopped: what it found stays, and it gets the time of a shot that wants this many.
+            limit, cap = shot_limits(old['shot'], old['lanes_allowed'], cfg, want, args.time_limit or limit_in)
+            old.update(status='running', result=None, running=None, want=want, last_event=time.time(),
+                       limit_s=max(float(old.get('limit_s') or 0), limit),
+                       video_cap_s=max(float(old.get('video_cap_s') or 0), cap))
+            for lane_state_ in old['lanes'].values():
+                lane_state_['no_time'] = False
+            reopened = f"finished before for {before['wanted']} media with {before['count']} found; it now looks for {want}"
     if old and args.force:
         shutil.rmtree(sdir, ignore_errors=True)
         SS.clear_active(sid)
@@ -137,11 +186,18 @@ def cmd_begin(args):
         SS.set_active(sid)
         if shot_no and not old.get('shot_no'):
             old['shot_no'] = shot_no
-        s.emit({'ok': True, 'resumed': True, 'shot_no': old.get('shot_no'), 'brief': brief(old), 'lanes': old['lanes_allowed'],
-                'candidates': summary(s), 'hint': 'Continue from the candidates above; finished steps are cached.'})
+        if args.min_media:
+            old['want'] = want
+        s.emit({'ok': True, 'resumed': True, 'reopened': reopened, 'shot_no': old.get('shot_no'),
+                'media_wanted': s.want(), 'media_ready': len(s.ready()), 'brief': brief(old), 'lanes': old['lanes_allowed'],
+                'candidates': summary(s),
+                'hint': ('Go on where the shot stopped: candidates not judged yet, the reserve, the next search round, the '
+                         'other lane. shot.py finish names what is left.' if reopened
+                         else 'Continue from the candidates above; finished steps are cached.')})
     lanes = SS.lanes_for(shot, cfg)
     if not lanes:
         result = {'shot_id': sid, 'status': 'skipped', 'reason': 'no_searchable_source',
+                  'wanted': want, 'count': 0, 'stopped_by': 'no_searchable_source',
                   'allowed_sources': shot.get('allowed_sources') or [], 'media': None, 'alternates': [],
                   'lanes': {'video': 'not_allowed', 'image': 'not_allowed'}, 'skill_commit': skill_commit(),
                   'finished_at': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')}
@@ -150,18 +206,14 @@ def cmd_begin(args):
         C.write_json(sdir / 'state.json', d)
         write_result(sid, result)
         C.emit({'ok': True, 'shot_id': sid, 'shot_no': shot_no, 'result': result, 'answer': answer(shot_no, result)})
-    limit, cap = SS.limits_for('hero' if shot.get('tier') == 'hero' else 'standard', lanes, cfg,
-                               args.time_limit or limit_in)
-    if not (args.time_limit or limit_in) and SS.IMAGE in lanes and stills.is_document(shot):
-        # a document page is found by rewriting the query, round after round; each round also asks the scanned
-        # pages of archive.org, which takes longer than the picture engines
-        limit += float(cfg['time'].get('document_extra_s') or 0)
+    limit, cap = shot_limits(shot, lanes, cfg, want, args.time_limit or limit_in)
     d = SS.new_state(shot, ctx, list(exclude) + list(args.exclude or []), lanes, limit, cap)
-    d['shot_no'] = shot_no
+    d.update(shot_no=shot_no, want=want)
     s = SS.Shot(sid, d)
     SS.set_active(sid)
     first = lanes[0]
-    s.emit({'ok': True, 'resumed': False, 'shot_no': shot_no, 'brief': brief(d), 'lanes': lanes, 'tier': d['tier'],
+    s.emit({'ok': True, 'resumed': False, 'shot_no': shot_no, 'media_wanted': want,
+            'brief': brief(d), 'lanes': lanes, 'tier': d['tier'],
             'next': f'search.py --lane {first}'})
 
 
@@ -186,7 +238,7 @@ def cmd_status(args):
             'lanes': {k: {kk: v[kk] for kk in ('rounds_done', 'rounds_total', 'blocked', 'no_time')}
                       for k, v in s.d['lanes'].items()},
             'running': {k: run.get(k) for k in ('step', 'lane', 'started')} if run else None,
-            'ready': [c['cand_id'] for c in s.ready()], 'candidates': summary(s)})
+            'ready': [c['cand_id'] for c in s.ready()], 'media_wanted': s.want(), 'candidates': summary(s)})
 
 
 def cmd_plan(args):
@@ -360,20 +412,31 @@ def cmd_judge(args):
         s.emit({'ok': False, 'error': 'no_full_image', 'hint': f'Run image_full.py --cand {c["cand_id"]} first.'}, SS.EXIT_ERROR)
     v = scoring.verdict(shot, c, j, cfg)
     c.update(verdict=v, state='ready' if v['accepted'] else 'rejected')
-    stop = s.should_stop(SS.IMAGE)
-    s.emit({'ok': True, 'cand': c['cand_id'], 'verdict': v, 'stop_lane': stop,
-            'next': 'shot.py finish' if stop else ('judge the next full image, or shot.py finish' if v['accepted']
-                                                    else 'judge the next full image')})
+    p = s.progress()
+    if p['stop_lane']:
+        nxt = 'shot.py finish'
+    elif p['media_ready'] < p['media_wanted'] and p['media_wanted'] > 1:
+        nxt = (f"{p['media_ready']} of {p['media_wanted']} media are ready: judge the next full image, shortlist more from "
+               'the reserve, or search the next round')
+    else:
+        nxt = 'judge the next full image, or shot.py finish' if v['accepted'] else 'judge the next full image'
+    s.emit(dict({'ok': True, 'cand': c['cand_id'], 'verdict': v}, **p, next=nxt))
 
 
 # ------------------------------------------------------------------ finish
 def lane_outcome(s, lane):
+    if lane in s.d['lanes_allowed'] and s.ready(lane):
+        return 'found'
+    return lane_state(s, lane)
+
+
+def lane_state(s, lane):
+    """What a lane could still do, whether or not it has found something: not_allowed, not_run, blocked, time_limit,
+    none (nothing is left to do) or incomplete."""
     d = s.d
     if lane not in d['lanes_allowed']:
         return 'not_allowed'
     L = d['lanes'][lane]
-    if s.ready(lane):
-        return 'found'
     if not L['started']:
         return 'not_run'
     if s.cands(lane, 'source_blocked'):
@@ -385,14 +448,15 @@ def lane_outcome(s, lane):
     if L['rounds_total'] and L['rounds_done'] >= L['rounds_total'] and not pending:
         if lane == SS.VIDEO:
             read = [c for c in s.cands(lane) if c.get('state') != 'new']
-            if s.cands(lane, 'new') and len(read) < int(s.cfg['video']['deep_read_max']):
+            if s.cands(lane, 'new') and len(read) < s.read_max():
                 return 'incomplete'
         return 'none'
     return 'incomplete'
 
 
 def work_left(s, outcomes):
-    """What a shot without media could still do in the time it has, as one hint per unfinished lane."""
+    """What a shot that has fewer media than it wants could still do in the time it has, as one hint per unfinished
+    lane. `outcomes` = lane_state() per lane."""
     d, cfg = s.d, s.cfg
     cheapest = min(float(v) for v in cfg['time']['step_cost_s'].values())
     todo = []
@@ -430,7 +494,12 @@ def work_left(s, outcomes):
     return todo
 
 
-def media_entry(s, c, copy_to=None):
+MEDIA_FILE = re.compile(r'^(clip|image)(_\d+)?\.\w+$')
+
+
+def media_entry(s, c, copy_to=None, n=1):
+    """One media of the result. With copy_to its file is copied there: the first as clip.mp4 / image.jpg, the nth as
+    clip_n.mp4 / image_n.jpg."""
     v = c.get('verdict') or {}
     e = {'cand_id': c['cand_id'], 'kind': c['lane'], 'source_url': c.get('url'), 'page_url': c.get('page_url'),
          'title': c.get('title'), 'host': c.get('host'), 'engine': c.get('engine'), 'score': v.get('score'),
@@ -446,7 +515,7 @@ def media_entry(s, c, copy_to=None):
     src = c.get('file')
     if copy_to and src and pathlib.Path(src).exists():
         ext = pathlib.Path(src).suffix.lower() or ('.mp4' if c['lane'] == SS.VIDEO else '.jpg')
-        dst = pathlib.Path(copy_to) / (('clip' if c['lane'] == SS.VIDEO else 'image') + ext)
+        dst = pathlib.Path(copy_to) / (('clip' if c['lane'] == SS.VIDEO else 'image') + (f'_{n}' if n > 1 else '') + ext)
         dst.parent.mkdir(parents=True, exist_ok=True)
         tmp = dst.with_name(dst.name + '.part')
         shutil.copyfile(src, tmp)
@@ -473,23 +542,29 @@ def cmd_finish(args):
         key = f"{c['key']}@{v.get('in_s')}-{v.get('out_s')}" if c['lane'] == SS.VIDEO else c.get('key')
         if not any(str(e) and (str(e) == key or key.startswith(str(e)) or str(e) == c.get('url')) for e in ex):
             usable.append(c)
-    videos = [c for c in usable if c['lane'] == SS.VIDEO]
-    images = [c for c in usable if c['lane'] == SS.IMAGE]
-    pick = (videos or images or [None])[0]
+    want = s.want()
+    # videos before pictures, each best first: a ready video wins over a better-scored picture
+    chosen = [c for c in usable if c['lane'] == SS.VIDEO] + [c for c in usable if c['lane'] == SS.IMAGE]
+    pick = chosen[0] if chosen else None
     outcomes = {lane: lane_outcome(s, lane) for lane in (SS.VIDEO, SS.IMAGE)}
-    if pick:
-        status, reason = pick['lane'], None
-    else:
-        status = 'not_found'
-        vals = [outcomes[lane] for lane in d['lanes_allowed']]
-        reason = ('blocked' if 'blocked' in vals else 'time_limit' if 'time_limit' in vals
-                  else 'exhausted' if all(v == 'none' for v in vals) else 'incomplete')
-        todo = work_left(s, outcomes) if reason == 'incomplete' and not args.force else []
+    states = {lane: lane_state(s, lane) for lane in (SS.VIDEO, SS.IMAGE)}
+    vals = [states[lane] for lane in d['lanes_allowed']]
+    short = ('blocked' if 'blocked' in vals else 'time_limit' if 'time_limit' in vals
+             else 'exhausted' if all(v == 'none' for v in vals) else 'incomplete')
+    status, reason = (pick['lane'], None) if pick else ('not_found', short)
+    if len(chosen) < want and short == 'incomplete' and not args.force:
+        todo = work_left(s, states)
         if todo:
-            s.emit({'ok': False, 'error': 'work_left', 'time_left_s': round(float(d['limit_s']) - s.used(), 1), 'todo': todo,
-                    'hint': 'Nothing was found yet and there is time. Do what `todo` names, then finish. '
-                            'shot.py finish --force stops here; the result will then say "incomplete".'}, SS.EXIT_ERROR)
+            s.emit({'ok': False, 'error': 'work_left', 'time_left_s': round(float(d['limit_s']) - s.used(), 1),
+                    'media_ready': len(chosen), 'media_wanted': want, 'todo': todo,
+                    'hint': ('Nothing was found yet' if not chosen else f'Only {len(chosen)} of {want} media are ready')
+                            + ' and there is time. Do what `todo` names, then finish. '
+                              'shot.py finish --force stops here; the result will then say "incomplete".'}, SS.EXIT_ERROR)
     out_shot = C.out_dir() / C.safe_name(s.sid)
+    if out_shot.is_dir():                            # media of an earlier run of this shot are not part of this result
+        for old_file in out_shot.iterdir():
+            if old_file.is_file() and MEDIA_FILE.match(old_file.name):
+                old_file.unlink(missing_ok=True)
     rejected = [{'cand_id': c['cand_id'], 'kind': c['lane'], 'engine': c.get('engine'), 'url': c.get('url'),
                  'title': (c.get('title') or '')[:90],
                  'reason': (c.get('verdict') or {}).get('reject_reason') or c.get('reject_reason')}
@@ -502,8 +577,12 @@ def cmd_finish(args):
     timed = any(L.get('no_time') for L in d['lanes'].values()) or float(d['limit_s']) - s.used() <= 0
     result = {
         'shot_id': s.sid, 'status': status, 'reason': reason,
+        # wanted media, how many of them were found, and why the shot stopped: enough, or what kept it short
+        'wanted': want, 'count': min(len(chosen), want), 'stopped_by': 'enough' if len(chosen) >= want else short,
         'media': media_entry(s, pick, out_shot) if pick else None,
-        'alternates': [media_entry(s, c) for c in usable if c is not pick][:4],
+        # the next best; those within `wanted` have their file in the out folder too (clip_2.mp4, image_3.jpg)
+        'alternates': [media_entry(s, c, out_shot if n <= want else None, n)
+                       for n, c in enumerate(chosen[1:], 2)][:max(4, want - 1)],
         'lanes': outcomes, 'rejected': rejected, 'unread': unread, 'unread_total': unread_total,
         'search': {lane: {'rounds_done': L['rounds_done'], 'rounds_total': L['rounds_total'],
                           'queries': L.get('queries') or [], 'unresponsive_engines': L.get('unresponsive') or []}
@@ -516,7 +595,7 @@ def cmd_finish(args):
     write_result(s.sid, result)
     s.save()
     SS.clear_active(s.sid)
-    # `answer` is the short form of `result`: the chosen media or that there is none
+    # `answer` is the short form of `result`: the chosen media (a list) or that there is none
     C.emit({'ok': True, 'shot_id': s.sid, 'result_file': str(out_shot / 'result.json'), 'result': result,
             'answer': answer(d.get('shot_no'), result)})
 
@@ -531,6 +610,7 @@ def main():
     p.add_argument('--plan')
     p.add_argument('--shot-id')
     p.add_argument('--shot-no', type=int, help='with --plan: the number of the shot in the plan, counted from 1')
+    p.add_argument('--min-media', type=int, help='media the shot should return (default result.min_media = 1)')
     p.add_argument('--time-limit', type=float)
     p.add_argument('--exclude', nargs='*')
     p.add_argument('--force', action='store_true')

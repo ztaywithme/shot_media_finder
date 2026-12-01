@@ -31,7 +31,9 @@ from smflib import common as C              # noqa: E402
 from smflib import ff, scoring, searx, storyboard as SB, vtt     # noqa: E402
 
 # SearXNG must never be reached from a test: point it at a closed port.
-(C.state_dir() / 'config.local.yml').write_text('searxng:\n  url: "http://127.0.0.1:9"\n', encoding='utf-8')
+# One media per shot unless a test asks for more: the shipped default (three) has a test of its own.
+(C.state_dir() / 'config.local.yml').write_text('searxng:\n  url: "http://127.0.0.1:9"\nresult:\n  min_media: 1\n',
+                                                encoding='utf-8')
 
 SHOT = {
     'shot_id': 't001_s01', 'narration': 'A blank C-ninety beside a two-door cassette deck in the den.',
@@ -369,7 +371,9 @@ def test_limits_skip_and_refusals():
     # a shot with nothing to search
     rc, j = cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id='t003_ai', allowed_sources=['ai_image', 'treatment_render'])))
     assert rc == 0 and j['result']['status'] == 'skipped' and C.read_json(C.state_dir() / 'active.json') is None, j
-    assert j['answer'] == {'shot_id': 't003_ai', 'found': False, 'status': 'skipped', 'reason': 'no_searchable_source'}, j
+    assert j['answer'] == {'shot_id': 't003_ai', 'found': False, 'status': 'skipped', 'wanted': 1, 'count': 0,
+                           'complete': False, 'stopped_by': 'no_searchable_source', 'reason': 'no_searchable_source',
+                           'media': []}, j
     # envelope input, image lane only
     env = {'shot': dict(SHOT, shot_id='t003_s02', allowed_sources=['press_photo']), 'time_limit_s': 200,
            'unit_context': {'must_avoid': ['cash']}, 'exclude_media': ['https://a.org/x.jpg']}
@@ -455,8 +459,9 @@ def test_plan_listing():
     rc, j = cli('shot.py', 'begin', '--plan', pf, '--shot-no', 1)
     assert rc == 0 and j['shot_id'] == 'p_std' and j['shot_no'] == 1 and j['brief']['unit_must_avoid'] == ['gavel'], j
     rc, j = cli('shot.py', 'finish', '--force')
-    assert j['answer'] == {'shot_no': 1, 'shot_id': 'p_std', 'found': False, 'status': 'not_found', 'reason': 'incomplete'}, j
-    assert j['answer']['reason'] == j['result']['reason'] and 'media' not in j['answer']
+    assert j['answer'] == {'shot_no': 1, 'shot_id': 'p_std', 'found': False, 'status': 'not_found', 'wanted': 1, 'count': 0,
+                           'complete': False, 'stopped_by': 'incomplete', 'reason': 'incomplete', 'media': []}, j
+    assert j['answer']['reason'] == j['result']['reason']
     assert cli('shot.py', 'finish', '--shot-id', 'p_std')[1]['answer'] == j['answer'], 'a finished shot answers the same again'
     rc, j = cli('shot.py', 'begin', '--plan', pf, '--shot-no', 3)       # finished before
     assert rc == 0 and j['cached'] is True and j['shot_id'] == 'p_done' and j['answer']['shot_no'] == 3, j
@@ -465,6 +470,205 @@ def test_plan_listing():
     assert rc == 1 and j['error'] == 'shot_not_in_plan' and j['shots_in_plan'] == 3 and '1 to 3' in j['hint'], j
     assert cli('shot.py', 'begin', '--plan', pf, '--shot-no', 0)[1]['error'] == 'shot_not_in_plan'
     assert cli('shot.py', 'begin', '--plan', pf)[1]['error'] == 'shot_not_in_plan', 'a plan alone names no shot'
+
+
+def test_several_media_per_shot():
+    """A shot can be asked for several media (shot.py begin --min-media N; 1 by default). It stops as soon as that
+    many are ready, videos and pictures counted together; else it runs to its limit and returns what it has."""
+    from smflib import shotstate as SS
+    close_active()
+    pic_shot = dict(SHOT, allowed_sources=['archive_scan'])
+
+    def begin(sid, *args, shot=None, wrap=None):
+        body = dict(shot or pic_shot, shot_id=sid)
+        return cli('shot.py', 'begin', '--shot', shot_file(dict(wrap, shot=body) if wrap else body, name=sid), *args)
+
+    def ready(n, score, lane='image'):
+        f = TMP / f'several_{lane}_{n}.bin'
+        f.write_bytes(bytes([n]) * (4000 + n))
+        cid = f"{lane[0]}0{n}"
+        c = {'cand_id': cid, 'lane': lane, 'state': 'ready', 'file': str(f), 'title': f'{lane} {n}', 'engine': 'flickr',
+             'url': f'https://example.org/{cid}', 'verdict': {'accepted': True, 'score': score, 'usable_as': 'representative'}}
+        c.update({'key': f'img:m{n}', 'dhash': n} if lane == 'image' else {'key': f'yt:AAAAAAAAAA{n}'})
+        if lane == 'video':
+            c['verdict'].update(in_s=10.0, out_s=16.0)
+        return cid, c
+
+    def put(sid, cands, **lane):
+        st = state_of(sid)
+        st['cands'] = dict(cands)
+        for name, values in lane.items():
+            st['lanes'][name].update(values)
+        put_state(sid, st)
+        return st
+
+    def out_files(sid):
+        return sorted(f.name for f in (C.out_dir() / sid).iterdir() if f.name != 'result.json')
+
+    # a machine with no setting of its own: three media, and the time of three
+    import yaml
+    shipped = yaml.safe_load((ROOT / 'config' / 'thresholds.yml').read_text(encoding='utf-8'))
+    assert shipped['result'] == {'min_media': 3, 'max_media': 6} and shipped['time']['extra_per_media'] == 0.5
+    plain = TMP / 'state_default'
+    plain.mkdir()
+    (plain / 'config.local.yml').write_text('searxng:\n  url: "http://127.0.0.1:9"\n', encoding='utf-8')
+    env = dict(os.environ, SMF_STATE=str(plain), SMF_OUT=str(TMP / 'out_default'))
+    rc, j = cli('shot.py', 'begin', '--shot', shot_file(dict(pic_shot, shot_id='t012_default')), env=env)
+    assert rc == 0 and j['media_wanted'] == 3 and j['clock']['limit_s'] == 360, j
+    rc, j = cli('shot.py', 'finish', '--force', env=env)
+    assert rc == 0 and j['answer']['wanted'] == 3 and j['answer']['found'] is False, j
+    rc, j = cli('shot.py', 'begin', '--shot', shot_file(dict(pic_shot, shot_id='t012_one')), '--min-media', 1, env=env)
+    assert rc == 0 and j['media_wanted'] == 1 and j['clock']['limit_s'] == 180, 'one media can still be asked for'
+    cli('shot.py', 'finish', '--force', env=env)
+
+    # the time grows with the number: half the limit for every media beyond the first; a given limit stays as given
+    rc, j = begin('t012_time')
+    assert rc == 0 and j['media_wanted'] == 1 and j['clock']['limit_s'] == 180, j
+    cli('shot.py', 'finish', '--force')
+    rc, j = begin('t012_time3', '--min-media', 3)
+    assert rc == 0 and j['media_wanted'] == 3 and j['clock']['limit_s'] == 360, j
+    cli('shot.py', 'finish', '--force')
+    rc, j = begin('t012_both', '--min-media', 3, shot=SHOT)
+    assert rc == 0 and j['clock']['limit_s'] == 960 and 590 < j['clock']['video_remaining_s'] <= 600, \
+        f"both lanes: 480 s becomes 960 s and the video lane's 300 s becomes 600 s: {j['clock']}"
+    cli('shot.py', 'finish', '--force')
+    rc, j = begin('t012_given', '--min-media', 3, '--time-limit', 200)
+    assert rc == 0 and j['media_wanted'] == 3 and j['clock']['limit_s'] == 200, j
+    cli('shot.py', 'finish', '--force')
+    rc, j = begin('t012_cap', '--min-media', 99)
+    assert rc == 0 and j['media_wanted'] == 6, 'result.max_media caps the number'
+    cli('shot.py', 'finish', '--force')
+    rc, j = begin('t012_wrap', wrap={'min_media': 2})
+    assert rc == 0 and j['media_wanted'] == 2 and j['clock']['limit_s'] == 270, 'an input file can say how many it wants'
+    cli('shot.py', 'finish', '--force')
+
+    # two of three are ready, a search round and time are left: the shot is not closed on a bare finish
+    sid = 't012_short'
+    begin(sid, '--min-media', 3)
+    put(sid, [ready(1, .9), ready(2, .7)], image={'started': True, 'rounds_done': 1, 'rounds_total': 3})
+    sh = SS.load(sid, tick=False)
+    assert sh.want() == 3 and sh.read_max() == C.config()['video']['deep_read_max'] + 4
+    assert sh.progress() == {'media_ready': 2, 'media_wanted': 3, 'stop_lane': False}
+    rc, j = cli('shot.py', 'finish')
+    assert rc == 1 and j['error'] == 'work_left' and (j['media_ready'], j['media_wanted']) == (2, 3), j
+    assert 'Only 2 of 3 media are ready' in j['hint'] and 'image search round 2 of 3' in j['todo'][0], j
+    rc, j = cli('shot.py', 'finish', '--force')
+    r, a = j['result'], j['answer']
+    assert rc == 0 and r['status'] == 'image' and (r['wanted'], r['count'], r['stopped_by']) == (3, 2, 'incomplete'), r
+    assert a['found'] is True and a['complete'] is False and a['count'] == 2 and a['stopped_by'] == 'incomplete'
+    assert [m['cand_id'] for m in a['media']] == ['i01', 'i02'] and 'reason' not in a
+    assert out_files(sid) == ['image.bin', 'image_2.bin'], out_files(sid)
+    assert pathlib.Path(a['media'][1]['file']).read_bytes() == bytes([2]) * 4002, 'every chosen media has its file in the out folder'
+
+    # a third one arrives through the judge: the shot can stop
+    sid = 't012_judge'
+    begin(sid, '--min-media', 3)
+    third = dict(ready(3, 0)[1], state='full', verdict=None, width=1600, height=1200, eff_short=1200)
+    put(sid, [ready(1, .9), ready(2, .7), ('i03', third)], image={'started': True, 'rounds_done': 1, 'rounds_total': 3})
+    rc, j = cli('shot.py', 'judge', '--cand', 'i03', '--stage', 'full', '--nf', .9, '--fi', .9, '--eq', .8, '--tf', .9,
+                '--usable-as', 'representative', '--crop169', 'yes', '--obs', 'a den with a hi-fi rack')
+    assert rc == 0 and j['verdict']['accepted'] and (j['media_ready'], j['media_wanted'], j['stop_lane']) == (3, 3, True), j
+    assert j['next'] == 'shot.py finish'
+    rc, j = cli('shot.py', 'finish')
+    r, a = j['result'], j['answer']
+    assert rc == 0 and (r['wanted'], r['count'], r['stopped_by']) == (3, 3, 'enough') and a['complete'] is True, r
+    assert [m['cand_id'] for m in a['media']] == ['i01', 'i03', 'i02'], 'best first'
+    assert r['media']['cand_id'] == 'i01' and [m['cand_id'] for m in r['alternates']] == ['i03', 'i02']
+    assert out_files(sid) == ['image.bin', 'image_2.bin', 'image_3.bin']
+
+    # more passed than were wanted: the answer holds the wanted number, the rest stays in `alternates` without a copy
+    sid = 't012_more'
+    begin(sid, '--min-media', 2)
+    put(sid, [ready(1, .9), ready(2, .7), ready(3, .85)], image={'started': True, 'rounds_done': 3, 'rounds_total': 3})
+    rc, j = cli('shot.py', 'finish')
+    r, a = j['result'], j['answer']
+    assert rc == 0 and [m['cand_id'] for m in a['media']] == ['i01', 'i03'] and a['count'] == 2 and a['complete'], a
+    assert [m['cand_id'] for m in r['alternates']] == ['i03', 'i02'] and out_files(sid) == ['image.bin', 'image_2.bin']
+    assert r['alternates'][1]['file'].endswith('several_image_2.bin'), 'the one beyond the wanted number is not copied'
+
+    # three passed but none is good: the shot goes on while it can
+    sid = 't012_weak'
+    begin(sid, '--min-media', 3)
+    put(sid, [ready(1, .78), ready(2, .7), ready(3, .75)], image={'started': True, 'rounds_done': 1, 'rounds_total': 3})
+    assert SS.load(sid, tick=False).progress() == {'media_ready': 3, 'media_wanted': 3, 'stop_lane': False}
+    rc, j = cli('shot.py', 'finish')                     # the wanted number is there: finish is the judge's call
+    assert rc == 0 and j['answer']['complete'] is True and j['result']['stopped_by'] == 'enough', j
+
+    # out of time with two of three: what is there is returned, and it says so
+    sid = 't012_late'
+    begin(sid, '--min-media', 3)
+    st = put(sid, [ready(1, .9), ready(2, .7)], image={'started': True, 'rounds_done': 1, 'rounds_total': 3})
+    st['used_s'] = st['limit_s']
+    put_state(sid, st)
+    rc, j = cli('shot.py', 'finish')
+    a = j['answer']
+    assert rc == 0 and a['found'] and (a['wanted'], a['count'], a['complete'], a['stopped_by']) == (3, 2, False, 'time_limit'), a
+
+    # every round searched, nothing pending: exhausted
+    sid = 't012_dry'
+    begin(sid, '--min-media', 3)
+    put(sid, [ready(1, .9)], image={'started': True, 'rounds_done': 3, 'rounds_total': 3})
+    rc, j = cli('shot.py', 'finish')
+    assert rc == 0 and (j['answer']['count'], j['answer']['stopped_by']) == (1, 'exhausted'), j['answer']
+    rc, j = begin('t012_dry', '--min-media', 3)          # asked again for the same number: its answer, no new search
+    assert rc == 0 and j['cached'] is True and j['answer']['count'] == 1, j
+
+    # a video and a picture count together; the video stands first; with one clip the picture lane must fill up
+    sid = 't012_mixed'
+    begin(sid, '--min-media', 2, shot=SHOT)
+    put(sid, [ready(1, .7, 'video')], video={'started': True, 'rounds_done': 2, 'rounds_total': 2})
+    rc, j = cli('shot.py', 'finish')
+    assert rc == 1 and j['error'] == 'work_left' and j['todo'] == ['the image lane was not started: search.py --lane image'], j
+    put(sid, [ready(1, .7, 'video'), ready(2, .95)], video={'started': True, 'rounds_done': 2, 'rounds_total': 2},
+        image={'started': True, 'rounds_done': 1, 'rounds_total': 3})
+    assert SS.load(sid, tick=False).enough() is True
+    rc, j = cli('shot.py', 'finish')
+    r, a = j['result'], j['answer']
+    assert rc == 0 and r['status'] == 'video' and [(m['kind'], m['cand_id']) for m in a['media']] == [('video', 'v01'), ('image', 'i02')], a
+    assert a['stopped_by'] == 'enough' and out_files(sid) == ['clip.bin', 'image_2.bin'], out_files(sid)
+
+    # a shot finished for one media and asked again for three is opened again where it stopped: what it found stays
+    sid = 't012_again'
+    begin(sid)
+    put(sid, [ready(1, .9)], image={'started': True, 'rounds_done': 1, 'rounds_total': 3})
+    rc, j = cli('shot.py', 'finish')
+    assert rc == 0 and j['answer']['wanted'] == 1 and j['answer']['complete'] is True and out_files(sid) == ['image.bin']
+    rc, j = begin(sid)
+    assert rc == 0 and j['cached'] is True and j['answer']['count'] == 1
+    rc, j = begin(sid, '--min-media', 1)
+    assert rc == 0 and j['cached'] is True, 'asked for no more than it has: the same answer'
+    used = state_of(sid)['used_s']
+    rc, j = begin(sid, '--min-media', 3)
+    assert rc == 0 and j.get('cached') is None and j['resumed'] is True and (j['media_ready'], j['media_wanted']) == (1, 3), j
+    assert j['reopened'] == 'finished before for 1 media with 1 found; it now looks for 3', j
+    assert j['clock']['limit_s'] == 360 and j['clock']['used_s'] < used + 5, f"the time of three media, no pause charged: {j['clock']}"
+    assert [(c['id'], c['state'], c['score']) for c in j['candidates']] == [('i01', 'ready', 0.9)], 'what it found is still there'
+    rc, j = cli('shot.py', 'finish')
+    assert rc == 1 and j['error'] == 'work_left' and (j['media_ready'], j['media_wanted']) == (1, 3), j
+    rc, j = cli('shot.py', 'finish', '--force')
+    a = j['answer']
+    assert rc == 0 and a['found'] and (a['wanted'], a['count'], a['complete']) == (3, 1, False), a
+    assert [m['cand_id'] for m in a['media']] == ['i01'] and out_files(sid) == ['image.bin'], 'the picture found before is kept'
+    rc, j = begin(sid, '--min-media', 3)
+    assert rc == 0 and j['cached'] is True, 'finished for three already: not opened a second time'
+    rc, j = begin(sid, '--force')                        # --force starts from nothing; old files do not stay behind
+    assert rc == 0 and j['resumed'] is False and j['media_wanted'] == 1
+    rc, j = cli('shot.py', 'finish', '--force')
+    assert rc == 0 and j['answer']['found'] is False and out_files(sid) == [], 'the picture of the earlier run is gone'
+    # a shot that searched everything and found nothing is not opened again for a larger number
+    rc, j = begin('t012_none')
+    put('t012_none', [], image={'started': True, 'rounds_done': 3, 'rounds_total': 3})
+    rc, j = cli('shot.py', 'finish')
+    assert rc == 0 and j['result']['reason'] == 'exhausted', j
+    rc, j = begin('t012_none', '--min-media', 3)
+    assert rc == 0 and j['cached'] is True and j['answer']['found'] is False, j
+
+    # an answer written before this version had no `wanted`: it reads as one media wanted
+    import shot as SH
+    old = {'shot_id': 'x', 'status': 'video', 'media': {'cand_id': 'v01'}, 'alternates': [{'cand_id': 'v02'}]}
+    assert SH.answer(7, old) == {'shot_no': 7, 'shot_id': 'x', 'found': True, 'status': 'video', 'wanted': 1, 'count': 1,
+                                 'complete': True, 'stopped_by': 'enough', 'media': [{'cand_id': 'v01'}]}
+    assert SH.answer(None, None) == {'found': False, 'wanted': 1, 'count': 0, 'complete': False, 'media': []}
 
 
 def test_finish_asks_for_unfinished_work():
@@ -870,7 +1074,8 @@ def test_image_lane_end_to_end():
     try:
         st_dir = TMP / 'state_e2e'
         st_dir.mkdir()
-        (st_dir / 'config.local.yml').write_text(f'searxng:\n  url: "http://127.0.0.1:{srv.server_address[1]}"\n', encoding='utf-8')
+        (st_dir / 'config.local.yml').write_text(
+            f'searxng:\n  url: "http://127.0.0.1:{srv.server_address[1]}"\nresult:\n  min_media: 1\n', encoding='utf-8')
         env = dict(os.environ, SMF_STATE=str(st_dir), SMF_OUT=str(TMP / 'out_e2e'))
         sid = 'e2e_s01'
         shot = dict(SHOT, shot_id=sid, allowed_sources=['press_photo'], search_hints=['1980s den stereo photo'])
@@ -910,8 +1115,9 @@ def test_image_lane_end_to_end():
         done = cli('shot.py', 'finish', env=env)[1]
         r = done['result']
         assert r['status'] == 'image' and r['lanes']['image'] == 'found' and r['media']['width'] == 1600, r
-        assert done['answer'] == {'shot_id': r['shot_id'], 'found': True, 'status': 'image', 'media': r['media']}, \
-            'the short answer: the chosen media, nothing else (a shot given as a file has no number)'
+        assert done['answer'] == {'shot_id': r['shot_id'], 'found': True, 'status': 'image', 'wanted': 1, 'count': 1,
+                                  'complete': True, 'stopped_by': 'enough', 'media': [r['media']]}, \
+            'the short answer: the chosen media as a list, no reason (a shot given as a file has no number)'
         assert pathlib.Path(r['media']['file']).read_bytes() == files['/img/a.jpg'], 'the delivered file is the original, byte for byte'
         assert r['search']['image']['unresponsive_engines'] == ['brave.images']
         assert {x['cand_id'] for x in r['rejected']} >= {ids['Upscaled'], ids['Tiny'], ids['Other picture'], ids['A den again']}
@@ -971,7 +1177,7 @@ def test_video_lane_end_to_end():
         st_dir, fakes, log = TMP / 'state_video', ROOT / 'tests' / 'fakes', TMP / 'fake_calls.log'
         st_dir.mkdir()
         (st_dir / 'config.local.yml').write_text(yaml.safe_dump({
-            'searxng': {'url': base}, 'ytdlp': {'pace_s': 0},
+            'searxng': {'url': base}, 'ytdlp': {'pace_s': 0}, 'result': {'min_media': 1},
             'tools': {'ytdlp': [sys.executable, str(fakes / 'fake_ytdlp.py')],
                       'ffmpeg': [sys.executable, str(fakes / 'fake_ff.py'), 'ffmpeg'],
                       'ffprobe': [sys.executable, str(fakes / 'fake_ff.py'), 'ffprobe']}}), encoding='utf-8')

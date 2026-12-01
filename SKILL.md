@@ -15,6 +15,7 @@ Find one real video clip for a shot of a visual plan. If no clip passes, find on
 - Work on one shot at a time. `shot.py begin` answers `busy` when another shot is open: finish that one first.
 - Pass the `yield_ms` from the command table with every command, so the result comes back in the same call.
 - If a command answers `step_running`, an earlier command is still working. Wait for its result. Do not start another step.
+- A shot returns three media unless the request names another number ("1 media", "5 media"): then open it with `--min-media N`. `shot.py begin` answers `media_wanted`. `shot.py judge` and `video_clip.py` answer `media_ready`, `media_wanted` and `stop_lane`. `stop_lane: true` means enough media are ready: go to finish. While fewer are ready and the clock allows, go on: the next candidate, the next search round, then the other lane. Videos and pictures count together. Never lower a score or skip a hard code to reach the number: a shot that ends with fewer media than wanted is a correct result.
 - Obey the clock. If a video command answers `no_time`, go to the image lane. If an image command answers `no_time`, run `shot.py finish`. Do not retry a refused step.
 - A hard violation always rejects, whatever the scores.
 - A picture that `image_full.py` blocks failed a measured gate. Do not try to bring it back.
@@ -25,10 +26,10 @@ Find one real video clip for a shot of a visual plan. If no clip passes, find on
 ## Flow for one shot
 
 1. Check the machine: `bash run doctor.py preflight`. If `ok` is false, report `problems` and stop.
-2. Open the shot: `bash run shot.py begin --shot /path/shot.json` (or `--plan PLAN.json --shot-id ID`, or `--plan PLAN.json --shot-no N`: the shots of a plan count from 1 in the order they stand in the file, and the answer names the `shot_id`). Read `brief`: it holds the narration, subject, truth class, duration needed, hard constraints and what must not appear. `lanes` says which lanes this shot allows. A `result` with status `skipped` means the shot has no searchable source: report it and stop.
+2. Open the shot: `bash run shot.py begin --shot /path/shot.json` (or `--plan PLAN.json --shot-id ID`, or `--plan PLAN.json --shot-no N`: the shots of a plan count from 1 in the order they stand in the file, and the answer names the `shot_id`). Add `--min-media N` when the request names a number of media; without it the shot wants three. Read `brief`: it holds the narration, subject, truth class, duration needed, hard constraints and what must not appear. `lanes` says which lanes this shot allows. A `result` with status `skipped` means the shot has no searchable source: report it and stop.
 3. Run the video lane if `lanes` contains `video`.
-4. Run the image lane if no video is ready and `lanes` contains `image`.
-5. Close: `bash run shot.py finish`. Print its `result`. When nothing was found while work and time are left, `finish` answers `work_left` and lists `todo`: do what it names, then finish again. Only `finish --force` closes such a shot, and its result then says `incomplete`.
+4. Run the image lane if `lanes` contains `image` and fewer than `media_wanted` media are ready (with one media wanted: if no video is ready).
+5. Close: `bash run shot.py finish`. Print its `result`. When fewer media than wanted are ready while work and time are left, `finish` answers `work_left` and lists `todo`: do what it names, then finish again. Only `finish --force` closes such a shot, and its result then says `incomplete`.
 
 ### Video lane
 
@@ -44,7 +45,7 @@ Find one real video clip for a shot of a visual plan. If no clip passes, find on
 6. `video_fine.py --cand vNN`. You get one frame per second. A red cell marked CUT starts a new take. `takes` lists continuous takes and their length.
 7. Choose `--in` and `--out` inside one take, at least as long as `shot_needs_s` when the footage allows, then judge:
    `shot.py judge --cand vNN --stage final --in 124 --out 131.5 --nf 0.8 --fi 0.8 --eq 0.7 --tf 0.8 --usable-as representative --source-kind original --ai-imagery no --obs "what is seen"`
-8. If the verdict is accepted, `video_clip.py --cand vNN`. When it answers `stop_lane: true`, go to finish. Otherwise read the next candidate while time is left.
+8. If the verdict is accepted, `video_clip.py --cand vNN`. When it answers `stop_lane: true`, go to finish. Otherwise read the next candidate while time is left; with several media wanted, one video gives one clip, so the next media comes from another video.
 9. Read at most `deep_read_max` videos per shot. When round 1 gives nothing usable, run `search.py --lane video --queries "…" "…"` once more with your own rewritten queries (round 2 uses other engines). For archive.org use short keyword queries of 2 to 4 words.
 
 Prefer B-roll, product and mechanism footage over talking heads. Avoid takes with burned-in captions or a presenter's face filling the frame.
@@ -55,7 +56,7 @@ Prefer B-roll, product and mechanism footage over talking heads. Avoid takes wit
 2. `shot.py shortlist --lane image --keep i03,i07,i11` with the best first, up to 6. Add `--reject i01:WRONG_SUBJECT,i02:WATERMARK` for clear failures. The rest stays in reserve. When nothing else on the sheets could serve, add `--reject-rest WRONG_SUBJECT` instead of leaving a reserve.
 3. `image_full.py`. It downloads the originals and measures them. Read the `view` file of each picture that passed.
 4. Judge each one: `shot.py judge --cand iNN --stage full --nf … --fi … --eq … --tf … --usable-as … --crop169 yes --obs "what is seen"`. For a document shot add `--text-readable yes|no`.
-5. When `stop_lane` is true, go to finish.
+5. When `stop_lane` is true, go to finish. With several media wanted, judge every shortlisted picture that passed `image_full.py` before you search again: pictures already downloaded are the cheapest way to the number.
 6. If every shortlisted picture failed, shortlist the next best from the reserve and run `image_full.py` again before searching another round.
 7. Next round: `search.py --lane image --queries "…" "…"` with rewritten queries. There are three rounds: web engines, archives, backup engines (archives come first for archive, commons or document shots).
 
@@ -123,9 +124,10 @@ In `--obs` write what is actually visible: subjects, readable text, brands and m
 ## Reading the result
 
 - `status`: `video`, `image`, `not_found` or `skipped`.
-- `answer`, printed next to `result`, is its short form. Media was chosen: `{"shot_no", "shot_id", "found": true, "status", "media"}`. Nothing was: `{"shot_no", "shot_id", "found": false, "status", "reason"}`. `shot_no` is there when the shot was opened from a plan. A shot that was finished before answers the same `answer` again from `shot.py begin`, without a new search.
+- `wanted`, `count` and `stopped_by` say how many media the shot should return, how many it has, and why it stopped: `enough`, or what kept it short (`time_limit`, `exhausted`, `blocked`, `incomplete`).
+- `answer`, printed next to `result`, is its short form: `{"shot_no", "shot_id", "found", "status", "wanted", "count", "complete", "stopped_by", "media": […]}`. `media` is a list, best first, videos before pictures, at most `wanted` entries; it is empty and `reason` is added when nothing was found. `shot_no` is there when the shot was opened from a plan. A shot that was finished before answers the same `answer` again from `shot.py begin`, without a new search; when it is asked for more media than it was finished for, `begin` opens it again by itself (`reopened`): what it found is kept and it has the time of a shot that wants that many, so go on where it stopped.
 - `reason` when nothing was found: `exhausted` (every round searched, every shortlisted candidate judged), `time_limit`, `blocked` (YouTube could not be used from this machine: its IP was refused, or no certificate list on the machine trusts what the network presents for YouTube, shown as `tls_untrusted`; the shot may succeed from another machine or later) or `incomplete` (you finished early).
-- `media.file` is the clip or picture in `~/workspace/shotfinder-out/<shot_id>/`. `alternates` lists other candidates that passed. `lanes` gives each lane's own outcome.
+- `media.file` is the clip or picture in `~/workspace/shotfinder-out/<shot_id>/`. `alternates` lists the other candidates that passed; those within the wanted number have their file there too (`clip_2.mp4`, `image_3.jpg`). `lanes` gives each lane's own outcome.
 - `media.fallback` is set when the clip is smaller than the source could give: the download at full height failed and a lower height, or a cut from the fine section, was used. `media.fallback_reason` says what failed. Report both.
 - `unread` holds the first 10 candidates nobody judged; `unread_total` is how many there were.
 - A shot that ended on `time_limit` or `blocked` keeps its cache. `shot.py begin --force` starts it again and reuses downloaded metadata and search answers.

@@ -23,6 +23,12 @@ scoring:
   off_intent_explanation_penalty: 0.12
   early_stop_score: 0.80           # a lane stops as soon as a ready candidate reaches this total
 
+# How many media a shot returns. The shot stops as soon as that many are ready (videos and pictures count together)
+# and the best of them reaches scoring.early_stop_score; otherwise it runs to its time limit and returns what it has.
+result:
+  min_media: 3                     # shot.py begin --min-media N asks for another number
+  max_media: 6
+
 video:
   min_height: 360                  # best rendition below this: rejected
   soft_height: 720                 # below this: score penalty, scaled down to min_height
@@ -62,11 +68,16 @@ image:
   same_image_hamming: 12           # a full image further than this from its thumbnail is another picture
 
 time:
+  # The limits of a shot that wants ONE media. A shot that wants more gets extra_per_media on top (below): with the
+  # default of three media every limit here is doubled.
   limits_s:
     standard: {image: 180, video: 300, both: 480}
     hero: {image: 300, video: 420, both: 720}
   video_cap_s: {standard: 300, hero: 420}   # shots with both lanes: the video lane stops here
   document_extra_s: 120            # added to the limit of a document shot (a Radio Shack ad took 143 of 180 s)
+  # Every media wanted beyond the first adds this share of the shot's limit (3 media: twice the limit). One video
+  # candidate costs about 145 s (meta, coarse, fine, clip), so three clips do not fit the limit of one.
+  extra_per_media: 0.5
   finalize_reserve_s: 20
   max_gap_s: 120                   # a pause between two commands counts at most this much (VM restarts do not eat the limit)
   active_stale_s: 900              # an active shot with no command for this long no longer blocks another shot

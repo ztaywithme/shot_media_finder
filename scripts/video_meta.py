@@ -116,7 +116,7 @@ def main():
             'the image lane' if blocked_now
             else 'video_meta.py (next video) or search.py --lane video')
         s.emit({'ok': True, 'videos': out, 'videos_read_so_far': read + len(ids),
-                'deep_read_max': cfg['video']['deep_read_max'], 'youtube_blocked': blocked_now or None, 'next': nxt})
+                'deep_read_max': s.read_max(), 'youtube_blocked': blocked_now or None, 'next': nxt})
 
 
 if __name__ == '__main__':

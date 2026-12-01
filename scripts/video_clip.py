@@ -55,8 +55,8 @@ def main():
         c = s.cand(args.cand)
         vd = c.get('verdict') or {}
         if c.get('state') == 'ready':
-            s.emit({'ok': True, 'cand': c['cand_id'], 'file': c.get('file'), 'already': True, 'stop_lane': s.should_stop(SS.VIDEO),
-                    'next': 'shot.py finish'})
+            s.emit(dict({'ok': True, 'cand': c['cand_id'], 'file': c.get('file'), 'already': True}, **s.progress(),
+                        next='shot.py finish' if s.enough() else 'the next candidate, or shot.py finish'))
         if c.get('state') != 'accepted' or vd.get('in_s') is None:
             s.emit({'ok': False, 'error': 'not_accepted',
                     'hint': 'Only a candidate with an accepted --stage final verdict gets a clip.'}, SS.EXIT_ERROR)
@@ -91,12 +91,18 @@ def main():
             vd['soft_issues'] = list(dict.fromkeys((vd.get('soft_issues') or []) + ['LOW_RESOLUTION_CLIP']))
         c.update(file=path, width=pr.get('w'), height=h, clip_s=pr.get('dur'), clip_fallback=fallback,
                  clip_fallback_reason=why if fallback else None, state='ready')
-        stop = s.should_stop(SS.VIDEO)
+        p = s.progress()
         st.note = 'clip ready'
-        s.emit({'ok': True, 'cand': c['cand_id'], 'file': path, 'width': pr.get('w'), 'height': h, 'clip_s': pr.get('dur'),
-                'in_s': a, 'out_s': b, 'fallback': fallback, 'fallback_reason': why if fallback else None,
-                'score': vd.get('score'), 'stop_lane': stop,
-                'next': 'shot.py finish' if stop else 'shot.py finish, or read one more candidate if time is left'})
+        if p['stop_lane']:
+            nxt = 'shot.py finish'
+        elif p['media_ready'] < p['media_wanted']:
+            nxt = (f"{p['media_ready']} of {p['media_wanted']} media are ready: read the next candidate (video_meta.py); when "
+                   'the video lane has no candidate or no time left, go to the image lane')
+        else:
+            nxt = 'shot.py finish, or read one more candidate if time is left'
+        s.emit(dict({'ok': True, 'cand': c['cand_id'], 'file': path, 'width': pr.get('w'), 'height': h, 'clip_s': pr.get('dur'),
+                     'in_s': a, 'out_s': b, 'fallback': fallback, 'fallback_reason': why if fallback else None,
+                     'score': vd.get('score')}, **p, next=nxt))
 
 
 if __name__ == '__main__':

@@ -305,7 +305,7 @@ def main():
                'start_words': starts or None,
                'errors': [C.scrub(e)[:160] for e in errors] or None, 'served_from_cache': cached or None}
         if lane == SS.VIDEO:
-            top = int(cfg['video']['deep_read_max'])
+            top = s.read_max()
             out['candidates'] = [{'id': cid, 'title': c['title'][:90], 'author': c.get('author'), 'length_s': c.get('length_s'),
                                   'host': c['host'], 'engines': c['engines']}
                                  for cid, c in ((i, s.d['cands'][i]) for i in ids[:16])]

@@ -68,21 +68,44 @@ Dùng skill shot_media_finder (đọc ~/workspace/custom-skills/shot_media_finde
 
 ### Giao theo số thứ tự: "Tìm shot x"
 
-Gửi kèm file plan và dán quy định dưới đây một lần ở đầu phiên. Sau đó mỗi tin nhắn chỉ cần "Tìm shot 12".
+Gửi kèm file plan và dán quy định dưới đây một lần ở đầu phiên. Sau đó mỗi tin nhắn chỉ cần "Tìm shot 12" (3 media), hoặc "Tìm shot 12, 1 media".
 
 ```text
 Quy định cho cả phiên này. File plan.json tôi gửi kèm là visual plan; dùng skill shot_media_finder (đọc ~/workspace/custom-skills/shot_media_finder/SKILL.md).
 
-Khi tôi viết "Tìm shot x" (x là số thứ tự của shot trong plan, đếm từ 1 theo thứ tự trong file):
+Khi tôi viết "Tìm shot x" hoặc "Tìm shot x, n media" (x là số thứ tự của shot trong plan, đếm từ 1 theo thứ tự trong file; n là số media tối thiểu cần trả về, không nói thì là 3, mặc định của skill):
 1. Chạy đúng "Flow for one shot" của SKILL.md cho shot đó, mở shot bằng:
    bash run shot.py begin --plan <đường dẫn file plan.json đã gửi kèm> --shot-no x
+   Chỉ khi tôi nêu n thì thêm --min-media n vào lệnh đó.
    Mỗi lần một shot. Không sửa file của skill, không tự đếm shot trong file.
-2. Câu trả lời của bạn chỉ gồm đúng một khối json: nguyên văn mục "answer" mà "shot.py finish" in ra (hoặc mục "answer" của "shot.py begin" nếu shot đã làm xong từ trước). Không thêm lời dẫn, không gõ lại URL, thời gian hay điểm.
-3. Nếu một lệnh trả lỗi mà bạn không làm tiếp được theo SKILL.md, trả một khối json: {"shot_no": x, "found": false, "status": "error", "error": "<nguyên văn mục error và hint của lệnh>"}.
+2. Dừng theo đúng skill: khi một lệnh trả "stop_lane": true (đã đủ số media) thì chạy "shot.py finish"; khi hết giờ thì cũng chạy "shot.py finish" và trả những gì đã có. Không hạ điểm chấm để cho đủ số lượng.
+3. Câu trả lời của bạn chỉ gồm đúng một khối json: nguyên văn mục "answer" mà "shot.py finish" in ra (hoặc mục "answer" của "shot.py begin" nếu shot đã làm xong từ trước). Không thêm lời dẫn, không gõ lại URL, thời gian hay điểm.
+4. Nếu một lệnh trả lỗi mà bạn không làm tiếp được theo SKILL.md, trả một khối json: {"shot_no": x, "found": false, "status": "error", "error": "<nguyên văn mục error và hint của lệnh>"}.
 Tôi viết "Tìm lại shot x" thì thêm --force vào lệnh begin để tìm lại từ đầu.
 ```
 
-Mục `answer` có hai dạng. Chọn được media: `{"shot_no", "shot_id", "found": true, "status": "video" hoặc "image", "media": {…}}`, trong đó `media.source_url` là địa chỉ gốc, `media.file` là file trên máy Muse, video có thêm `in_s` và `out_s`. Không chọn được: `{"shot_no", "shot_id", "found": false, "status": "not_found" hoặc "skipped", "reason": "…"}`.
+Mục `answer`:
+
+```json
+{"shot_no": 12, "shot_id": "…", "found": true, "status": "video", "wanted": 3, "count": 2, "complete": false, "stopped_by": "time_limit", "media": [{"kind": "video", "…": "…"}, {"kind": "image", "…": "…"}]}
+```
+
+- `media` luôn là danh sách, cái tốt nhất đứng đầu, video trước ảnh, nhiều nhất `wanted` phần tử. Mỗi phần tử có `source_url` (địa chỉ gốc) và `file` (file trên máy Muse); video có thêm `in_s` và `out_s`.
+- `complete` là `true` khi đủ số lượng. `stopped_by` cho biết vì sao dừng: `enough` (đủ), `time_limit` (hết giờ), `exhausted` (đã tìm hết các lượt), `blocked` hoặc `incomplete`.
+- Không tìm được gì: `found` là `false`, `count` là 0, `media` là `[]`, có thêm `reason`.
+
+### Nhiều media cho một shot
+
+Mặc định mỗi shot trả ba media (`result.min_media: 3` trong `config/thresholds.yml`). `--min-media N` (từ 1 đến 6) yêu cầu số khác cho một shot; muốn đổi mặc định cho một máy thì đặt `result.min_media` trong `config.local.yml`.
+
+- Shot dừng ngay khi có đủ N media đã qua chấm và cái tốt nhất đạt `scoring.early_stop_score`. Video và ảnh đếm chung; nhánh video chạy trước, chưa đủ thì nhánh ảnh bù.
+- Chưa đủ mà hết giờ thì trả những gì đã có. Chưa đủ mà còn việc và còn giờ thì `shot.py finish` từ chối và nêu việc cần làm, như khi chưa tìm được gì.
+- Giờ tối đa tăng theo N: các mức trong `time.limits_s` là cho một media, mỗi media vượt quá 1 thêm 50% (`time.extra_per_media`). Với mặc định ba media, giờ của mọi shot gấp đôi mức đó: shot thường chỉ có ảnh 360 giây, cả hai nhánh 960 giây, hero cả hai nhánh 1440 giây. Giờ đặt bằng `--time-limit` thì giữ nguyên.
+- Mỗi video nguồn cho một clip. Ngưỡng chất lượng không đổi theo N.
+- File của mọi media được chọn nằm trong thư mục kết quả: cái đầu là `clip.mp4` hoặc `image.jpg`, các cái sau là `clip_2.mp4`, `image_3.jpg`.
+- Shot đã xong với ít media hơn số đang yêu cầu thì `begin` tự mở lại ở chỗ nó dừng: media đã tìm được giữ nguyên, giờ tối đa nâng lên mức của số media mới. Các shot đã làm xong khi mặc định còn là một media cũng thuộc trường hợp này. Shot đã tìm hết các lượt mà không ra gì thì không mở lại; muốn tìm lại từ đầu dùng `--force`.
+
+Mức kiểm chứng: ngoài bài thử ngoại tuyến, đã chạy một shot ảnh thật với N = 2 trên máy Windows (shot S. 1739, archive.org thật): sau media đầu `finish` từ chối vì mới có 1 trên 2, sau media thứ hai các lệnh báo `stop_lane: true`, kết quả có 2 media và 2 file, dùng 82 trên 570 giây. Nhánh video với N lớn hơn 1 chưa chạy thật, và chưa chạy lần nào trên Muse.
 
 Số thứ tự đếm mọi shot của plan theo thứ tự trong file (beat, rồi unit, rồi shot), bắt đầu từ 1. `shot.py plan --plan <file> --all` in số `no` của từng shot.
 
