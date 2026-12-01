@@ -46,20 +46,36 @@ def plan_shots(plan):
 
 
 def read_input(args):
+    """-> (shot, unit context, excluded media, time limit, number of the shot in its plan or None).
+    A shot of a plan is named by its id or by its number: the shots of a plan count from 1 in the order they stand
+    in the file (beat after beat, unit after unit)."""
     if args.plan:
         with open(args.plan, encoding='utf-8') as f:
             plan = json.load(f)
-        for shot, unit in plan_shots(plan):
-            if shot.get('shot_id') == args.shot_id:
-                return shot, unit_context(unit), [], None
-        C.emit({'ok': False, 'error': 'shot_not_in_plan', 'shot_id': args.shot_id}, SS.EXIT_ERROR)
+        shots = list(plan_shots(plan))
+        for no, (shot, unit) in enumerate(shots, 1):
+            if (shot.get('shot_id') == args.shot_id) if args.shot_id else (no == args.shot_no):
+                return shot, unit_context(unit), [], None, no
+        C.emit({'ok': False, 'error': 'shot_not_in_plan', 'shot_id': args.shot_id, 'shot_no': args.shot_no,
+                'shots_in_plan': len(shots),
+                'hint': f'Give --shot-id ID or --shot-no N. This plan has the shots 1 to {len(shots)}.'}, SS.EXIT_ERROR)
     if not args.shot:
-        C.emit({'ok': False, 'error': 'no_input', 'hint': 'Give --shot FILE (or -) or --plan PLAN --shot-id ID.'}, SS.EXIT_ERROR)
+        C.emit({'ok': False, 'error': 'no_input',
+                'hint': 'Give --shot FILE (or -), or --plan PLAN with --shot-id ID or --shot-no N.'}, SS.EXIT_ERROR)
     raw = sys.stdin.read() if args.shot == '-' else pathlib.Path(args.shot).read_text(encoding='utf-8')
     j = json.loads(raw)
     if isinstance(j.get('shot'), dict):
-        return j['shot'], j.get('unit_context') or {}, j.get('exclude_media') or [], j.get('time_limit_s')
-    return j, {}, [], None
+        return j['shot'], j.get('unit_context') or {}, j.get('exclude_media') or [], j.get('time_limit_s'), None
+    return j, {}, [], None, None
+
+
+def answer(no, result):
+    """The short answer for whoever asked for the shot: the media that was chosen, or that there is none."""
+    result = result or {}
+    found = result.get('status') in ('video', 'image') and bool(result.get('media'))
+    out = {'shot_no': no, 'shot_id': result.get('shot_id'), 'found': found, 'status': result.get('status'),
+           'reason': None if found else result.get('reason'), 'media': result.get('media') if found else None}
+    return {k: v for k, v in out.items() if v is not None}
 
 
 def brief(d):
@@ -97,7 +113,7 @@ def skill_commit():
 # ------------------------------------------------------------------ begin
 def cmd_begin(args):
     cfg = C.config()
-    shot, ctx, exclude, limit_in = read_input(args)
+    shot, ctx, exclude, limit_in, shot_no = read_input(args)
     sid = shot.get('shot_id')
     if not sid:
         C.emit({'ok': False, 'error': 'shot_without_id'}, SS.EXIT_ERROR)
@@ -108,7 +124,8 @@ def cmd_begin(args):
         SS.clear_active(sid)
         old = None
     if old and old.get('status') == 'done':
-        C.emit({'ok': True, 'shot_id': sid, 'cached': True, 'result': old.get('result'),
+        C.emit({'ok': True, 'shot_id': sid, 'shot_no': shot_no or old.get('shot_no'), 'cached': True,
+                'result': old.get('result'), 'answer': answer(shot_no or old.get('shot_no'), old.get('result')),
                 'hint': 'This shot was finished before. Use begin --force to search again.'})
     other = SS.active_is_fresh(cfg)
     if other and other.get('shot_id') != sid:
@@ -118,7 +135,9 @@ def cmd_begin(args):
         s = SS.Shot(sid, old)
         s.tick()
         SS.set_active(sid)
-        s.emit({'ok': True, 'resumed': True, 'brief': brief(old), 'lanes': old['lanes_allowed'],
+        if shot_no and not old.get('shot_no'):
+            old['shot_no'] = shot_no
+        s.emit({'ok': True, 'resumed': True, 'shot_no': old.get('shot_no'), 'brief': brief(old), 'lanes': old['lanes_allowed'],
                 'candidates': summary(s), 'hint': 'Continue from the candidates above; finished steps are cached.'})
     lanes = SS.lanes_for(shot, cfg)
     if not lanes:
@@ -127,10 +146,10 @@ def cmd_begin(args):
                   'lanes': {'video': 'not_allowed', 'image': 'not_allowed'}, 'skill_commit': skill_commit(),
                   'finished_at': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')}
         d = SS.new_state(shot, ctx, exclude, [], 0, 0)
-        d.update(status='done', result=result)
+        d.update(status='done', result=result, shot_no=shot_no)
         C.write_json(sdir / 'state.json', d)
         write_result(sid, result)
-        C.emit({'ok': True, 'shot_id': sid, 'result': result})
+        C.emit({'ok': True, 'shot_id': sid, 'shot_no': shot_no, 'result': result, 'answer': answer(shot_no, result)})
     limit, cap = SS.limits_for('hero' if shot.get('tier') == 'hero' else 'standard', lanes, cfg,
                                args.time_limit or limit_in)
     if not (args.time_limit or limit_in) and SS.IMAGE in lanes and stills.is_document(shot):
@@ -138,10 +157,11 @@ def cmd_begin(args):
         # pages of archive.org, which takes longer than the picture engines
         limit += float(cfg['time'].get('document_extra_s') or 0)
     d = SS.new_state(shot, ctx, list(exclude) + list(args.exclude or []), lanes, limit, cap)
+    d['shot_no'] = shot_no
     s = SS.Shot(sid, d)
     SS.set_active(sid)
     first = lanes[0]
-    s.emit({'ok': True, 'resumed': False, 'brief': brief(d), 'lanes': lanes, 'tier': d['tier'],
+    s.emit({'ok': True, 'resumed': False, 'shot_no': shot_no, 'brief': brief(d), 'lanes': lanes, 'tier': d['tier'],
             'next': f'search.py --lane {first}'})
 
 
@@ -174,12 +194,12 @@ def cmd_plan(args):
     with open(args.plan, encoding='utf-8') as f:
         plan = json.load(f)
     rows = []
-    for shot, _unit in plan_shots(plan):
+    for no, (shot, _unit) in enumerate(plan_shots(plan), 1):
         sid = shot.get('shot_id')
         lanes = SS.lanes_for(shot, cfg)
         st = C.read_json(SS.shot_dir(sid) / 'state.json') if (C.state_dir() / 'shots' / C.safe_name(sid)).exists() else None
         res = (st or {}).get('result') or {}
-        rows.append({'shot_id': sid, 'tier': 'hero' if shot.get('tier') == 'hero' else 'standard', 'lanes': lanes,
+        rows.append({'no': no, 'shot_id': sid, 'tier': 'hero' if shot.get('tier') == 'hero' else 'standard', 'lanes': lanes,
                      'state': (st or {}).get('status') or 'pending', 'result': res.get('status')})
     rows.sort(key=lambda r: (r['state'] == 'done', r['tier'] != 'hero'))
     todo = [r for r in rows if r['state'] != 'done']
@@ -441,7 +461,8 @@ def cmd_finish(args):
     s = SS.load(args.shot_id)
     d = s.d
     if d['status'] == 'done':
-        C.emit({'ok': True, 'shot_id': s.sid, 'cached': True, 'result': d.get('result')})
+        C.emit({'ok': True, 'shot_id': s.sid, 'cached': True, 'result': d.get('result'),
+                'answer': answer(d.get('shot_no'), d.get('result'))})
     run = d.get('running')
     if run and s._step_alive(run):
         s.emit({'ok': False, 'error': 'step_running', 'hint': 'Wait for the running step, then finish.'}, SS.EXIT_STEP_RUNNING)
@@ -495,7 +516,9 @@ def cmd_finish(args):
     write_result(s.sid, result)
     s.save()
     SS.clear_active(s.sid)
-    C.emit({'ok': True, 'shot_id': s.sid, 'result_file': str(out_shot / 'result.json'), 'result': result})
+    # `answer` is the short form of `result`: the chosen media or that there is none
+    C.emit({'ok': True, 'shot_id': s.sid, 'result_file': str(out_shot / 'result.json'), 'result': result,
+            'answer': answer(d.get('shot_no'), result)})
 
 
 # ------------------------------------------------------------------ cli
@@ -507,6 +530,7 @@ def main():
     p.add_argument('--shot')
     p.add_argument('--plan')
     p.add_argument('--shot-id')
+    p.add_argument('--shot-no', type=int, help='with --plan: the number of the shot in the plan, counted from 1')
     p.add_argument('--time-limit', type=float)
     p.add_argument('--exclude', nargs='*')
     p.add_argument('--force', action='store_true')

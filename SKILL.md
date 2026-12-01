@@ -19,12 +19,13 @@ Find one real video clip for a shot of a visual plan. If no clip passes, find on
 - A hard violation always rejects, whatever the scores.
 - A picture that `image_full.py` blocks failed a measured gate. Do not try to bring it back.
 - End your reply with the `result` object that `shot.py finish` printed, copied exactly. Do not retype URLs, times or scores.
+- When the request asks only for the chosen media, or for "shot N" of a plan, end your reply with the `answer` object that `shot.py finish` printed instead, copied exactly, in one `json` code block, and add nothing after it.
 - Cookies, proxies and keys live in the state folder, never in this folder.
 
 ## Flow for one shot
 
 1. Check the machine: `bash run doctor.py preflight`. If `ok` is false, report `problems` and stop.
-2. Open the shot: `bash run shot.py begin --shot /path/shot.json` (or `--plan PLAN.json --shot-id ID`). Read `brief`: it holds the narration, subject, truth class, duration needed, hard constraints and what must not appear. `lanes` says which lanes this shot allows. A `result` with status `skipped` means the shot has no searchable source: report it and stop.
+2. Open the shot: `bash run shot.py begin --shot /path/shot.json` (or `--plan PLAN.json --shot-id ID`, or `--plan PLAN.json --shot-no N`: the shots of a plan count from 1 in the order they stand in the file, and the answer names the `shot_id`). Read `brief`: it holds the narration, subject, truth class, duration needed, hard constraints and what must not appear. `lanes` says which lanes this shot allows. A `result` with status `skipped` means the shot has no searchable source: report it and stop.
 3. Run the video lane if `lanes` contains `video`.
 4. Run the image lane if no video is ready and `lanes` contains `image`.
 5. Close: `bash run shot.py finish`. Print its `result`. When nothing was found while work and time are left, `finish` answers `work_left` and lists `todo`: do what it names, then finish again. Only `finish --force` closes such a shot, and its result then says `incomplete`.
@@ -122,6 +123,7 @@ In `--obs` write what is actually visible: subjects, readable text, brands and m
 ## Reading the result
 
 - `status`: `video`, `image`, `not_found` or `skipped`.
+- `answer`, printed next to `result`, is its short form. Media was chosen: `{"shot_no", "shot_id", "found": true, "status", "media"}`. Nothing was: `{"shot_no", "shot_id", "found": false, "status", "reason"}`. `shot_no` is there when the shot was opened from a plan. A shot that was finished before answers the same `answer` again from `shot.py begin`, without a new search.
 - `reason` when nothing was found: `exhausted` (every round searched, every shortlisted candidate judged), `time_limit`, `blocked` (YouTube could not be used from this machine: its IP was refused, or no certificate list on the machine trusts what the network presents for YouTube, shown as `tls_untrusted`; the shot may succeed from another machine or later) or `incomplete` (you finished early).
 - `media.file` is the clip or picture in `~/workspace/shotfinder-out/<shot_id>/`. `alternates` lists other candidates that passed. `lanes` gives each lane's own outcome.
 - `media.fallback` is set when the clip is smaller than the source could give: the download at full height failed and a lower height, or a cut from the fine section, was used. `media.fallback_reason` says what failed. Report both.
@@ -130,7 +132,7 @@ In `--obs` write what is actually visible: subjects, readable text, brands and m
 
 ## A whole plan
 
-`bash run shot.py plan --plan PLAN.json` lists the open shots, hero shots first, and names `next`. Do one shot at a time with `shot.py begin --plan PLAN.json --shot-id ID`, finish it, then ask `plan` again. Finished shots are never searched twice.
+`bash run shot.py plan --plan PLAN.json` lists the open shots, hero shots first, and names `next`; each row carries the shot's `no` in the plan. Do one shot at a time with `shot.py begin --plan PLAN.json --shot-id ID`, finish it, then ask `plan` again. Finished shots are never searched twice.
 
 ## Updating the skill
 

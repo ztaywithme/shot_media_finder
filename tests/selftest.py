@@ -369,6 +369,7 @@ def test_limits_skip_and_refusals():
     # a shot with nothing to search
     rc, j = cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id='t003_ai', allowed_sources=['ai_image', 'treatment_render'])))
     assert rc == 0 and j['result']['status'] == 'skipped' and C.read_json(C.state_dir() / 'active.json') is None, j
+    assert j['answer'] == {'shot_id': 't003_ai', 'found': False, 'status': 'skipped', 'reason': 'no_searchable_source'}, j
     # envelope input, image lane only
     env = {'shot': dict(SHOT, shot_id='t003_s02', allowed_sources=['press_photo']), 'time_limit_s': 200,
            'unit_context': {'must_avoid': ['cash']}, 'exclude_media': ['https://a.org/x.jpg']}
@@ -446,7 +447,24 @@ def test_plan_listing():
     assert rc == 0 and j['total'] == 3 and j['done'] == 1 and j['next'] == 'p_hero', j
     rc, j = cli('shot.py', 'begin', '--plan', pf, '--shot-id', 'p_hero')
     assert rc == 0 and j['brief']['unit_must_avoid'] == ['gavel'] and j['clock']['limit_s'] == 720, j
+    assert j['shot_no'] == 2, 'a shot opened by its id still knows its number in the plan'
     cli('shot.py', 'finish', '--force')
+    # a shot is also named by its number: the shots of a plan count from 1 in the order of the file
+    rc, j = cli('shot.py', 'plan', '--plan', pf, '--all')
+    assert {r['shot_id']: r['no'] for r in j['shots']} == {'p_std': 1, 'p_hero': 2, 'p_done': 3}, j
+    rc, j = cli('shot.py', 'begin', '--plan', pf, '--shot-no', 1)
+    assert rc == 0 and j['shot_id'] == 'p_std' and j['shot_no'] == 1 and j['brief']['unit_must_avoid'] == ['gavel'], j
+    rc, j = cli('shot.py', 'finish', '--force')
+    assert j['answer'] == {'shot_no': 1, 'shot_id': 'p_std', 'found': False, 'status': 'not_found', 'reason': 'incomplete'}, j
+    assert j['answer']['reason'] == j['result']['reason'] and 'media' not in j['answer']
+    assert cli('shot.py', 'finish', '--shot-id', 'p_std')[1]['answer'] == j['answer'], 'a finished shot answers the same again'
+    rc, j = cli('shot.py', 'begin', '--plan', pf, '--shot-no', 3)       # finished before
+    assert rc == 0 and j['cached'] is True and j['shot_id'] == 'p_done' and j['answer']['shot_no'] == 3, j
+    assert j['answer']['found'] is False and j['answer']['status'] == 'not_found'
+    rc, j = cli('shot.py', 'begin', '--plan', pf, '--shot-no', 4)
+    assert rc == 1 and j['error'] == 'shot_not_in_plan' and j['shots_in_plan'] == 3 and '1 to 3' in j['hint'], j
+    assert cli('shot.py', 'begin', '--plan', pf, '--shot-no', 0)[1]['error'] == 'shot_not_in_plan'
+    assert cli('shot.py', 'begin', '--plan', pf)[1]['error'] == 'shot_not_in_plan', 'a plan alone names no shot'
 
 
 def test_finish_asks_for_unfinished_work():
@@ -889,8 +907,11 @@ def test_image_lane_end_to_end():
         rc, j = cli('shot.py', 'judge', '--cand', ids['A den'], '--stage', 'full', '--nf', .9, '--fi', .85, '--eq', .8, '--tf', .9,
                     '--usable-as', 'representative', '--crop169', 'yes', '--obs', 'den with a stereo rack', env=env)
         assert rc == 0 and j['verdict']['accepted'] and j['stop_lane'], j
-        r = cli('shot.py', 'finish', env=env)[1]['result']
+        done = cli('shot.py', 'finish', env=env)[1]
+        r = done['result']
         assert r['status'] == 'image' and r['lanes']['image'] == 'found' and r['media']['width'] == 1600, r
+        assert done['answer'] == {'shot_id': r['shot_id'], 'found': True, 'status': 'image', 'media': r['media']}, \
+            'the short answer: the chosen media, nothing else (a shot given as a file has no number)'
         assert pathlib.Path(r['media']['file']).read_bytes() == files['/img/a.jpg'], 'the delivered file is the original, byte for byte'
         assert r['search']['image']['unresponsive_engines'] == ['brave.images']
         assert {x['cand_id'] for x in r['rejected']} >= {ids['Upscaled'], ids['Tiny'], ids['Other picture'], ids['A den again']}

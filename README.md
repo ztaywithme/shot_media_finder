@@ -66,6 +66,26 @@ Trong báo cáo, `problems` phải rỗng và `lanes` phải là `true` cho cả
 Dùng skill shot_media_finder (đọc ~/workspace/custom-skills/shot_media_finder/SKILL.md) để tìm media cho shot trong file <đường dẫn JSON>. Cuối cùng in nguyên văn JSON kết quả.
 ```
 
+### Giao theo số thứ tự: "Tìm shot x"
+
+Gửi kèm file plan và dán quy định dưới đây một lần ở đầu phiên. Sau đó mỗi tin nhắn chỉ cần "Tìm shot 12".
+
+```text
+Quy định cho cả phiên này. File plan.json tôi gửi kèm là visual plan; dùng skill shot_media_finder (đọc ~/workspace/custom-skills/shot_media_finder/SKILL.md).
+
+Khi tôi viết "Tìm shot x" (x là số thứ tự của shot trong plan, đếm từ 1 theo thứ tự trong file):
+1. Chạy đúng "Flow for one shot" của SKILL.md cho shot đó, mở shot bằng:
+   bash run shot.py begin --plan <đường dẫn file plan.json đã gửi kèm> --shot-no x
+   Mỗi lần một shot. Không sửa file của skill, không tự đếm shot trong file.
+2. Câu trả lời của bạn chỉ gồm đúng một khối json: nguyên văn mục "answer" mà "shot.py finish" in ra (hoặc mục "answer" của "shot.py begin" nếu shot đã làm xong từ trước). Không thêm lời dẫn, không gõ lại URL, thời gian hay điểm.
+3. Nếu một lệnh trả lỗi mà bạn không làm tiếp được theo SKILL.md, trả một khối json: {"shot_no": x, "found": false, "status": "error", "error": "<nguyên văn mục error và hint của lệnh>"}.
+Tôi viết "Tìm lại shot x" thì thêm --force vào lệnh begin để tìm lại từ đầu.
+```
+
+Mục `answer` có hai dạng. Chọn được media: `{"shot_no", "shot_id", "found": true, "status": "video" hoặc "image", "media": {…}}`, trong đó `media.source_url` là địa chỉ gốc, `media.file` là file trên máy Muse, video có thêm `in_s` và `out_s`. Không chọn được: `{"shot_no", "shot_id", "found": false, "status": "not_found" hoặc "skipped", "reason": "…"}`.
+
+Số thứ tự đếm mọi shot của plan theo thứ tự trong file (beat, rồi unit, rồi shot), bắt đầu từ 1. `shot.py plan --plan <file> --all` in số `no` của từng shot.
+
 File đầu vào là một shot như trong `vs_sequence_plan.json`, hoặc dạng bọc:
 
 ```json
