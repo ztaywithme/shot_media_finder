@@ -26,8 +26,29 @@ def host_of(url):
     return h[4:] if h.startswith('www.') else h
 
 
+def _any_ending(host, name):
+    """`name` as a label run of `host`, followed only by a country-style ending: com, de, co.uk, com.au."""
+    labels, want = host.split('.'), name.split('.')
+    for i in range(len(labels) - len(want)):
+        if labels[i:i + len(want)] == want:
+            tail = labels[i + len(want):]
+            if 1 <= len(tail) <= 2 and all(len(t) <= 3 for t in tail):
+                return True
+    return False
+
+
 def host_in(host, suffixes):
-    return any(host == s or host.endswith('.' + s) for s in suffixes or [])
+    """Is `host` one of `suffixes`, or under one? "example.com" also covers "cdn.example.com".
+    "example.*" covers the name under any country ending: example.com, www.example.de, example.co.uk."""
+    host = str(host or '').lower()
+    for s in suffixes or []:
+        s = str(s).strip().lower().strip('.')
+        if s.endswith('.*'):
+            if _any_ending(host, s[:-2]):
+                return True
+        elif s and (host == s or host.endswith('.' + s)):
+            return True
+    return False
 
 
 def video_key(url):

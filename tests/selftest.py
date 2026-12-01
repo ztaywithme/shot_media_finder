@@ -153,6 +153,40 @@ def test_search_filter_image():
     assert count == {'google images': 1, 'archive.org': 1, 'flickr': 1}
 
 
+def test_blocklist_marketplaces_and_social():
+    """Pictures from marketplaces and social networks are dropped before anything is downloaded. The sources the
+    skill searches on purpose, and look-alike host names, are not."""
+    bl = C.config()['blocklist']
+    doms = bl['domains']
+    assert len(doms) == len(set(doms)), sorted(d for d in set(doms) if doms.count(d) > 1)
+    assert all(isinstance(d, str) and d == d.strip().lower() and '/' not in d and ':' not in d and ' ' not in d for d in doms)
+    blocked = ['i.ebayimg.com', 'ebay.com', 'www.ebay.co.uk', 'ebay.com.au', 'i.etsystatic.com', 'm.media-amazon.com',
+               'www.amazon.co.jp', 'img.usaudiomart.com', 'img.canuckaudiomart.com', 'media.karousell.com',
+               'assets.catawiki.nl', 'di2ponv0v5otw.cloudfront.net', 'down-vn.img.susercontent.com', 'shopee.vn',
+               'www.lazada.com.my', 'http2.mlstatic.com', 'sfbay.craigslist.org',
+               'lookaside.fbsbx.com', 'scontent-lax3-1.xx.fbcdn.net', 'm.facebook.com', 'www.instagram.com',
+               'scontent.cdninstagram.com', 'i.redd.it', 'preview.redd.it', 'old.reddit.com', 'pbs.twimg.com', 'x.com',
+               'www.tiktok.com', '64.media.tumblr.com', 'i.imgur.com', 'media.gettyimages.com']
+    kept = ['upload.wikimedia.org', 'commons.wikimedia.org', 'archive.org', 'live.staticflickr.com', 'www.flickr.com',
+            'i.pinimg.com', 'www.pinterest.com', 'www.loc.gov', 'www.youtube.com', 'i.ytimg.com', 'i.discogs.com',
+            'cdn.retrostylemedia.co.uk', 'box.com', 'max.com', 'netflix.com', 'ebay.example.com', 'myebay.de',
+            'amazon.science.example.org', 'd111111abcdef8.cloudfront.net', 'ebay']
+    wrong = [h for h in blocked if not searx.host_in(h, doms)] + [f'{h} (must stay)' for h in kept if searx.host_in(h, doms)]
+    assert not wrong, wrong
+    assert searx.host_in('WWW.Example.DE', ['example.*']) and not searx.host_in('example.de', ['', '.*', None])
+
+    res = [
+        {'engine': 'bing images', 'img_src': 'https://i.ebayimg.com/images/g/x/s-l1600.jpg', 'url': 'https://www.ebay.com/itm/1'},
+        {'engine': 'bing images', 'img_src': 'https://cdn.example.org/pic.jpg', 'url': 'https://www.ebay.de/itm/2'},
+        {'engine': 'duckduckgo images', 'img_src': 'https://lookaside.fbsbx.com/lookaside/crawler/media/?media_id=1', 'url': 'https://www.facebook.com/p/1'},
+        {'engine': 'duckduckgo images', 'img_src': 'https://preview.redd.it/abc.jpg?width=1080', 'url': 'https://www.reddit.com/r/cassetteculture/1'},
+        {'engine': 'flickr', 'img_src': 'https://live.staticflickr.com/5081/5204429862_c.jpg', 'url': 'https://www.flickr.com/photos/1'},
+        {'engine': 'pinterest', 'img_src': 'https://i.pinimg.com/736x/59/4e/05/a.jpg', 'url': 'https://www.pinterest.com/pin/1/'},
+    ]
+    kept_c, count, dropped = searx.process(res, 'image', 15, bl, [], set())
+    assert [c['engine'] for c in kept_c] == ['flickr', 'pinterest'] and dropped == {'blocklist_domain': 4}, (count, dropped)
+
+
 def test_vtt():
     text = ('WEBVTT\nKind: captions\nLanguage: en\n\n00:00:01.000 --> 00:00:04.000\n<c>welcome to the</c> diner\n\n'
             '00:00:04.000 --> 00:00:06.000\nwelcome to the diner\n\n00:01:10.500 --> 00:01:13.000\nthe orange roof of Howard Johnson\n\n'
@@ -1228,6 +1262,38 @@ def test_clip_download_heights_and_video_debug():
             os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
         (C.state_dir() / 'yt_client.json').unlink(missing_ok=True)
         (C.state_dir() / 'yt_block.json').unlink(missing_ok=True)
+
+
+def test_picture_that_is_no_picture():
+    """A download that is not a readable picture is named for what it is, not by a Python object address."""
+    try:
+        from PIL import Image
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    import io
+    import image_full as IF
+    assert IF.what_came(b'  <!DOCTYPE html><html><body>hotlink</body></html>', 'text/html; charset=utf-8') \
+        == 'the server sent a web page (text/html, 50 bytes)'
+    assert 'AVIF' in IF.what_came(b'\x00\x00\x00\x1cftypavif\x00\x00\x00\x00', 'image/avif')
+    assert IF.what_came(b'', '') == 'the server sent nothing (no content type, 0 bytes)'
+    assert 'no known picture format' in IF.what_came(b'\x01\x02\x03\x04' * 8, 'application/octet-stream')
+    try:
+        IF.open_image(b'<html><body>not found</body></html>', 'text/html')
+        raise AssertionError('a web page must not open as a picture')
+    except IF.NotAPicture as e:
+        assert str(e).startswith('the server sent a web page (text/html') and 'BytesIO' not in str(e), e
+    buf = io.BytesIO()
+    Image.new('RGB', (40, 30), (10, 20, 30)).save(buf, 'PNG')
+    assert IF.open_image(buf.getvalue(), 'image/png').size == (40, 30)
+
+    real = C.http_get                                  # the picture address answers with a page, and so does og:image
+    C.http_get = lambda url, **_kw: (b'<html><head></head><body>blocked</body></html>', url, 'text/html')
+    try:
+        raw, pic, note = IF.fetch({'img_src': 'http://cdn.example/a.jpg', 'page_url': 'http://shop.example/item'},
+                                  C.config(), lambda: 30.0)
+    finally:
+        C.http_get = real
+    assert raw is None and pic is None and note.startswith('the server sent a web page') and 'names no og:image' in note, note
 
 
 def test_doctor_tls_through_proxy():

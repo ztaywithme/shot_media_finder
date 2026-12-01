@@ -30,10 +30,33 @@ OG = (re.compile(r'<meta[^>]+property=["\']og:image(?::secure_url)?["\'][^>]+con
 EXT = {'JPEG': '.jpg', 'PNG': '.png'}
 
 
-def open_image(raw):
-    from PIL import Image
-    pic = Image.open(io.BytesIO(raw))
-    pic.load()
+class NotAPicture(ValueError):
+    pass
+
+
+def what_came(raw, ctype):
+    """Words for bytes that are no readable picture: a web page (hotlink protection), an unsupported format, …"""
+    head = raw[:64].lstrip().lower()
+    if head.startswith((b'<!doctype', b'<html', b'<?xml', b'<head', b'<body')):
+        kind = 'a web page'
+    elif raw[4:12] in (b'ftypavif', b'ftypavis'):
+        kind = 'an AVIF picture, which this Pillow cannot read'
+    elif raw[4:12] in (b'ftypheic', b'ftypheix', b'ftypmif1'):
+        kind = 'a HEIC picture, which Pillow cannot read'
+    elif not raw:
+        kind = 'nothing'
+    else:
+        kind = 'data that is no known picture format'
+    return f"the server sent {kind} ({(ctype or 'no content type').split(';')[0]}, {len(raw)} bytes)"
+
+
+def open_image(raw, ctype=''):
+    from PIL import Image, UnidentifiedImageError
+    try:
+        pic = Image.open(io.BytesIO(raw))
+        pic.load()
+    except UnidentifiedImageError:
+        raise NotAPicture(what_came(raw, ctype)) from None
     return pic
 
 
@@ -56,9 +79,11 @@ def fetch(c, cfg, left):
             src = searx.ia_best_image(src[3:], int(im['max_bytes']), min(15, max(2, left())))
             if not src:
                 return None, None, 'archive.org item has no original JPEG/PNG'
-        raw, _u, _ct = C.http_get(src, timeout=min(25, max(2, left())), max_bytes=int(im['max_bytes']),
-                                  headers={'Referer': c.get('page_url') or ''})
-        return raw, open_image(raw), 'img_src'
+        raw, _u, ct = C.http_get(src, timeout=min(25, max(2, left())), max_bytes=int(im['max_bytes']),
+                                 headers={'Referer': c.get('page_url') or ''})
+        return raw, open_image(raw, ct), 'img_src'
+    except NotAPicture as e:
+        first = str(e)[:140]
     except Exception as e:  # noqa: BLE001
         first = f'{type(e).__name__}: {e}'[:120]
     page = c.get('page_url') or ''
@@ -66,12 +91,15 @@ def fetch(c, cfg, left):
         try:
             og = og_image(page, min(10, max(2, left())))
             if og:
-                raw, _u, _ct = C.http_get(og, timeout=min(20, max(2, left())), max_bytes=int(im['max_bytes']),
-                                          headers={'Referer': page})
-                return raw, open_image(raw), 'og:image'
-        except Exception:  # noqa: BLE001
-            pass
-    return None, None, first
+                raw, _u, ct = C.http_get(og, timeout=min(20, max(2, left())), max_bytes=int(im['max_bytes']),
+                                         headers={'Referer': page})
+                return raw, open_image(raw, ct), 'og:image'
+            first += '; its page names no og:image'
+        except NotAPicture as e:
+            first += f'; og:image: {e}'[:120]
+        except Exception as e:  # noqa: BLE001
+            first += f'; its page: {type(e).__name__}'
+    return None, None, first[:240]
 
 
 def main():

@@ -10,7 +10,7 @@ Muse đọc hình và chấm điểm. Script lo phần còn lại: tìm qua Sear
 |---|---|
 | `SKILL.md`, `skill.yaml` | Quy trình và metadata theo định dạng của Muse (SKILL.md không có frontmatter) |
 | `config/engines.yml` | Địa chỉ SearXNG, danh sách engine bật/tắt, nhóm engine theo lượt, số kết quả mỗi engine |
-| `config/blocklist.yml` | Domain, kênh YouTube, từ khóa tiêu đề bị loại |
+| `config/blocklist.yml` | Domain, kênh YouTube, từ khóa tiêu đề bị loại. Domain gồm bốn nhóm: kho ảnh có watermark, trang ảnh AI, sàn thương mại và rao vặt, mạng xã hội. Dạng `ten.*` chặn một tên ở mọi đuôi quốc gia (`ebay.*` chặn cả `ebay.co.uk`) |
 | `config/thresholds.yml` | Ngưỡng chấm, ngưỡng độ phân giải, giới hạn thời gian, lệnh gọi ffmpeg và yt-dlp |
 | `scripts/` | Các lệnh Muse chạy (`shot.py`, `search.py`, `video_*.py`, `image_*.py`, `doctor.py`, `update.py`) và thư viện `smflib/` |
 | `install/` | Cài SearXNG, bật/tắt engine, bản vá DuckDuckGo, khởi động SearXNG, cài lần đầu |
@@ -134,7 +134,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 28 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 29 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Đọc metadata thật của một video YouTube qua code của skill, và chọn đúng storyboard 320×180, 5 giây mỗi ô.
 - Mở shot từ file `vs_sequence_plan.json` thật (201 shot).
 - Phần chẩn đoán TLS của `doctor.py` (trực tiếp và qua một proxy CONNECT dựng tạm), và yt-dlp thật đọc metadata bằng kho chứng chỉ của máy.
@@ -152,15 +152,19 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 - Các lệnh ffmpeg thật của bước đọc frame và cắt clip: trích frame, ghép tấm frame, dò chỗ đổi cú máy, cắt H.264 (`youtube.ffmpeg_steps`).
 - Một shot thật từ đầu đến cuối (`b003_u03_s03`, đầu ghi Sony Betamax): mọi lệnh trả `ok`, kết quả là một clip video, dùng 165 trong 480 giây.
 
-Shot thật đó lộ một lỗi chất lượng: clip chỉ 640×360 dù nguồn có 1080p, vì lần tải clip 1080p lỗi và skill lùi về cắt từ đoạn xem kỹ. Đã sửa trong repo nhưng chưa chạy lại trên Muse:
+Lần chạy đầu của shot đó cho clip chỉ 640×360 dù nguồn có 1080p, vì lần tải clip 1080p lỗi và skill lùi về cắt từ đoạn xem kỹ. Sau khi sửa, chạy lại trên Muse cho clip 1920×1080, không còn `fallback`, dùng 107 giây:
 
-- ffmpeg mã hóa lại mỗi đoạn tải bằng một lượt H.264 nhanh, chất lượng cao (`video.section_encode`) thay cho mặc định chậm của nó; bước cắt clip được 120 giây thay vì 75.
+- ffmpeg mã hóa lại mỗi đoạn tải bằng một lượt H.264 nhanh, chất lượng cao (`video.section_encode`) thay cho mặc định chậm của nó; bước cắt clip được 120 giây thay vì 75. Trên Muse, một đoạn 5,5 giây mất 31 giây ở 1080p, 21 giây ở 720p, 14 giây ở 360p.
 - Clip 1080p lỗi thì thử lại ở 720p trước khi lùi về đoạn xem kỹ, và kết quả ghi lý do ở `fallback_reason`.
 - Clip chọn độ phân giải cao nhất trước; đoạn để đọc frame ưu tiên H.264. YouTube không có mọi độ phân giải ở H.264 (video đó có 360p và 720p, còn 480p chỉ có AV1).
-- `doctor.py video --url URL` cho biết máy nhận được những định dạng nào và tải thử một đoạn ở từng độ phân giải.
+- `doctor.py video --url URL` cho biết máy nhận được những định dạng nào và tải thử một đoạn ở từng độ phân giải. Trên Muse, client `web_embedded` nhận định dạng HLS (144p, 360p, 720p, 1080p, đều H.264) và bản 360p tải thẳng.
+
+Một shot thật chỉ cho phép ảnh (`b004_u01_s04`, hộp băng cassette trắng hãng Nhật) cũng chạy trọn trên Muse: hai lượt tìm, tải ảnh gốc, đo chất lượng, chấm, kết quả là một ảnh 1600×1600 cùng một ảnh dự phòng, dùng 96 trong 180 giây. Một ảnh tải về không đọc được; lý do nay được ghi rõ là máy chủ trả về cái gì thay vì một thông báo lỗi nội bộ.
 
 Chưa chạy:
 
 - Phụ đề YouTube qua client `web_embedded` (video thử không có phụ đề).
-- Nhánh ảnh trong một shot thật trên Muse (shot đầu tiên dừng ở video).
+- Shot có cả hai nhánh mà video không đạt, phải chuyển sang ảnh.
+- Shot kết thúc vì hết giờ hoặc không tìm được.
+- Chế độ chạy cả plan (`shot.py plan`) trên Muse.
 - Các mức thời gian trong `config/thresholds.yml` là ước tính. `doctor.py full` ghi số đo thật vào `measured.json`.

@@ -1,6 +1,8 @@
 # Sources that are never used. Applied to every search result before anything is downloaded.
 
 # Host suffixes ("example.com" also blocks "cdn.example.com"). Checked against the media URL and the page URL.
+# "example.*" blocks the name under any country ending: example.com, www.example.de, example.co.uk.
+# A site's pictures often live on another host (ebay.com -> i.ebayimg.com), so those hosts are listed too.
 domains:
   # stock agencies: previews carry a watermark
   - shutterstock.com
@@ -23,6 +25,144 @@ domains:
   - openart.ai
   - nightcafe.studio
   - craiyon.com
+
+  # Marketplaces and classifieds: a seller's own listing photo.
+  - ebay.*
+  - ebayimg.com
+  - ebaystatic.com
+  - picclick.*                     # mirrors of eBay listings
+  - worthpoint.com
+  - etsy.com
+  - etsystatic.com
+  - amazon.*
+  - media-amazon.com
+  - ssl-images-amazon.com
+  - aliexpress.*
+  - alibaba.com
+  - alicdn.com
+  - taobao.com
+  - tmall.com
+  - 1688.com
+  - jd.com
+  - dhgate.com
+  - temu.com
+  - shein.com
+  - wish.com
+  - walmart.*
+  - walmartimages.com
+  - flipkart.com
+  - indiamart.com
+  - made-in-china.com
+  - mercari.com
+  - mercdn.net
+  - poshmark.*
+  - di2ponv0v5otw.cloudfront.net   # Poshmark's picture host
+  - depop.com
+  - vinted.*
+  - vinted.net
+  - grailed.com
+  - offerup.com
+  - craigslist.org
+  - carousell.*
+  - karousell.com
+  - catawiki.*
+  - shopee.*
+  - susercontent.com               # Shopee's picture host
+  - lazada.*
+  - slatic.net                     # Lazada's picture host
+  - lazcdn.com
+  - tokopedia.com
+  - tokopedia.net
+  - bukalapak.com
+  - tiki.vn
+  - tikicdn.com
+  - sendo.vn
+  - chotot.com
+  - rakuten.*
+  - r10s.jp
+  - auctions.yahoo.co.jp
+  - auctions.c.yimg.jp
+  - buyee.jp
+  - mercadolibre.*
+  - mercadolivre.*
+  - mlstatic.com
+  - olx.*
+  - gumtree.*
+  - kijiji.ca
+  - marktplaats.nl
+  - leboncoin.fr
+  - kleinanzeigen.de
+  - ebay-kleinanzeigen.de
+  - subito.it
+  - wallapop.com
+  - allegro.pl
+  - allegroimg.com
+  - trademe.co.nz
+  - avito.ru
+  - tradera.com
+  - ricardo.ch
+  - bonanza.com
+  - rubylane.com
+  - liveauctioneers.com
+  - invaluable.com
+  - reverb.com
+  - usaudiomart.com
+  - canuckaudiomart.com
+  - ukaudiomart.com
+  - hifishark.com
+  - audiogon.com
+  # print-on-demand shops
+  - redbubble.com
+  - redbubble.net
+  - zazzle.*
+  - zcache.com
+  - society6.com
+  - teepublic.com
+
+  # Social networks and forums: re-posted pictures without a source.
+  # (Pinterest and Flickr are not here: both are search engines of this skill, see config/engines.yml.)
+  - facebook.com
+  - fb.com
+  - fbcdn.net
+  - fbsbx.com
+  - instagram.com
+  - cdninstagram.com
+  - threads.net
+  - threads.com
+  - reddit.com
+  - redd.it
+  - redditmedia.com
+  - redditstatic.com
+  - twitter.com
+  - x.com
+  - twimg.com
+  - tiktok.com
+  - tiktokcdn.com
+  - tiktokcdn-us.com
+  - linkedin.com
+  - licdn.com
+  - tumblr.com
+  - vk.com
+  - vk.ru
+  - userapi.com                    # VK's picture host
+  - ok.ru
+  - weibo.com
+  - weibo.cn
+  - sinaimg.cn                     # Weibo's picture host
+  - snapchat.com
+  - discord.com
+  - discordapp.com
+  - discordapp.net
+  - t.me
+  - telegram.org
+  - zalo.me
+  - quora.com
+  - quoracdn.net
+  - 9gag.com
+  - imgur.com
+  - bsky.app
+  - bsky.social
+  - mastodon.social
 
 # YouTube channel / uploader names, compared case-insensitively (whole name).
 youtube_channels: []
