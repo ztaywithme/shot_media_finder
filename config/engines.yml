@@ -9,6 +9,7 @@ searxng:
   engine_timeouts:
     "brave.images": 10
     "google cse images": 15
+    "youtube": 6                       # it timed out at SearXNG's default (3 s) on a Muse machine
   images_on:
     - artic
     - bing images

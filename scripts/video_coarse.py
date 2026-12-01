@@ -124,7 +124,8 @@ def main():
                 c.update(state='source_blocked', reject_reason='YOUTUBE_BLOCKED')
                 st.note = 'blocked'
                 s.emit({'ok': False, 'error': 'source_blocked', 'detail': note,
-                        'hint': 'YouTube is blocking this IP. Read a non-YouTube candidate or go to the image lane.'}, SS.EXIT_ERROR)
+                        'hint': 'YouTube cannot be used from this machine right now (see detail). Read a non-YouTube '
+                                'candidate or go to the image lane.'}, SS.EXIT_ERROR)
             if not spans and not sb and dur > float(v['coarse_download_max_s']):
                 st.note = 'spans needed'
                 s.emit({'ok': False, 'error': 'spans_needed',

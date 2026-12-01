@@ -105,7 +105,7 @@ In `--obs` write what is actually visible: subjects, readable text, brands and m
 ## Reading the result
 
 - `status`: `video`, `image`, `not_found` or `skipped`.
-- `reason` when nothing was found: `exhausted` (every round searched, every shortlisted candidate judged), `time_limit`, `blocked` (YouTube refused this machine's IP; the shot may succeed from another machine or later) or `incomplete` (you finished early).
+- `reason` when nothing was found: `exhausted` (every round searched, every shortlisted candidate judged), `time_limit`, `blocked` (YouTube could not be used from this machine: its IP was refused, or no certificate list on the machine trusts what the network presents for YouTube, shown as `tls_untrusted`; the shot may succeed from another machine or later) or `incomplete` (you finished early).
 - `media.file` is the clip or picture in `~/workspace/shotfinder-out/<shot_id>/`. `alternates` lists other candidates that passed. `lanes` gives each lane's own outcome.
 - A shot that ended on `time_limit` or `blocked` keeps its cache. `shot.py begin --force` starts it again and reuses downloaded metadata and search answers.
 

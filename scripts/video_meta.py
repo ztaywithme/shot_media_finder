@@ -112,7 +112,8 @@ def main():
         ok_ids = [o['id'] for o in out if not o.get('error') and not o.get('rejected') and not o.get('skipped')]
         nxt = (f'video_subs.py --cand {ok_ids[0]} --terms "…" (when the subject is something people say aloud), '
                f'then video_coarse.py --cand {ok_ids[0]}') if ok_ids else (
-            'YouTube is blocking this IP: read non-YouTube candidates, or go to the image lane' if blocked_now
+            'YouTube cannot be used from this machine right now (see detail): read non-YouTube candidates, or go to '
+            'the image lane' if blocked_now
             else 'video_meta.py (next video) or search.py --lane video')
         s.emit({'ok': True, 'videos': out, 'videos_read_so_far': read + len(ids),
                 'deep_read_max': cfg['video']['deep_read_max'], 'youtube_blocked': blocked_now or None, 'next': nxt})

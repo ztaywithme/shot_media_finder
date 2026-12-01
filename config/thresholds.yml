@@ -100,8 +100,12 @@ ytdlp:
   block_cooldown_s: 300            # after a bot check / HTTP 429 YouTube is skipped for this long
   socket_timeout_s: 20
   proxy_tries: 2
+  # CA list yt-dlp checks servers against: system (the machine's store, as curl and git use), certifi (the list
+  # bundled with the Python package), or auto (system first; switches by itself to the one that works and remembers).
+  ca_certs: auto
 
 doctor:
+  tls_hosts: [www.youtube.com, i.ytimg.com, github.com]   # the last one is a comparison: is every host re-signed?
   test_video_url: "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
   test_image_query: "Howard Johnson restaurant 1965"
   test_video_query: "1960s diner interior footage"

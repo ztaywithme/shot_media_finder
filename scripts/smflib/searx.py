@@ -188,10 +188,14 @@ def tokens(*texts):
 
 # ------------------------------------------------------------------ network
 def query(base_url, q, category, engines=None, timeout=20):
-    """One SearXNG request → response dict. Raises on connection / HTTP / JSON errors."""
-    params = {'q': q, 'categories': category, 'format': 'json', 'safesearch': 0, 'pageno': 1}
+    """One SearXNG request → response dict. Raises on connection / HTTP / JSON errors.
+    With `engines`, only those are asked. The category is then left out on purpose: SearXNG adds every enabled engine
+    of a category that is named next to an engine list, which turns each engine group into "all engines"."""
+    params = {'q': q, 'format': 'json', 'safesearch': 0, 'pageno': 1}
     if engines:
         params['engines'] = ','.join(engines)
+    else:
+        params['categories'] = category
     url = base_url.rstrip('/') + '/search?' + urllib.parse.urlencode(params)
     data, _u, _ct = C.http_get(url, timeout=timeout, max_bytes=20_000_000, headers={'Accept': 'application/json'})
     return json.loads(data.decode('utf-8', 'replace'))
@@ -199,7 +203,7 @@ def query(base_url, q, category, engines=None, timeout=20):
 
 def cached_query(base_url, q, category, engines, timeout, ttl):
     """The same question is not sent twice within ttl (answers with results only)."""
-    h = hashlib.sha1(json.dumps([q, category, sorted(engines or [])]).encode()).hexdigest()[:20]
+    h = hashlib.sha1(json.dumps(['v2', q, category, sorted(engines or [])]).encode()).hexdigest()[:20]
     path = C.cache_dir('search') / f'{h}.json'
     hit = C.read_json(path)
     if hit and time.time() - float(hit.get('t') or 0) < ttl:

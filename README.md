@@ -52,9 +52,13 @@ Không dùng apt. Không sửa file trong ~/workspace/custom-skills/shot_media_f
 1. Tạo venv tại `~/workspace/shotfinder-state/venv` và cài `requirements.txt`.
 2. Cài SearXNG vào `~/workspace/searxng-test` nếu chưa có (đã có thì giữ nguyên), áp bản vá DuckDuckGo.
 3. Chạy `update.py apply`: chạy bài thử, chép skill vào `~/workspace/custom-skills/shot_media_finder`, bật/tắt engine theo `config/engines.yml`, kiểm tra nhanh.
-4. Chạy `doctor.py full`: đối chiếu registry của SearXNG, một truy vấn ảnh, một truy vấn video, thử YouTube (metadata, storyboard, tải đoạn 5 giây), đo thời gian thật.
+4. Chạy `doctor.py full`: đối chiếu registry của SearXNG, truy vấn thử từng nhóm engine của ảnh và video, xem ai ký chứng chỉ TLS trên mạng của máy, thử YouTube (metadata, storyboard, tải đoạn 5 giây), đo thời gian thật.
 
-Trong báo cáo, `problems` phải rỗng và `registry.pass` phải là `true`. Mục `youtube` cho biết YouTube có chặn IP của máy không, và chặn ở bước nào.
+Trong báo cáo, `problems` phải rỗng và `lanes` phải là `true` cho cả `image` và `video`. Khi YouTube không dùng được, `problems` nói rõ lỗi nằm ở đâu:
+
+- Chứng chỉ TLS không được tin. Mục `tls.hosts` cho biết kho chứng chỉ nào tin (`system` là kho của máy, `certifi` là danh sách đi kèm Python) và ai ký chứng chỉ (`issuer`).
+- YouTube chặn IP của máy (bot check hoặc HTTP 429).
+- Đọc được metadata nhưng không tải được đoạn video.
 
 ## Giao một shot
 
@@ -93,7 +97,7 @@ Các file sau nằm trong `~/workspace/shotfinder-state/`, không bao giờ nằ
 
 | File | Tác dụng |
 |---|---|
-| `config.local.yml` | Ghi đè bất kỳ khóa nào của `config/*.yml`, ví dụ giới hạn thời gian hoặc đường dẫn ffmpeg |
+| `config.local.yml` | Ghi đè bất kỳ khóa nào của `config/*.yml`, ví dụ giới hạn thời gian, đường dẫn ffmpeg, hoặc `ytdlp.ca_certs` (`system` / `certifi`) khi muốn ép yt-dlp dùng một kho chứng chỉ |
 | `proxies.txt` | Mỗi dòng một proxy (`socks5://user:pass@host:port`). Chỉ dùng cho yt-dlp khi YouTube chặn |
 | `cookies.txt` | Cookie YouTube dạng Netscape. Nên dùng tài khoản phụ |
 
@@ -109,15 +113,24 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 20 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 23 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Đọc metadata thật của một video YouTube qua code của skill, và chọn đúng storyboard 320×180, 5 giây mỗi ô.
 - Mở shot từ file `vs_sequence_plan.json` thật (201 shot).
+- Phần chẩn đoán TLS của `doctor.py`, và yt-dlp thật đọc metadata bằng kho chứng chỉ của máy.
+
+Đã chạy trên một máy Muse (Linux, Python 3.12), bản đầu tiên:
+
+- `bootstrap.sh` chạy hết, các bài thử qua, skill được chép vào `custom-skills`.
+- `apply_engines.py` trên instance thật: 67 engine đúng trạng thái (21 bật, 46 tắt).
+- Truy vấn ảnh và video qua SearXNG trả kết quả trong khoảng 3 giây.
+
+Lần chạy đó cho thấy hai lỗi, đã sửa trong repo nhưng chưa chạy lại trên Muse:
+
+- yt-dlp không đọc được YouTube vì chứng chỉ TLS ("self-signed certificate in certificate chain"). yt-dlp nay kiểm tra bằng kho chứng chỉ của máy, và tự chuyển sang danh sách còn lại nếu kho đó không dùng được.
+- SearXNG hỏi mọi engine đang bật chứ không chỉ các engine nêu tên, vì truy vấn gửi kèm cả `categories`. Truy vấn nay chỉ gửi `engines`.
 
 Chưa chạy:
 
-- Chưa có gì chạy trên Linux hay trên máy Muse.
 - Các lệnh ffmpeg thật (trích frame, dò chỗ đổi cú máy, cắt) và lệnh tải đoạn thật của yt-dlp.
-- `install_searxng.sh`, `searxng_start.sh`, `bootstrap.sh` mới chỉ được kiểm tra cú pháp.
-- `apply_engines.py` mới chạy trên một file settings mẫu, chưa chạy trên instance thật.
-- Tham số `engines=` của SearXNG được giả định là chọn đúng các engine nêu tên. `doctor.py full` sẽ cho thấy điều này qua số kết quả của từng engine.
+- Cả nhánh video trên máy Muse, vì bước đọc metadata YouTube chưa qua.
 - Các mức thời gian trong `config/thresholds.yml` là ước tính. `doctor.py full` ghi số đo thật vào `measured.json`.

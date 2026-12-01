@@ -3,11 +3,17 @@
 Order of defence: pace the calls and cache per video → on a bot check / HTTP 429 stop asking YouTube for a cooldown and
 tell the caller (it moves on to other sources) → proxies from <state>/proxies.txt, when the user put some there →
 cookies from <state>/cookies.txt, same condition. Proxy addresses never appear in any output.
+
+Certificates: yt-dlp checks servers against the machine's own CA store, as curl, git and this skill's other downloads
+do. Left alone it prefers the list bundled with the `certifi` package and then ignores the machine's store, which fails
+("self-signed certificate in certificate chain") on a network that re-signs TLS with its own CA. Verification is never
+switched off.
 """
 from __future__ import annotations
 
 import json
 import pathlib
+import re
 import sys
 import time
 
@@ -16,6 +22,8 @@ from . import ff
 from . import searx
 
 BLOCK_MARKS = ('sign in to confirm you', 'not a bot', 'http error 429', 'too many requests')
+CERT_MARKS = ('certificate_verify_failed', 'certificate verify failed')
+CA_SOURCES = ('system', 'certifi')
 
 
 def is_youtube(url):
@@ -25,6 +33,42 @@ def is_youtube(url):
 def is_block(text):
     low = (text or '').lower()
     return any(m in low for m in BLOCK_MARKS)
+
+
+def is_cert_error(text):
+    low = (text or '').lower()
+    return any(m in low for m in CERT_MARKS)
+
+
+def err_text(r, n=300):
+    """What went wrong, read from the start of yt-dlp's last ERROR line (the end of that line is boilerplate)."""
+    if r.get('timed_out'):
+        return 'timeout'
+    lines = [ln.strip() for ln in (r.get('err') or '').splitlines() if ln.strip()]
+    errs = [ln for ln in lines if ln.startswith('ERROR')]
+    text = errs[-1] if errs else (lines[-1] if lines else '')
+    text = re.sub(r';?\s*please report this issue on .*$', '', text).strip()
+    if is_cert_error(text):
+        text = 'tls_untrusted: ' + text
+    return text[:n] or f"yt-dlp exit {r.get('rc')}"
+
+
+def ca_setting(cfg):
+    want = str(cfg['ytdlp'].get('ca_certs') or 'auto').lower()
+    return want if want in CA_SOURCES else 'auto'
+
+
+def ca_source(cfg):
+    """'system' or 'certifi'. With ytdlp.ca_certs = auto: what last worked on this machine, the system store first."""
+    want = ca_setting(cfg)
+    if want != 'auto':
+        return want
+    got = (C.read_json(C.state_dir() / 'yt_certs.json') or {}).get('source')
+    return got if got in CA_SOURCES else 'system'
+
+
+def note_ca(source):
+    C.write_json(C.state_dir() / 'yt_certs.json', {'source': source, 'noted': time.time()})
 
 
 def proxies():
@@ -44,9 +88,14 @@ def blocked_now():
     return float(b.get('until') or 0) > time.time()
 
 
-def note_block(cfg):
+def block_why():
+    return (C.read_json(C.state_dir() / 'yt_block.json') or {}).get('why') or 'ip'
+
+
+def note_block(cfg, why='ip'):
+    """why: 'ip' (bot check / HTTP 429) or 'tls' (no CA list on this machine trusts what the network presents)."""
     C.write_json(C.state_dir() / 'yt_block.json', {'until': time.time() + float(cfg['ytdlp']['block_cooldown_s']),
-                                                   'noted': time.time()})
+                                                   'noted': time.time(), 'why': why})
 
 
 def pace(cfg, left):
@@ -74,13 +123,15 @@ def supports_js_runtimes():
     return v is None or v >= (2025, 11, 12)
 
 
-def cli(cfg, extra):
+def cli(cfg, extra, ca=None):
     y = cfg['ytdlp']
     base = [str(x) for x in (cfg.get('tools') or {}).get('ytdlp') or []] or [sys.executable, '-m', 'yt_dlp']
     cmd = base + ['--no-playlist', '--no-warnings', '--no-progress',
                   '--socket-timeout', str(y['socket_timeout_s']), '--retries', '2']
     if y.get('js_runtime') and supports_js_runtimes():
         cmd += ['--js-runtimes', str(y['js_runtime'])]
+    if (ca or ca_source(cfg)) == 'system':
+        cmd += ['--compat-options', 'no-certifi']
     cookies = C.state_dir() / 'cookies.txt'
     if cookies.exists():
         cmd += ['--cookies', str(cookies)]
@@ -88,24 +139,46 @@ def cli(cfg, extra):
 
 
 def call(url, extra, timeout, cfg):
-    """Run yt-dlp direct, then through proxies when YouTube blocks. → (run result, blocked: bool)"""
+    """Run yt-dlp direct, then through proxies when YouTube blocks. → (run result, blocked: bool)
+    blocked also covers a YouTube certificate that neither CA list trusts: the lane must stop asking YouTube."""
     yt = is_youtube(url)
     t_end = time.monotonic() + float(timeout)
     attempts = [None] + (proxies()[:int(cfg['ytdlp']['proxy_tries'])] if yt else [])
     if yt and blocked_now():
-        attempts = attempts[1:]                      # direct would be refused again
+        tls = block_why() == 'tls'
+        attempts = [] if tls else attempts[1:]       # direct would be refused again; a proxy does not change the CA
         if not attempts:
-            return {'rc': 1, 'out': '', 'err': 'YouTube is blocking this IP (cooldown) and no proxy is configured',
-                    'timed_out': False, 'dur': 0.0}, True
+            why = ('tls_untrusted: no CA list on this machine trusts the certificate presented for YouTube (cooldown)'
+                   if tls else 'YouTube is blocking this IP (cooldown) and no proxy is configured')
+            return {'rc': 1, 'out': '', 'err': why, 'timed_out': False, 'dur': 0.0}, True
+    ca = ca_source(cfg)
     last, blocked = None, False
+
+    def once(px, ca_now):
+        r = C.run(cli(cfg, (['--proxy', px] if px else []) + list(extra) + [url], ca_now),
+                  max(3.0, t_end - time.monotonic()))
+        r['err'] = C.scrub(r['err'])
+        return r
+
     for px in attempts:
         left = t_end - time.monotonic()
         if left < 4:
             break
         if yt:
             pace(cfg, left)
-        r = C.run(cli(cfg, (['--proxy', px] if px else []) + list(extra) + [url]), max(3.0, t_end - time.monotonic()))
-        r['err'] = C.scrub(r['err'])
+        r = once(px, ca)
+        if r['rc'] != 0 and is_cert_error(r['err']):
+            other = CA_SOURCES[1 - CA_SOURCES.index(ca)]
+            r2 = once(px, other) if ca_setting(cfg) == 'auto' and t_end - time.monotonic() > 6 else None
+            if r2 is not None and not r2['timed_out'] and not is_cert_error(r2['err']):
+                ca, r = other, r2                    # the other list is the one this network is trusted by
+                note_ca(other)
+            else:
+                last = r
+                if yt:
+                    blocked = True
+                    note_block(cfg, 'tls')
+                break
         last = r
         if r['rc'] == 0 and not r['timed_out']:
             return r, False
@@ -133,7 +206,7 @@ def info(url, key, timeout, cfg):
         return hit, None, False
     r, blocked = call(url, ['-J', '--skip-download'], timeout, cfg)
     if r['rc'] != 0 or r['timed_out']:
-        return None, ('timeout' if r['timed_out'] else C.tail(r['err'], 240) or f"yt-dlp exit {r['rc']}"), blocked
+        return None, err_text(r), blocked
     try:
         j = json.loads(r['out'])
     except ValueError:
@@ -195,7 +268,7 @@ def section(url, a, b, height, out, timeout, cfg):
     got = _produced(stem)
     if not got:
         _clear(stem)
-        return None, ('timeout' if r['timed_out'] else C.tail(r['err'], 240) or 'no file produced'), blocked
+        return None, (err_text(r) if r['rc'] != 0 or r['timed_out'] else 'no file produced'), blocked
     if got.suffix == '.mp4':
         got.replace(out)
     else:
@@ -218,7 +291,7 @@ def full(url, key, height, max_s, timeout, cfg):
     got = _produced(stem)
     if not got:
         _clear(stem)
-        return None, ('timeout' if r['timed_out'] else C.tail(r['err'], 240) or 'no file produced'), blocked
+        return None, (err_text(r) if r['rc'] != 0 or r['timed_out'] else 'no file produced'), blocked
     if got.suffix == '.mp4':
         got.replace(out)
     else:

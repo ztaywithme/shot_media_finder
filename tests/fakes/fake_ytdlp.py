@@ -4,6 +4,8 @@
   -J            prints canned metadata (one 10-minute video with a 3x3 storyboard and English subtitles)
   -o TEMPLATE   writes a dummy file where a download would land
   a URL containing BLOCKED answers like YouTube's bot check
+  $SMF_FAKE_CA  system | certifi | none: the only CA list that "trusts" the network; a call using another list fails
+                the way yt-dlp does on a network that re-signs TLS (system = --compat-options no-certifi was passed)
 Every call is appended to $SMF_FAKE_LOG as a JSON list of its arguments.
 """
 import json
@@ -19,6 +21,15 @@ if '--version' in argv:
     print('2099.01.01')
     sys.exit(0)
 url = argv[-1] if argv else ''
+trusted = os.environ.get('SMF_FAKE_CA')
+if trusted and trusted != ('system' if 'no-certifi' in argv else 'certifi'):
+    sys.stderr.write(
+        'ERROR: [youtube] x: Unable to download API page: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: '
+        "self-signed certificate in certificate chain (_ssl.c:1000) (caused by CertificateVerifyError('[SSL: "
+        "CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate in certificate chain "
+        "(_ssl.c:1000)')); please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the "
+        'appropriate issue template. Confirm you are on the latest version using  yt-dlp -U\n')
+    sys.exit(1)
 if 'BLOCKED' in url:
     sys.stderr.write("ERROR: [youtube] x: Sign in to confirm you're not a bot. Use --cookies for authentication.\n")
     sys.exit(1)

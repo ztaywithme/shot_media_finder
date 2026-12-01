@@ -904,6 +904,113 @@ def test_video_lane_end_to_end():
         srv.shutdown()
 
 
+def test_query_names_only_its_engines():
+    """SearXNG adds every enabled engine of a category named next to an engine list, so the two never go together."""
+    import urllib.parse
+    seen = []
+    real = C.http_get
+
+    def fake_get(url, **_kw):
+        seen.append(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query))
+        return b'{"results": []}', url, 'application/json'
+
+    C.http_get = fake_get
+    try:
+        searx.query('http://127.0.0.1:9', 'diner 1965', 'images', ['bing images', 'brave.images'])
+        searx.query('http://127.0.0.1:9', 'diner 1965', 'images')
+    finally:
+        C.http_get = real
+    assert seen[0]['engines'] == ['bing images,brave.images'] and 'categories' not in seen[0], seen[0]
+    assert seen[1]['categories'] == ['images'] and 'engines' not in seen[1], seen[1]
+
+
+def test_ytdlp_certificates():
+    """yt-dlp starts on the machine's CA store, switches to the list that works and remembers it; when neither list
+    trusts the network, YouTube counts as blocked (cause: tls) and is not asked again during the cooldown."""
+    import copy
+    from smflib import ytdlp as Y
+    cfg = copy.deepcopy(C.config())
+    cfg['tools']['ytdlp'] = [sys.executable, str(ROOT / 'tests' / 'fakes' / 'fake_ytdlp.py')]
+    cfg['ytdlp'].update(pace_s=0, ca_certs='auto')
+    url, meta = 'https://www.youtube.com/watch?v=GOODVIDEO01', ['-J', '--skip-download']
+    log = TMP / 'fake_ca.log'
+    certs, block = C.state_dir() / 'yt_certs.json', C.state_dir() / 'yt_block.json'
+    keep = {k: os.environ.get(k) for k in ('SMF_FAKE_CA', 'SMF_FAKE_BASE', 'SMF_FAKE_LOG')}
+    os.environ.update(SMF_FAKE_BASE='http://127.0.0.1:9', SMF_FAKE_LOG=str(log))
+
+    def calls():
+        return len(log.read_text(encoding='utf-8').splitlines()) if log.exists() else 0
+
+    try:
+        certs.unlink(missing_ok=True)
+        block.unlink(missing_ok=True)
+        assert Y.ca_source(cfg) == 'system' and 'no-certifi' in Y.cli(cfg, [])
+
+        os.environ['SMF_FAKE_CA'] = 'system'                 # a network that re-signs TLS; its CA is in the system store
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] == 0 and not blocked and calls() == 1 and not certs.exists(), (r['err'], calls())
+
+        os.environ['SMF_FAKE_CA'] = 'certifi'                # a machine whose own store is unusable
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] == 0 and not blocked and calls() == 3, (r['err'], calls())
+        assert Y.ca_source(cfg) == 'certifi' and 'no-certifi' not in Y.cli(cfg, []), C.read_json(certs)
+
+        os.environ['SMF_FAKE_CA'] = 'system'                 # …and back: the remembered choice is corrected again
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] == 0 and Y.ca_source(cfg) == 'system' and calls() == 5, (r['err'], calls())
+
+        os.environ['SMF_FAKE_CA'] = 'none'                   # neither list trusts what the network presents
+        r, blocked = Y.call(url, meta, 30, cfg)
+        text = Y.err_text(r)
+        assert r['rc'] != 0 and blocked and calls() == 7, (r, calls())
+        assert text.startswith('tls_untrusted: ERROR: [youtube]') and 'please report' not in text, text
+        assert Y.block_why() == 'tls' and Y.ca_source(cfg) == 'system'
+        r, blocked = Y.call(url, meta, 30, cfg)              # cooldown: answered without running yt-dlp
+        assert blocked and calls() == 7 and Y.err_text(r).startswith('tls_untrusted'), (r, calls())
+        j, err, blocked = Y.info(url, 'yt:CERTTEST0001', 30, cfg)
+        assert j is None and blocked and err.startswith('tls_untrusted'), (j, err)
+
+        block.unlink()
+        fixed = copy.deepcopy(cfg)
+        fixed['ytdlp']['ca_certs'] = 'certifi'               # a fixed setting is never overruled
+        os.environ['SMF_FAKE_CA'] = 'system'
+        r, blocked = Y.call(url, meta, 30, fixed)
+        assert r['rc'] != 0 and blocked and calls() == 8 and Y.ca_source(cfg) == 'system', (r, calls())
+
+        block.unlink()                                       # another host: an error, not a YouTube block
+        os.environ['SMF_FAKE_CA'] = 'none'
+        r, blocked = Y.call('https://vimeo.com/123456', meta, 30, cfg)
+        assert r['rc'] != 0 and not blocked and not block.exists()
+        assert Y.err_text({'rc': 1, 'err': 'WARNING: x\nERROR: Video unavailable\n', 'timed_out': False}) == 'ERROR: Video unavailable'
+        assert Y.err_text({'rc': 1, 'err': '', 'timed_out': True}) == 'timeout'
+    finally:
+        for k, v in keep.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        certs.unlink(missing_ok=True)
+        block.unlink(missing_ok=True)
+
+
+def test_doctor_reading():
+    """The parts of doctor.py that turn answers into a verdict."""
+    import doctor as D
+    cfg = C.config()
+    groups = dict(D.engine_groups(cfg, 'image'))
+    assert list(groups) == ['web', 'archive', 'backup'] and 'flickr' in groups['archive'], groups
+    assert [n for n, _e in D.engine_groups(cfg, 'video')] == ['round1', 'round2']
+    resp = {'results': [{'engine': 'bing images', 'img_src': 'http://x/a.jpg'}, {'engine': 'flickr', 'img_src': 'http://x/b.jpg'},
+                        {'engine': 'bing images', 'url': 'http://x/page'}],
+            'unresponsive_engines': [['google images', 'access denied'], ['artic', 'access denied']]}
+    per, silent, stray = D.summarize_group(resp, ['google images', 'bing images'], 'image')
+    assert per == {'bing images': 1, 'flickr': 1} and silent == ['google images'] and stray == ['artic', 'flickr'], (per, silent, stray)
+    issuer = ((('countryName', 'US'),), (('organizationName', 'Example Trust'),), (('commonName', 'Proxy CA 1'),))
+    assert D.cert_name(issuer) == 'O=Example Trust, CN=Proxy CA 1' and D.cert_name(None) is None
+    assert D.youtube_problem({'metadata': True, 'section': True}) is None
+    assert 'no CA list' in D.youtube_problem({'metadata': False, 'blocked': True, 'detail': 'tls_untrusted: ERROR: …'})
+    assert 'refuses this IP' in D.youtube_problem({'metadata': False, 'blocked': True, 'detail': 'ERROR: Sign in to confirm'})
+    assert D.youtube_problem({'metadata': False, 'detail': 'ERROR: Video unavailable'}) == 'YouTube metadata failed: ERROR: Video unavailable'
+    assert 'section download failed' in D.youtube_problem({'metadata': True, 'section': False, 'section_detail': 'timeout'})
+
+
 def main():
     only = sys.argv[sys.argv.index('-k') + 1] if '-k' in sys.argv else ''
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith('test_') and callable(f) and only in n]
