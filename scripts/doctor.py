@@ -287,23 +287,25 @@ def tls_report(cfg):
 
 
 # ------------------------------------------------------------------ YouTube
-def other_clients():
-    """Player clients of the installed yt-dlp that need no sign-in and are not among the ones it tries by default."""
+def other_clients(skip=()):
+    """Player clients of the installed yt-dlp that need no sign-in and are neither among the ones it tries by default
+    nor in `skip` (the configured fallback clients: yt-dlp calls already asked those)."""
     try:
         from yt_dlp.extractor.youtube._base import INNERTUBE_CLIENTS
         from yt_dlp.extractor.youtube._video import YoutubeIE
         usable = {n for n, c in INNERTUBE_CLIENTS.items() if not c.get('REQUIRE_AUTH')}
         default = set(getattr(YoutubeIE, '_DEFAULT_CLIENTS', ()))
-        return [n for n in CLIENT_LADDER if n in usable and n not in default][:4]
+        return [n for n in CLIENT_LADDER if n in usable and n not in default and n not in skip][:4]
     except Exception:  # noqa: BLE001      (yt-dlp internals moved: try the names as they are)
-        return list(CLIENT_LADDER[:4])
+        return [n for n in CLIENT_LADDER if n not in skip][:4]
 
 
 def client_ladder(cfg, url):
-    """YouTube refused the default clients: does it answer another one without sign-in? Stops at the first that does."""
+    """YouTube refused the default and the fallback clients: does it answer another one without sign-in?
+    Stops at the first that does."""
     from smflib import storyboard as SB, ytdlp as Y
     out = []
-    for name in other_clients():
+    for name in other_clients({str(c) for c in cfg['ytdlp'].get('fallback_clients') or []}):
         Y.pace(cfg, 60)
         r = C.run(Y.cli(cfg, ['--extractor-args', f'youtube:player_client={name}', '-J', '--skip-download', url]), 40)
         r['err'] = C.scrub(r['err'])
@@ -332,8 +334,10 @@ def youtube_probe(cfg):
     t0 = time.monotonic()
     r, blocked = Y.call(url, ['-J', '--skip-download'], 60, cfg)
     timing['video_meta'] = round(time.monotonic() - t0, 1)
-    out.update(ca_certs=Y.ca_source(cfg), cookies=(C.state_dir() / 'cookies.txt').exists(),
-               proxies=len(Y.proxies()), attempts=r.get('attempts') or [])
+    out.update(ca_certs=Y.ca_source(cfg), client=Y.client_now() or 'default',
+               fallback_clients=[str(c) for c in cfg['ytdlp'].get('fallback_clients') or []],
+               cookies=(C.state_dir() / 'cookies.txt').exists(), proxies=len(Y.proxies()),
+               attempts=r.get('attempts') or [])
     if r['rc'] != 0 or r['timed_out']:
         out.update(metadata=False, blocked=blocked, detail=Y.err_text(r, 500))
         if blocked and not out['detail'].startswith('tls_untrusted'):
@@ -356,6 +360,16 @@ def youtube_probe(cfg):
     out.update(section=bool(path), section_blocked=blocked or None, section_detail=None if path else C.scrub(err or '')[:300])
     if path:
         out['section_probe'] = ff.probe(path)
+    elif not blocked:
+        # what video_fine.py falls back on: the whole video with yt-dlp's own downloader, cut on this machine
+        key = 'doctor:probe'
+        t0 = time.monotonic()
+        full, err2, _blocked = Y.full(url, key, 240, cfg['video']['full_download_max_s'], 150, cfg)
+        timing['whole_video_240p'] = round(time.monotonic() - t0, 1)
+        out.update(whole_video=bool(full), whole_video_detail=None if full else C.scrub(err2 or '')[:300])
+        if full:
+            out['whole_video_probe'] = ff.probe(full)
+        shutil.rmtree(C.cache_dir('video', C.safe_name(key)), ignore_errors=True)
     return out, timing
 
 
@@ -369,8 +383,9 @@ def youtube_problem(y):
         if y.get('blocked'):
             return 'YouTube refuses this IP (bot check / HTTP 429); yt-dlp cannot read YouTube from here right now'
         return f'YouTube metadata failed: {detail[:200]}'
-    if not y.get('section'):
-        return f"YouTube metadata works but the section download failed: {str(y.get('section_detail') or '')[:200]}"
+    if not y.get('section') and not y.get('whole_video'):
+        return (f"YouTube metadata works but no download does. Section: {str(y.get('section_detail') or '')[:160]} | "
+                f"whole video: {str(y.get('whole_video_detail') or 'not tried')[:160]}")
     return None
 
 
@@ -423,17 +438,24 @@ def main():
                     measured['video_meta'] = timing['video_meta'] + float(cfg['ytdlp']['pace_s'])
                 if report['youtube'].get('section'):
                     measured['video_clip'] = timing['section_5s'] * 2
+                elif report['youtube'].get('whole_video'):
+                    measured['video_clip'] = timing['whole_video_240p']
+                    notes.append('section downloads fail on this machine; frames and clips come from whole-video '
+                                 f"downloads instead (slower, and only for videos up to {cfg['video']['full_download_max_s']} s)")
                 why = youtube_problem(report['youtube'])
                 if why:
                     lanes['video'] = False
                     problems.append(why)
                 works = next((c['client'] for c in report['youtube'].get('other_clients') or [] if c.get('ok')), None)
                 if works:
-                    notes.append(f'YouTube answers the player client "{works}" without sign-in: set ytdlp.extra_args to '
-                                 f'["--extractor-args", "youtube:player_client={works}"] and run doctor.py full again')
+                    notes.append(f'YouTube answers the player client "{works}" without sign-in: add it to '
+                                 'ytdlp.fallback_clients and run doctor.py full again')
                 elif report['youtube'].get('other_clients'):
                     notes.append('no other YouTube player client is answered without sign-in from this IP: the video '
                                  'lane needs <state>/cookies.txt or <state>/proxies.txt here')
+                if report['youtube'].get('metadata') and report['youtube']['client'] != 'default':
+                    notes.append(f"YouTube refuses yt-dlp's default clients from this IP; the client "
+                                 f"\"{report['youtube']['client']}\" is answered and is used here")
             except Exception as e:  # noqa: BLE001
                 lanes['video'] = False
                 problems.append(f'YouTube probe failed: {type(e).__name__}: {e}'[:160])

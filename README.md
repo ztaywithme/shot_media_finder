@@ -103,10 +103,19 @@ Các file sau nằm trong `~/workspace/shotfinder-state/`, không bao giờ nằ
 
 ## Khi YouTube chặn IP của máy
 
-`doctor.py full` báo "YouTube refuses this IP" khi YouTube đòi đăng nhập để xác nhận không phải bot. Tìm kiếm video vẫn chạy, nhưng yt-dlp không đọc được video nào, nên shot chỉ còn nhánh ảnh. Mục `youtube` của báo cáo cho biết:
+YouTube có thể đòi đăng nhập để xác nhận không phải bot ("Sign in to confirm you're not a bot"). Skill xử lý theo thứ tự:
 
-- `attempts`: từng đường đã thử và kết quả, ví dụ `direct: bot_check`, `proxy 1: ok`.
-- `other_clients`: doctor thử thêm vài player client khác của yt-dlp. Nếu một client được trả lời mà không cần đăng nhập, đặt `ytdlp.extra_args` trong `config/thresholds.yml` theo gợi ý ở `notes`.
+1. Hỏi bằng các player client mặc định của yt-dlp.
+2. Nếu bị bot check, hỏi lại bằng từng client trong `ytdlp.fallback_clients` (hiện là `web_embedded`). Client nào được trả lời thì máy đó nhớ và hỏi nó trước ở các lần sau.
+3. Nếu mọi client đều bị từ chối, YouTube được coi là bị chặn trong 5 phút; shot chuyển sang nguồn video khác rồi sang nhánh ảnh.
+
+Client `web_embedded` không đọc được video mà chủ kênh tắt quyền nhúng. Video đó bị loại như một ứng viên lỗi, không tính là YouTube chặn.
+
+Mục `youtube` của báo cáo `doctor.py full` cho biết:
+
+- `attempts`: từng lần hỏi và kết quả, ví dụ `direct: bot_check`, `direct web_embedded: ok`.
+- `client`: client máy này đang dùng.
+- `other_clients`: chỉ có khi mọi client đã cấu hình đều bị từ chối. Doctor thử thêm vài client khác; nếu một client qua, thêm tên nó vào `ytdlp.fallback_clients`.
 
 Nếu không client nào qua, máy đó cần một trong hai file ở bảng trên:
 
@@ -125,7 +134,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 25 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 26 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Đọc metadata thật của một video YouTube qua code của skill, và chọn đúng storyboard 320×180, 5 giây mỗi ô.
 - Mở shot từ file `vs_sequence_plan.json` thật (201 shot).
 - Phần chẩn đoán TLS của `doctor.py` (trực tiếp và qua một proxy CONNECT dựng tạm), và yt-dlp thật đọc metadata bằng kho chứng chỉ của máy.
@@ -135,13 +144,13 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 - `bootstrap.sh` và `update.py apply` chạy hết, các bài thử qua, skill được chép vào `custom-skills`.
 - `apply_engines.py` trên instance thật: 67 engine đúng trạng thái (21 bật, 46 tắt).
 - Truy vấn ảnh và video qua SearXNG trả kết quả trong khoảng 3 giây, và chỉ các engine được nêu tên trả lời.
-- yt-dlp qua được bước chứng chỉ TLS nhờ dùng kho chứng chỉ của máy. Máy Muse ra mạng qua một proxy ký lại TLS; CA của proxy nằm trong file mà biến `SSL_CERT_FILE` trỏ tới.
-
-Trở ngại còn lại trên máy Muse đó: YouTube chặn IP ra mạng của máy (bot check), nên yt-dlp chưa đọc được video nào. Xem mục "Khi YouTube chặn IP của máy".
+- yt-dlp qua được bước chứng chỉ TLS nhờ dùng kho chứng chỉ của máy. Máy Muse ra mạng qua một proxy ký lại TLS ("Hatch Sandbox Egress CA"); CA của proxy nằm trong file mà biến `SSL_CERT_FILE` trỏ tới.
+- Tải một ảnh gốc thật (2,8 MB trong 2,4 giây).
+- YouTube từ chối các client mặc định và `android_vr` từ IP của máy Muse (bot check), nhưng trả lời client `web_embedded` không cần đăng nhập: có định dạng tới 1080p và có storyboard.
 
 Chưa chạy:
 
-- Các lệnh ffmpeg thật (trích frame, dò chỗ đổi cú máy, cắt) và lệnh tải đoạn thật của yt-dlp.
-- Cả nhánh video trên máy Muse, vì bước đọc metadata YouTube chưa qua.
-- Tải ảnh gốc trên máy Muse. `doctor.py full` nay thử tải một ảnh thật và báo ở `picture_download`.
+- Trên máy Muse, các bước sau metadata với client `web_embedded`: tải tấm storyboard, tải đoạn video, tải cả video. `doctor.py full` thử cả ba.
+- Các lệnh ffmpeg thật (trích frame, dò chỗ đổi cú máy, cắt).
+- Một shot thật từ đầu đến cuối trên Muse.
 - Các mức thời gian trong `config/thresholds.yml` là ước tính. `doctor.py full` ghi số đo thật vào `measured.json`.

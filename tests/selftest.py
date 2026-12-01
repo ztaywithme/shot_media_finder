@@ -899,7 +899,10 @@ def test_video_lane_end_to_end():
         assert [c[c.index('--download-sections') + 1] for c in dl] == ['*117.00-143.00', '*120.00-127.00'], dl
         assert all('--force-keyframes-at-cuts' in c for c in dl)
         assert 'height<=480' in dl[0][dl[0].index('-f') + 1] and 'height<=1080' in dl[1][dl[1].index('-f') + 1]
-        assert sum(1 for c in calls if '-J' in c) == 2, 'metadata is fetched once per video, then read from the cache'
+        meta = [c for c in calls if '-J' in c]
+        assert sum(1 for c in meta if c[-1].endswith('GOODVIDEO01')) == 1, 'metadata is fetched once per video, then read from the cache'
+        refused = [c for c in meta if c[-1].endswith('BLOCKEDVID1')]        # the default clients, then each fallback client
+        assert len(refused) == 2 and 'youtube:player_client=web_embedded' in refused[1] and len(meta) == 3, meta
     finally:
         srv.shutdown()
 
@@ -931,7 +934,7 @@ def test_ytdlp_certificates():
     from smflib import ytdlp as Y
     cfg = copy.deepcopy(C.config())
     cfg['tools']['ytdlp'] = [sys.executable, str(ROOT / 'tests' / 'fakes' / 'fake_ytdlp.py')]
-    cfg['ytdlp'].update(pace_s=0, ca_certs='auto')
+    cfg['ytdlp'].update(pace_s=0, ca_certs='auto', fallback_clients=[])
     url, meta = 'https://www.youtube.com/watch?v=GOODVIDEO01', ['-J', '--skip-download']
     log = TMP / 'fake_ca.log'
     certs, block = C.state_dir() / 'yt_certs.json', C.state_dir() / 'yt_block.json'
@@ -1003,6 +1006,69 @@ def test_ytdlp_certificates():
         block.unlink(missing_ok=True)
 
 
+def test_ytdlp_client_fallback():
+    """YouTube's bot check on the default clients moves on to ytdlp.fallback_clients; the client that answers is
+    remembered. An answer about the video itself never triggers another client, and never counts as a block."""
+    import copy
+    from smflib import ytdlp as Y
+    cfg = copy.deepcopy(C.config())
+    cfg['tools']['ytdlp'] = [sys.executable, str(ROOT / 'tests' / 'fakes' / 'fake_ytdlp.py')]
+    cfg['ytdlp'].update(pace_s=0, ca_certs='system', fallback_clients=['web_embedded'])
+    url, meta = 'https://www.youtube.com/watch?v=GOODVIDEO01', ['-J', '--skip-download']
+    log = TMP / 'fake_client.log'
+    remembered, block = C.state_dir() / 'yt_client.json', C.state_dir() / 'yt_block.json'
+    keep = {k: os.environ.get(k) for k in ('SMF_FAKE_CLIENT', 'SMF_FAKE_BASE', 'SMF_FAKE_LOG')}
+    os.environ.update(SMF_FAKE_BASE='http://127.0.0.1:9', SMF_FAKE_LOG=str(log))
+
+    def logged():
+        return [json.loads(ln) for ln in log.read_text(encoding='utf-8').splitlines()] if log.exists() else []
+
+    try:
+        remembered.unlink(missing_ok=True)
+        block.unlink(missing_ok=True)
+        assert Y.client_order(cfg) == [None, 'web_embedded']
+
+        os.environ['SMF_FAKE_CLIENT'] = 'default'            # a machine YouTube does not refuse: one call, no client named
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] == 0 and r['attempts'] == ['direct: ok'] and len(logged()) == 1, r['attempts']
+        assert not any('player_client' in a for a in logged()[0]) and Y.client_now() is None
+
+        os.environ['SMF_FAKE_CLIENT'] = 'web_embedded'       # a Muse machine: the default clients get the bot check
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] == 0 and not blocked and r['attempts'] == ['direct: bot_check', 'direct web_embedded: ok'], r['attempts']
+        assert Y.client_now() == 'web_embedded' and not block.exists() and len(logged()) == 3
+        r, blocked = Y.call(url, meta, 30, cfg)              # remembered: asked first, one call
+        assert r['attempts'] == ['direct web_embedded: ok'] and len(logged()) == 4, r['attempts']
+        assert 'youtube:player_client=web_embedded' in logged()[-1]
+
+        r, blocked = Y.call('https://www.youtube.com/watch?v=NOEMBED0001', meta, 30, cfg)   # embedding switched off
+        assert r['rc'] != 0 and not blocked and r['attempts'] == ['direct web_embedded: error'], r['attempts']
+        assert len(logged()) == 5 and not block.exists() and Y.err_text(r) == 'ERROR: [youtube] x: This video is unavailable'
+
+        os.environ['SMF_FAKE_CLIENT'] = 'default'            # the IP is no longer refused: back to the default clients
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] == 0 and r['attempts'] == ['direct web_embedded: bot_check', 'direct: ok'], r['attempts']
+        assert Y.client_now() is None and Y.client_order(cfg) == [None, 'web_embedded']
+
+        os.environ['SMF_FAKE_CLIENT'] = 'nobody'             # every client refused: now it is a block, with a cooldown
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] != 0 and blocked and Y.block_why() == 'ip', r
+        assert r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check'], r['attempts']
+        before = len(logged())
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert blocked and len(logged()) == before and r['attempts'] == ['direct: skipped (cooldown)']
+
+        block.unlink()                                       # another host is never asked with a YouTube client
+        os.environ.pop('SMF_FAKE_CLIENT')
+        r, blocked = Y.call('https://vimeo.com/123456', meta, 30, cfg)
+        assert r['rc'] == 0 and not any('player_client' in a for a in logged()[-1]), logged()[-1]
+    finally:
+        for k, v in keep.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        remembered.unlink(missing_ok=True)
+        block.unlink(missing_ok=True)
+
+
 def test_doctor_reading():
     """The parts of doctor.py that turn answers into a verdict."""
     import doctor as D
@@ -1021,7 +1087,12 @@ def test_doctor_reading():
     assert 'no CA list' in D.youtube_problem({'metadata': False, 'blocked': True, 'detail': 'tls_untrusted: ERROR: …'})
     assert 'refuses this IP' in D.youtube_problem({'metadata': False, 'blocked': True, 'detail': 'ERROR: Sign in to confirm'})
     assert D.youtube_problem({'metadata': False, 'detail': 'ERROR: Video unavailable'}) == 'YouTube metadata failed: ERROR: Video unavailable'
-    assert 'section download failed' in D.youtube_problem({'metadata': True, 'section': False, 'section_detail': 'timeout'})
+    both = D.youtube_problem({'metadata': True, 'section': False, 'section_detail': 'timeout', 'whole_video': False,
+                              'whole_video_detail': 'ERROR: HTTP Error 403'})
+    assert 'no download does' in both and 'timeout' in both and '403' in both, both
+    assert D.youtube_problem({'metadata': True, 'section': False, 'section_detail': 'timeout', 'whole_video': True}) is None
+    extra = cfg['ytdlp']['extra_args']
+    assert isinstance(extra, list) and all(isinstance(x, str) for x in extra), extra
 
     real, replies = C.http_get, [OSError('refused'), (b'x' * 3000, 'http://b.example/p.jpg', 'image/jpeg; charset=binary')]
 
@@ -1044,6 +1115,7 @@ def test_doctor_reading():
 
     names = D.other_clients()
     assert 1 <= len(names) <= 4 and set(names) <= set(D.CLIENT_LADDER), names
+    assert 'web_embedded' not in D.other_clients({'web_embedded'})
 
 
 def test_doctor_client_ladder():
@@ -1055,7 +1127,7 @@ def test_doctor_client_ladder():
     cfg['ytdlp'].update(pace_s=0, ca_certs='system')
     keep = {k: os.environ.get(k) for k in ('SMF_FAKE_CLIENT', 'SMF_FAKE_BASE')}
     real = D.other_clients
-    D.other_clients = lambda: ['android_vr', 'web_embedded', 'tv_simply']
+    D.other_clients = lambda skip=(): ['android_vr', 'web_embedded', 'tv_simply']
     os.environ.update(SMF_FAKE_BASE='http://127.0.0.1:9', SMF_FAKE_CLIENT='web_embedded')
     try:
         rows = D.client_ladder(cfg, 'https://www.youtube.com/watch?v=GOODVIDEO01')
