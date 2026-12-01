@@ -101,6 +101,18 @@ Các file sau nằm trong `~/workspace/shotfinder-state/`, không bao giờ nằ
 | `proxies.txt` | Mỗi dòng một proxy (`socks5://user:pass@host:port`). Chỉ dùng cho yt-dlp khi YouTube chặn |
 | `cookies.txt` | Cookie YouTube dạng Netscape. Nên dùng tài khoản phụ |
 
+## Khi YouTube chặn IP của máy
+
+`doctor.py full` báo "YouTube refuses this IP" khi YouTube đòi đăng nhập để xác nhận không phải bot. Tìm kiếm video vẫn chạy, nhưng yt-dlp không đọc được video nào, nên shot chỉ còn nhánh ảnh. Mục `youtube` của báo cáo cho biết:
+
+- `attempts`: từng đường đã thử và kết quả, ví dụ `direct: bot_check`, `proxy 1: ok`.
+- `other_clients`: doctor thử thêm vài player client khác của yt-dlp. Nếu một client được trả lời mà không cần đăng nhập, đặt `ytdlp.extra_args` trong `config/thresholds.yml` theo gợi ý ở `notes`.
+
+Nếu không client nào qua, máy đó cần một trong hai file ở bảng trên:
+
+- `cookies.txt` của một tài khoản YouTube. Dùng tài khoản phụ: tài khoản có thể bị khóa, và ai quản lý máy ảo cũng đọc được file này.
+- `proxies.txt` với proxy ngoài. Trên máy chỉ ra mạng được qua proxy riêng của nó (biến `HTTPS_PROXY`), proxy ngoài có thể không kết nối được; chạy lại `doctor.py full` để biết.
+
 ## Chạy bài thử
 
 ```powershell
@@ -113,24 +125,23 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 23 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 25 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Đọc metadata thật của một video YouTube qua code của skill, và chọn đúng storyboard 320×180, 5 giây mỗi ô.
 - Mở shot từ file `vs_sequence_plan.json` thật (201 shot).
-- Phần chẩn đoán TLS của `doctor.py`, và yt-dlp thật đọc metadata bằng kho chứng chỉ của máy.
+- Phần chẩn đoán TLS của `doctor.py` (trực tiếp và qua một proxy CONNECT dựng tạm), và yt-dlp thật đọc metadata bằng kho chứng chỉ của máy.
 
-Đã chạy trên một máy Muse (Linux, Python 3.12), bản đầu tiên:
+Đã chạy trên một máy Muse (Linux, Python 3.12):
 
-- `bootstrap.sh` chạy hết, các bài thử qua, skill được chép vào `custom-skills`.
+- `bootstrap.sh` và `update.py apply` chạy hết, các bài thử qua, skill được chép vào `custom-skills`.
 - `apply_engines.py` trên instance thật: 67 engine đúng trạng thái (21 bật, 46 tắt).
-- Truy vấn ảnh và video qua SearXNG trả kết quả trong khoảng 3 giây.
+- Truy vấn ảnh và video qua SearXNG trả kết quả trong khoảng 3 giây, và chỉ các engine được nêu tên trả lời.
+- yt-dlp qua được bước chứng chỉ TLS nhờ dùng kho chứng chỉ của máy. Máy Muse ra mạng qua một proxy ký lại TLS; CA của proxy nằm trong file mà biến `SSL_CERT_FILE` trỏ tới.
 
-Lần chạy đó cho thấy hai lỗi, đã sửa trong repo nhưng chưa chạy lại trên Muse:
-
-- yt-dlp không đọc được YouTube vì chứng chỉ TLS ("self-signed certificate in certificate chain"). yt-dlp nay kiểm tra bằng kho chứng chỉ của máy, và tự chuyển sang danh sách còn lại nếu kho đó không dùng được.
-- SearXNG hỏi mọi engine đang bật chứ không chỉ các engine nêu tên, vì truy vấn gửi kèm cả `categories`. Truy vấn nay chỉ gửi `engines`.
+Trở ngại còn lại trên máy Muse đó: YouTube chặn IP ra mạng của máy (bot check), nên yt-dlp chưa đọc được video nào. Xem mục "Khi YouTube chặn IP của máy".
 
 Chưa chạy:
 
 - Các lệnh ffmpeg thật (trích frame, dò chỗ đổi cú máy, cắt) và lệnh tải đoạn thật của yt-dlp.
 - Cả nhánh video trên máy Muse, vì bước đọc metadata YouTube chưa qua.
+- Tải ảnh gốc trên máy Muse. `doctor.py full` nay thử tải một ảnh thật và báo ở `picture_download`.
 - Các mức thời gian trong `config/thresholds.yml` là ước tính. `doctor.py full` ghi số đo thật vào `measured.json`.

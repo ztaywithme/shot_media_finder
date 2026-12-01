@@ -6,6 +6,7 @@
   a URL containing BLOCKED answers like YouTube's bot check
   $SMF_FAKE_CA  system | certifi | none: the only CA list that "trusts" the network; a call using another list fails
                 the way yt-dlp does on a network that re-signs TLS (system = --compat-options no-certifi was passed)
+  $SMF_FAKE_CLIENT  the only YouTube player client that is answered; any other one (or none named) gets the bot check
 Every call is appended to $SMF_FAKE_LOG as a JSON list of its arguments.
 """
 import json
@@ -30,7 +31,9 @@ if trusted and trusted != ('system' if 'no-certifi' in argv else 'certifi'):
         "(_ssl.c:1000)')); please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the "
         'appropriate issue template. Confirm you are on the latest version using  yt-dlp -U\n')
     sys.exit(1)
-if 'BLOCKED' in url:
+only_client = os.environ.get('SMF_FAKE_CLIENT')
+client = next((a.split('=', 1)[1] for a in argv if a.startswith('youtube:player_client=')), None)
+if 'BLOCKED' in url or (only_client and client != only_client):
     sys.stderr.write("ERROR: [youtube] x: Sign in to confirm you're not a bot. Use --cookies for authentication.\n")
     sys.exit(1)
 if '-J' in argv:

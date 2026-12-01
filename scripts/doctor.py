@@ -3,7 +3,8 @@
 
   doctor.py preflight   fast, run before every shot: tools, Python modules, SearXNG (started when it is down), disk
   doctor.py full        preflight + engine registry against config/engines.yml + one live query per engine group
-                        + who signs TLS on this network + a YouTube probe (metadata, storyboard sheet, 5 s section).
+                        + one real picture download + who signs TLS on this network + a YouTube probe (metadata,
+                        storyboard sheet, 5 s section; when YouTube refuses the IP, a few other player clients).
                         Writes <state>/measured.json.
 
 Exit code 0 when `problems` is empty, 1 otherwise. `preflight` lists what stops any shot; `full` adds what breaks a
@@ -12,6 +13,7 @@ lane (see `lanes`), and for YouTube says which layer fails: the certificate, the
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import pathlib
@@ -20,12 +22,16 @@ import socket
 import ssl
 import sys
 import time
+import urllib.parse
+import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from smflib import common as C          # noqa: E402
 
 CA_ENV = ('SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS')
 PROXY_ENV = ('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy')
+# YouTube player clients worth a try when the default ones are refused, most promising first.
+CLIENT_LADDER = ('android_vr', 'web_embedded', 'tv_simply', 'mweb', 'ios', 'android', 'web_music')
 
 
 def version(cmd):
@@ -131,7 +137,7 @@ def live_query(cfg, lane):
     sx = cfg['searxng']
     q = cfg['doctor']['test_video_query' if lane == 'video' else 'test_image_query']
     out = {'query': q, 'seconds': 0.0, 'results': 0, 'per_engine': {}, 'engines_without_results': [],
-           'unresponsive_engines': [], 'not_asked_but_answered': [], 'group_seconds': {}}
+           'unresponsive_engines': [], 'not_asked_but_answered': [], 'group_seconds': {}, '_pictures': []}
     for name, engines in engine_groups(cfg, lane):
         if not engines:
             continue
@@ -139,6 +145,12 @@ def live_query(cfg, lane):
         resp = searx.query(sx['url'], q, 'videos' if lane == 'video' else 'images', engines, 40)
         dur = round(time.monotonic() - t0, 1)
         per, silent, stray = summarize_group(resp, engines, lane)
+        if lane == 'image':                          # one address per engine, for the download check
+            first = {}
+            for r in resp.get('results') or []:
+                if str(r.get('img_src') or '').startswith('http'):
+                    first.setdefault(r.get('engine'), r['img_src'])
+            out['_pictures'] += list(first.values())
         out['group_seconds'][name] = dur
         out['seconds'] = max(out['seconds'], dur)
         out['results'] += len(resp.get('results') or [])
@@ -149,6 +161,21 @@ def live_query(cfg, lane):
     return out
 
 
+def picture_fetch(urls):
+    """Download one real picture the way image_full.py does: through the machine's proxy and CA store."""
+    last = None
+    for url in urls[:4]:
+        host = urllib.parse.urlsplit(url).hostname
+        t0 = time.monotonic()
+        try:
+            data, _u, ctype = C.http_get(url, timeout=15, max_bytes=15_000_000)
+            return {'ok': True, 'host': host, 'bytes': len(data), 'content_type': ctype.split(';')[0],
+                    'seconds': round(time.monotonic() - t0, 1)}
+        except Exception as e:  # noqa: BLE001
+            last = {'ok': False, 'host': host, 'error': f'{type(e).__name__}: {e}'[:160]}
+    return last or {'ok': False, 'error': 'the answers held no picture address'}
+
+
 # ------------------------------------------------------------------ TLS: who signs what this network presents?
 def cert_name(rdns):
     """issuer / subject as ssl.getpeercert() gives it → 'O=…, CN=…'"""
@@ -156,10 +183,54 @@ def cert_name(rdns):
     return ', '.join(f'{keep[k]}={v}' for rdn in rdns or () for k, v in rdn if k in keep) or None
 
 
+def env_proxy(host):
+    """The HTTP proxy this machine's environment sends HTTPS through → (host, port, auth header | None), or None."""
+    if urllib.request.proxy_bypass(host):
+        return None
+    px = urllib.request.getproxies()
+    raw = px.get('https') or px.get('all')
+    if not raw:
+        return None
+    u = urllib.parse.urlsplit(raw if '://' in raw else 'http://' + raw)
+    if u.scheme != 'http':
+        raise RuntimeError(f'{u.scheme} proxy in the environment: not probed')
+    auth = None
+    if u.username:
+        cred = f'{urllib.parse.unquote(u.username)}:{urllib.parse.unquote(u.password or "")}'
+        auth = 'Basic ' + base64.b64encode(cred.encode()).decode()
+    return u.hostname, u.port or 80, auth
+
+
+def connect(host, timeout=6):
+    """A stream to host:443 the way every tool on this machine gets one: through the environment's proxy (CONNECT)
+    when there is one, else direct. → (socket, 'proxy' | 'direct')"""
+    px = env_proxy(host)
+    if px is None:
+        return socket.create_connection((host, 443), timeout=timeout), 'direct'
+    s = socket.create_connection(px[:2], timeout=timeout)
+    try:
+        s.sendall((f'CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n'
+                   + (f'Proxy-Authorization: {px[2]}\r\n' if px[2] else '') + '\r\n').encode('ascii'))
+        head = b''
+        while b'\r\n\r\n' not in head and len(head) < 16384:       # byte by byte: the tunnel's own bytes stay unread
+            chunk = s.recv(1)
+            if not chunk:
+                break
+            head += chunk
+        status = head.split(b'\r\n', 1)[0].decode('latin-1').split()
+        if len(status) < 2 or status[1] != '200':
+            raise OSError(f"the proxy answered CONNECT with: {' '.join(status)[:80] or 'nothing'}")
+        return s, 'proxy'
+    except Exception:
+        s.close()
+        raise
+
+
 def _handshake(host, ctx, timeout=6):
-    with socket.create_connection((host, 443), timeout=timeout) as raw:
+    raw, via = connect(host, timeout)
+    with raw:
         with ctx.wrap_socket(raw, server_hostname=host) as s:
-            return s.getpeercert(), s.getpeercert(binary_form=True)
+            return s.getpeercert(), s.getpeercert(binary_form=True), via
 
 
 def _issuer_unverified(host):
@@ -168,7 +239,7 @@ def _issuer_unverified(host):
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-        _cert, der = _handshake(host, ctx)
+        _cert, der, _via = _handshake(host, ctx)
         pem = C.cache_dir('doctor') / 'peer.pem'
         pem.write_text(ssl.DER_cert_to_PEM_cert(der), encoding='ascii')
         return cert_name(ssl._ssl._test_decode_cert(str(pem)).get('issuer'))   # noqa: SLF001
@@ -179,6 +250,10 @@ def _issuer_unverified(host):
 def tls_host(host, certifi_file):
     """Does each CA list trust what this network presents for `host`?"""
     out = {}
+    try:
+        out['via'] = 'proxy' if env_proxy(host) else 'direct'
+    except Exception as e:  # noqa: BLE001
+        out['via'] = str(e)[:60]
     lists = (('system', ssl.create_default_context),
              ('certifi', (lambda: ssl.create_default_context(cafile=certifi_file)) if certifi_file else None))
     for label, make in lists:
@@ -186,13 +261,13 @@ def tls_host(host, certifi_file):
             out[label] = 'certifi is not installed'
             continue
         try:
-            cert, _der = _handshake(host, make())
+            cert, _der, _via = _handshake(host, make())
             out[label] = 'ok'
             out.setdefault('issuer', cert_name(cert.get('issuer')))
         except ssl.SSLCertVerificationError as e:
             out[label] = f'untrusted: {e.verify_message}'
         except Exception as e:  # noqa: BLE001
-            out[label] = f'{type(e).__name__}: {e}'[:120]
+            out[label] = C.scrub(f'{type(e).__name__}: {e}')[:120]
     if 'issuer' not in out:
         out['issuer'] = _issuer_unverified(host) if any(str(out[k]).startswith('untrusted') for k in ('system', 'certifi')) else None
     return out
@@ -212,6 +287,39 @@ def tls_report(cfg):
 
 
 # ------------------------------------------------------------------ YouTube
+def other_clients():
+    """Player clients of the installed yt-dlp that need no sign-in and are not among the ones it tries by default."""
+    try:
+        from yt_dlp.extractor.youtube._base import INNERTUBE_CLIENTS
+        from yt_dlp.extractor.youtube._video import YoutubeIE
+        usable = {n for n, c in INNERTUBE_CLIENTS.items() if not c.get('REQUIRE_AUTH')}
+        default = set(getattr(YoutubeIE, '_DEFAULT_CLIENTS', ()))
+        return [n for n in CLIENT_LADDER if n in usable and n not in default][:4]
+    except Exception:  # noqa: BLE001      (yt-dlp internals moved: try the names as they are)
+        return list(CLIENT_LADDER[:4])
+
+
+def client_ladder(cfg, url):
+    """YouTube refused the default clients: does it answer another one without sign-in? Stops at the first that does."""
+    from smflib import storyboard as SB, ytdlp as Y
+    out = []
+    for name in other_clients():
+        Y.pace(cfg, 60)
+        r = C.run(Y.cli(cfg, ['--extractor-args', f'youtube:player_client={name}', '-J', '--skip-download', url]), 40)
+        r['err'] = C.scrub(r['err'])
+        if r['rc'] == 0 and not r['timed_out']:
+            row = {'client': name, 'ok': True}
+            try:
+                j = json.loads(r['out'])
+                row.update(max_height=Y.max_height(j), storyboard=bool(SB.pick(j.get('formats'), None)))
+            except ValueError:
+                pass
+            out.append(row)
+            break
+        out.append({'client': name, 'ok': False, 'error': Y.err_text(r, 140)})
+    return out
+
+
 def youtube_probe(cfg):
     from smflib import ff, storyboard as SB, ytdlp as Y
     url = cfg['doctor']['test_video_url']
@@ -224,9 +332,12 @@ def youtube_probe(cfg):
     t0 = time.monotonic()
     r, blocked = Y.call(url, ['-J', '--skip-download'], 60, cfg)
     timing['video_meta'] = round(time.monotonic() - t0, 1)
-    out['ca_certs'] = Y.ca_source(cfg)
+    out.update(ca_certs=Y.ca_source(cfg), cookies=(C.state_dir() / 'cookies.txt').exists(),
+               proxies=len(Y.proxies()), attempts=r.get('attempts') or [])
     if r['rc'] != 0 or r['timed_out']:
         out.update(metadata=False, blocked=blocked, detail=Y.err_text(r, 500))
+        if blocked and not out['detail'].startswith('tls_untrusted'):
+            out['other_clients'] = client_ladder(cfg, url)
         return out, timing
     j = json.loads(r['out'])
     out.update(metadata=True, max_height=Y.max_height(j), subtitles=Y.sub_track(j)[1])
@@ -282,6 +393,12 @@ def main():
         for lane in ('image', 'video'):
             try:
                 q = report[f'{lane}_query'] = live_query(cfg, lane)
+                pictures = q.pop('_pictures')
+                if lane == 'image' and q['results']:
+                    report['picture_download'] = picture_fetch(pictures)
+                    if not report['picture_download']['ok']:
+                        lanes['image'] = False
+                        problems.append(f"no picture could be downloaded: {report['picture_download'].get('error')}")
                 measured['search'] = max(measured.get('search', 0), q['seconds'])
                 if not q['results']:
                     lanes[lane] = False
@@ -310,6 +427,13 @@ def main():
                 if why:
                     lanes['video'] = False
                     problems.append(why)
+                works = next((c['client'] for c in report['youtube'].get('other_clients') or [] if c.get('ok')), None)
+                if works:
+                    notes.append(f'YouTube answers the player client "{works}" without sign-in: set ytdlp.extra_args to '
+                                 f'["--extractor-args", "youtube:player_client={works}"] and run doctor.py full again')
+                elif report['youtube'].get('other_clients'):
+                    notes.append('no other YouTube player client is answered without sign-in from this IP: the video '
+                                 'lane needs <state>/cookies.txt or <state>/proxies.txt here')
             except Exception as e:  # noqa: BLE001
                 lanes['video'] = False
                 problems.append(f'YouTube probe failed: {type(e).__name__}: {e}'[:160])

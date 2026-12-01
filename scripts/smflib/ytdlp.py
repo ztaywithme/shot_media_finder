@@ -135,22 +135,26 @@ def cli(cfg, extra, ca=None):
     cookies = C.state_dir() / 'cookies.txt'
     if cookies.exists():
         cmd += ['--cookies', str(cookies)]
-    return cmd + list(extra)
+    return cmd + [str(x) for x in y.get('extra_args') or []] + list(extra)
 
 
 def call(url, extra, timeout, cfg):
     """Run yt-dlp direct, then through proxies when YouTube blocks. → (run result, blocked: bool)
-    blocked also covers a YouTube certificate that neither CA list trusts: the lane must stop asking YouTube."""
+    blocked also covers a YouTube certificate that neither CA list trusts: the lane must stop asking YouTube.
+    The result's 'attempts' lists what each route answered, e.g. ['direct: bot_check', 'proxy 1: ok']."""
     yt = is_youtube(url)
     t_end = time.monotonic() + float(timeout)
-    attempts = [None] + (proxies()[:int(cfg['ytdlp']['proxy_tries'])] if yt else [])
+    pxs = proxies()[:int(cfg['ytdlp']['proxy_tries'])] if yt else []
+    attempts = [None] + pxs
+    trail = []
     if yt and blocked_now():
         tls = block_why() == 'tls'
         attempts = [] if tls else attempts[1:]       # direct would be refused again; a proxy does not change the CA
+        trail.append('direct: skipped (cooldown)')
         if not attempts:
             why = ('tls_untrusted: no CA list on this machine trusts the certificate presented for YouTube (cooldown)'
                    if tls else 'YouTube is blocking this IP (cooldown) and no proxy is configured')
-            return {'rc': 1, 'out': '', 'err': why, 'timed_out': False, 'dur': 0.0}, True
+            return {'rc': 1, 'out': '', 'err': why, 'timed_out': False, 'dur': 0.0, 'attempts': trail}, True
     ca = ca_source(cfg)
     last, blocked = None, False
 
@@ -166,6 +170,7 @@ def call(url, extra, timeout, cfg):
             break
         if yt:
             pace(cfg, left)
+        via = 'direct' if px is None else f'proxy {pxs.index(px) + 1}'
         r = once(px, ca)
         if r['rc'] != 0 and is_cert_error(r['err']):
             other = CA_SOURCES[1 - CA_SOURCES.index(ca)]
@@ -175,21 +180,26 @@ def call(url, extra, timeout, cfg):
                 note_ca(other)
             else:
                 last = r
+                trail.append(f'{via}: tls_untrusted')
                 if yt:
                     blocked = True
                     note_block(cfg, 'tls')
                 break
         last = r
         if r['rc'] == 0 and not r['timed_out']:
+            r['attempts'] = trail + [f'{via}: ok']
             return r, False
         if yt and is_block(r['err']):
+            trail.append(f'{via}: bot_check')
             blocked = True
             if px is None:
                 note_block(cfg)
             continue
+        trail.append(f"{via}: {'timeout' if r['timed_out'] else 'error'}")
         break
     if last is None:
         last = {'rc': 1, 'out': '', 'err': 'no time left for yt-dlp', 'timed_out': True, 'dur': 0.0}
+    last['attempts'] = trail
     return last, blocked
 
 

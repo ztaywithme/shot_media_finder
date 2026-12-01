@@ -949,6 +949,7 @@ def test_ytdlp_certificates():
         os.environ['SMF_FAKE_CA'] = 'system'                 # a network that re-signs TLS; its CA is in the system store
         r, blocked = Y.call(url, meta, 30, cfg)
         assert r['rc'] == 0 and not blocked and calls() == 1 and not certs.exists(), (r['err'], calls())
+        assert r['attempts'] == ['direct: ok'], r['attempts']
 
         os.environ['SMF_FAKE_CA'] = 'certifi'                # a machine whose own store is unusable
         r, blocked = Y.call(url, meta, 30, cfg)
@@ -964,9 +965,10 @@ def test_ytdlp_certificates():
         text = Y.err_text(r)
         assert r['rc'] != 0 and blocked and calls() == 7, (r, calls())
         assert text.startswith('tls_untrusted: ERROR: [youtube]') and 'please report' not in text, text
-        assert Y.block_why() == 'tls' and Y.ca_source(cfg) == 'system'
+        assert Y.block_why() == 'tls' and Y.ca_source(cfg) == 'system' and r['attempts'] == ['direct: tls_untrusted']
         r, blocked = Y.call(url, meta, 30, cfg)              # cooldown: answered without running yt-dlp
         assert blocked and calls() == 7 and Y.err_text(r).startswith('tls_untrusted'), (r, calls())
+        assert r['attempts'] == ['direct: skipped (cooldown)'], r['attempts']
         j, err, blocked = Y.info(url, 'yt:CERTTEST0001', 30, cfg)
         assert j is None and blocked and err.startswith('tls_untrusted'), (j, err)
 
@@ -983,6 +985,17 @@ def test_ytdlp_certificates():
         assert r['rc'] != 0 and not blocked and not block.exists()
         assert Y.err_text({'rc': 1, 'err': 'WARNING: x\nERROR: Video unavailable\n', 'timed_out': False}) == 'ERROR: Video unavailable'
         assert Y.err_text({'rc': 1, 'err': '', 'timed_out': True}) == 'timeout'
+
+        os.environ['SMF_FAKE_CA'] = 'system'                 # the bot check is a different block: cause ip
+        r, blocked = Y.call('https://www.youtube.com/watch?v=BLOCKEDVID1', meta, 30, cfg)
+        assert r['rc'] != 0 and blocked and Y.block_why() == 'ip' and r['attempts'] == ['direct: bot_check'], r
+        assert Y.err_text(r).startswith('ERROR: [youtube] x: Sign in to confirm'), Y.err_text(r)
+        block.unlink()
+
+        extra = copy.deepcopy(cfg)                           # ytdlp.extra_args goes into every call, before the request
+        extra['ytdlp']['extra_args'] = ['--extractor-args', 'youtube:player_client=android_vr']
+        cmd = Y.cli(extra, ['-J', url])
+        assert cmd[-4:] == ['--extractor-args', 'youtube:player_client=android_vr', '-J', url], cmd
     finally:
         for k, v in keep.items():
             os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
@@ -1009,6 +1022,117 @@ def test_doctor_reading():
     assert 'refuses this IP' in D.youtube_problem({'metadata': False, 'blocked': True, 'detail': 'ERROR: Sign in to confirm'})
     assert D.youtube_problem({'metadata': False, 'detail': 'ERROR: Video unavailable'}) == 'YouTube metadata failed: ERROR: Video unavailable'
     assert 'section download failed' in D.youtube_problem({'metadata': True, 'section': False, 'section_detail': 'timeout'})
+
+    real, replies = C.http_get, [OSError('refused'), (b'x' * 3000, 'http://b.example/p.jpg', 'image/jpeg; charset=binary')]
+
+    def fake_get(url, **_kw):
+        r = replies.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    C.http_get = fake_get
+    try:
+        got = D.picture_fetch(['http://a.example/p.jpg', 'http://b.example/p.jpg', 'http://c.example/p.jpg'])
+        assert got['ok'] and got['host'] == 'b.example' and got['bytes'] == 3000 and got['content_type'] == 'image/jpeg', got
+        replies[:] = [OSError('refused')]
+        got = D.picture_fetch(['http://a.example/p.jpg'])
+        assert not got['ok'] and got['host'] == 'a.example' and 'refused' in got['error'], got
+        assert not D.picture_fetch([])['ok']
+    finally:
+        C.http_get = real
+
+    names = D.other_clients()
+    assert 1 <= len(names) <= 4 and set(names) <= set(D.CLIENT_LADDER), names
+
+
+def test_doctor_client_ladder():
+    """When YouTube refuses the default clients, doctor tries others and stops at the first one that is answered."""
+    import copy
+    import doctor as D
+    cfg = copy.deepcopy(C.config())
+    cfg['tools']['ytdlp'] = [sys.executable, str(ROOT / 'tests' / 'fakes' / 'fake_ytdlp.py')]
+    cfg['ytdlp'].update(pace_s=0, ca_certs='system')
+    keep = {k: os.environ.get(k) for k in ('SMF_FAKE_CLIENT', 'SMF_FAKE_BASE')}
+    real = D.other_clients
+    D.other_clients = lambda: ['android_vr', 'web_embedded', 'tv_simply']
+    os.environ.update(SMF_FAKE_BASE='http://127.0.0.1:9', SMF_FAKE_CLIENT='web_embedded')
+    try:
+        rows = D.client_ladder(cfg, 'https://www.youtube.com/watch?v=GOODVIDEO01')
+        assert [r['client'] for r in rows] == ['android_vr', 'web_embedded'], rows
+        assert not rows[0]['ok'] and rows[0]['error'].startswith('ERROR: [youtube] x: Sign in to confirm'), rows[0]
+        assert rows[1] == {'client': 'web_embedded', 'ok': True, 'max_height': 1080, 'storyboard': True}, rows[1]
+        os.environ['SMF_FAKE_CLIENT'] = 'nobody'
+        rows = D.client_ladder(cfg, 'https://www.youtube.com/watch?v=GOODVIDEO01')
+        assert len(rows) == 3 and not any(r['ok'] for r in rows), rows
+    finally:
+        D.other_clients = real
+        for k, v in keep.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+
+def test_doctor_tls_through_proxy():
+    """A machine that reaches the internet only through HTTPS_PROXY: the TLS probe must open its stream the same way."""
+    import base64
+    import socket
+    import threading
+    import doctor as D
+    seen = {}
+
+    def serve(srv, status):
+        conn, _addr = srv.accept()
+        with conn:
+            head = b''
+            while b'\r\n\r\n' not in head:
+                head += conn.recv(1024)
+            seen['head'] = head.decode('latin-1')
+            conn.sendall(f'HTTP/1.1 {status}\r\nVia: test\r\n\r\n'.encode())
+            if status.startswith('200'):
+                conn.sendall(b'echo:' + conn.recv(64))       # stands in for the far end of the tunnel
+
+    names = ('HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy')
+    keep = {k: os.environ.get(k) for k in names}
+    try:
+        for status in ('200 Connection established', '403 Forbidden'):
+            srv = socket.socket()
+            srv.bind(('127.0.0.1', 0))
+            srv.listen(1)
+            t = threading.Thread(target=serve, args=(srv, status), daemon=True)
+            t.start()
+            for k in names:
+                os.environ.pop(k, None)
+            os.environ['HTTPS_PROXY'] = f'http://user:pa%40ss@127.0.0.1:{srv.getsockname()[1]}'
+            assert D.env_proxy('www.example.test')[:2] == ('127.0.0.1', srv.getsockname()[1])
+            if status.startswith('200'):
+                s, via = D.connect('www.example.test', 5)
+                with s:
+                    s.sendall(b'ping')
+                    got = s.recv(64)
+                assert via == 'proxy' and got == b'echo:ping', (via, got)
+                assert seen['head'].startswith('CONNECT www.example.test:443 HTTP/1.1\r\n'), seen['head']
+                assert 'Proxy-Authorization: Basic ' + base64.b64encode(b'user:pa@ss').decode() in seen['head'], seen['head']
+            else:
+                try:
+                    D.connect('www.example.test', 5)
+                    raise AssertionError('a refused CONNECT must not look like a connection')
+                except OSError as e:
+                    assert '403 Forbidden' in str(e), e
+            t.join(5)
+            srv.close()
+        os.environ['HTTPS_PROXY'] = 'socks5://127.0.0.1:1080'
+        try:
+            D.env_proxy('www.example.test')
+            raise AssertionError('a socks proxy is not probed')
+        except RuntimeError as e:
+            assert 'socks5 proxy' in str(e), e
+        os.environ['NO_PROXY'] = 'www.example.test'
+        assert D.env_proxy('www.example.test') is None
+    finally:
+        for k in names:
+            os.environ.pop(k, None)
+        for k, v in keep.items():
+            if v is not None:
+                os.environ[k] = v
 
 
 def main():
