@@ -125,10 +125,19 @@ ytdlp:
   # web_embedded: answered without sign-in, up to 1080p with storyboards, from a Muse machine whose IP the default
   # clients and android_vr were refused on (doctor.py full, 2026-12-01). It cannot read a video whose owner switched
   # embedding off. On 2026-12-02, with yt-dlp 2026.11.23, it broke on that machine for every video
-  # (KeyError('INNERTUBE_CONTEXT'): YouTube sent the embed page without its configuration).
+  # (KeyError('INNERTUBE_CONTEXT')): YouTube answered the watch page with HTTP 429 and the machine's proxy closed
+  # the connection on the embed page, so the client had no page to read. The default clients got the bot check.
   # When no client here reads YouTube, doctor.py full tries others; the first that answers is remembered for the
   # machine (<state>/yt_client.json) and named in `notes`.
   fallback_clients: [web_embedded]
+  # Account cookies: Netscape files in <state>/youtube_cookies/*.txt, one account per file (<state>/cookies.txt counts
+  # as one more). Asked only after YouTube refused the machine without a login, in turn, each call with a private copy.
+  # A cookie that proves broken is renamed -error; see scripts/smflib/ytcookies.py.
+  cookies:
+    enabled: true
+    tries: 3                       # cookies asked in one call when the one before it proved broken
+    rest_s: 1800                   # after the bot check answered while a cookie was used: the IP's doing, not the account's
+    prefer_s: 1800                 # after a cookie was answered, cookies are asked first for this long
   extra_args: []                   # added to every yt-dlp call
 
 doctor:

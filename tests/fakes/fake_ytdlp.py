@@ -9,9 +9,14 @@
   $SMF_FAKE_CLIENT  the only YouTube player client that is answered ("default" = none named); others get the bot check
   a URL containing NOEMBED cannot be read by the web_embedded client (an answer about the video, not a bot check)
   $SMF_FAKE_BROKEN  a player client that dies inside the extractor, as yt-dlp 2026.11.23 did with web_embedded on a
-                Muse machine ("default" = the call that names no client, "*" = every client)
+                Muse machine ("default" = the call that names no client, "*" = every client).
+                $SMF_FAKE_BROKEN_WHY=429: it first warns that the watch page was answered with HTTP 429
   $SMF_FAKE_DL_REFUSED  a player client whose downloads get HTTP 429 while its metadata is answered ("default" as
                 above); $SMF_FAKE_DL_OK_ROUTE: a piece of the -f selector that is downloaded all the same (m3u8)
+  $SMF_FAKE_NEEDS_LOGIN  YouTube refuses every call without --cookies. With cookies the answer depends on a word in
+                the cookie file: INVALIDLOGIN (yt-dlp says the cookies are no longer valid, then is refused),
+                BOTCHECKED (refused all the same), NOFORMATS (no formats with a login), anything else: answered.
+                A cookie file it is given is rewritten, as the real yt-dlp does.
 Every call is appended to $SMF_FAKE_LOG as a JSON list of its arguments.
 """
 import json
@@ -46,12 +51,38 @@ if 'NOEMBED' in url and client == 'web_embedded':
     sys.exit(1)
 broken = os.environ.get('SMF_FAKE_BROKEN')
 if broken and broken in ('*', client or 'default') and 'youtube' in url:
+    if os.environ.get('SMF_FAKE_BROKEN_WHY') == '429':    # what yt-dlp printed before it broke, on that Muse machine
+        sys.stderr.write('WARNING: [youtube] x: Unable to download webpage: HTTP Error 429: Too Many Requests (caused by '
+                         '<HTTPError 429: Too Many Requests>)\n'
+                         "WARNING: [youtube] ('Unable to connect to proxy', RemoteDisconnected('Remote end closed "
+                         "connection without response')). Retrying (1/3)...\n")
     sys.stderr.write("ERROR: [youtube] x: An extractor error has occurred. (caused by KeyError('INNERTUBE_CONTEXT')); "
                      'please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the '
                      'appropriate issue template. Confirm you are on the latest version using  yt-dlp -U\n')
     sys.exit(1)
-if 'BLOCKED' in url or (only_client and (client or 'default') != only_client):
-    sys.stderr.write("ERROR: [youtube] x: Sign in to confirm you're not a bot. Use --cookies for authentication.\n")
+BOT = "ERROR: [youtube] x: Sign in to confirm you're not a bot. Use --cookies for authentication.\n"
+logged_in = False
+cookie_file = argv[argv.index('--cookies') + 1] if '--cookies' in argv else None
+if cookie_file:
+    with open(cookie_file, encoding='utf-8') as f:
+        jar = f.read()
+    with open(cookie_file, 'a', encoding='utf-8') as f:    # yt-dlp writes the jar back when it ends
+        f.write('# rewritten by yt-dlp\n')
+if os.environ.get('SMF_FAKE_NEEDS_LOGIN') and 'youtube' in url:
+    if not cookie_file or 'BOTCHECKED' in jar:
+        sys.stderr.write(BOT)
+        sys.exit(1)
+    if 'INVALIDLOGIN' in jar:                         # yt-dlp drops the login, goes on without it and is refused
+        sys.stderr.write('WARNING: [youtube] The provided YouTube account cookies are no longer valid. They have likely '
+                         'been rotated in the browser as a security measure.\n' + BOT)
+        sys.exit(1)
+    if 'NOFORMATS' in jar:
+        sys.stderr.write('ERROR: [youtube] x: No video formats found!; please report this issue on  '
+                         'https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template.\n')
+        sys.exit(1)
+    logged_in = True
+if 'BLOCKED' in url or (not logged_in and only_client and (client or 'default') != only_client):
+    sys.stderr.write(BOT)
     sys.exit(1)
 if '-J' in argv:
     base = os.environ['SMF_FAKE_BASE']

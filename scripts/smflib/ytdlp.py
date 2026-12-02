@@ -1,8 +1,9 @@
 """yt-dlp calls: metadata, section downloads, pacing, and what to do when YouTube blocks this machine's IP.
 
-Order of defence: pace the calls and cache per video → on a bot check / HTTP 429 stop asking YouTube for a cooldown and
-tell the caller (it moves on to other sources) → proxies from <state>/proxies.txt, when the user put some there →
-cookies from <state>/cookies.txt, same condition. Proxy addresses never appear in any output.
+Order of defence: pace the calls and cache per video → when the bot check / HTTP 429 answers, the next player client
+→ then an account cookie from <state>/youtube_cookies/ (ytcookies.py), when the user put some there → then stop
+asking YouTube for a cooldown and tell the caller (it moves on to other sources); proxies from <state>/proxies.txt
+are another route for the same steps. Proxy addresses and cookie values never appear in any output.
 
 Certificates: yt-dlp checks servers against the machine's own CA store, as curl, git and this skill's other downloads
 do. Left alone it prefers the list bundled with the `certifi` package and then ignores the machine's store, which fails
@@ -22,10 +23,12 @@ from . import ff
 from . import searx
 
 BLOCK_MARKS = ('sign in to confirm you', 'not a bot', 'http error 429', 'too many requests')
-# yt-dlp's words for "the extractor itself broke": a player client that cannot cope with what YouTube sent this
-# machine. It says nothing about the video, so another client is asked. Seen on a Muse machine with yt-dlp 2026.11.23:
-# YouTube answered that IP's embed page without the page configuration, and web_embedded died on it with
-# "An extractor error has occurred. (caused by KeyError('INNERTUBE_CONTEXT'))".
+RATE_MARKS = ('http error 429', 'too many requests')
+# yt-dlp's words for "the extractor itself broke": a player client that cannot cope with what it got. It says nothing
+# about the video, so another client is asked. Seen on a Muse machine with yt-dlp 2026.11.23: YouTube answered the
+# watch page with HTTP 429, the machine's proxy then closed the connection on the embed page, and web_embedded died
+# on the page it did not get: "An extractor error has occurred. (caused by KeyError('INNERTUBE_CONTEXT'))".
+# yt-dlp only warned about the 429, so its warnings are read too (block_line).
 CLIENT_MARKS = ('an extractor error has occurred', 'please report this issue on')
 CERT_MARKS = ('certificate_verify_failed', 'certificate verify failed')
 CA_SOURCES = ('system', 'certifi')
@@ -35,9 +38,27 @@ def is_youtube(url):
     return searx.host_in(searx.host_of(url), ('youtube.com', 'youtu.be'))
 
 
+def _said(text, warnings):
+    """yt-dlp's output line by line; its warnings only when asked for."""
+    lines = [ln.strip() for ln in (text or '').splitlines() if ln.strip()]
+    return lines if warnings else [ln for ln in lines if not ln.lower().startswith('warning')]
+
+
+def block_line(text):
+    """The line that says YouTube refuses this machine, or None: a line that is no warning and carries a bot-check
+    mark, else any line that names HTTP 429, a warning too. When the watch page is answered with 429 yt-dlp only
+    warns and goes on; what fails after it is the rate limit's doing, whatever the error then says."""
+    for ln in _said(text, False):
+        if any(m in ln.lower() for m in BLOCK_MARKS):
+            return ln
+    for ln in _said(text, True):
+        if any(m in ln.lower() for m in RATE_MARKS):
+            return ln
+    return None
+
+
 def is_block(text):
-    low = (text or '').lower()
-    return any(m in low for m in BLOCK_MARKS)
+    return block_line(text) is not None
 
 
 def is_cert_error(text):
@@ -46,14 +67,17 @@ def is_cert_error(text):
 
 
 def is_client_error(text):
-    low = (text or '').lower()
+    low = '\n'.join(_said(text, False)).lower()      # a warning may ask to "report this issue" about something else
     return any(m in low for m in CLIENT_MARKS) and not is_cert_error(text)
 
 
 def err_text(r, n=300):
-    """What went wrong, read from the start of yt-dlp's last ERROR line (the end of that line is boilerplate)."""
+    """What went wrong, read from the start of yt-dlp's last ERROR line (the end of that line is boilerplate).
+    For an answer call() counted as a refusal it is the line that says so (r['said']), which may be a warning."""
     if r.get('timed_out'):
         return 'timeout'
+    if r.get('said'):
+        return re.sub(r';?\s*please report this issue on .*$', '', str(r['said'])).strip()[:n]
     lines = [ln.strip() for ln in (r.get('err') or '').splitlines() if ln.strip()]
     errs = [ln for ln in lines if ln.startswith('ERROR')]
     text = errs[-1] if errs else (lines[-1] if lines else '')
@@ -160,17 +184,16 @@ def supports_js_runtimes():
     return v is None or v >= (2025, 11, 12)
 
 
-def cli(cfg, extra, ca=None):
+def cli(cfg, extra, ca=None, cookies=None):
     y = cfg['ytdlp']
     base = [str(x) for x in (cfg.get('tools') or {}).get('ytdlp') or []] or [sys.executable, '-m', 'yt_dlp']
-    cmd = base + ['--no-playlist', *([] if y.get('show_warnings') else ['--no-warnings']), '--no-progress',
-                  '--socket-timeout', str(y['socket_timeout_s']), '--retries', '2']
+    # warnings stay on: yt-dlp only warns when YouTube answers a page with HTTP 429, and that is the real answer
+    cmd = base + ['--no-playlist', '--no-progress', '--socket-timeout', str(y['socket_timeout_s']), '--retries', '2']
     if y.get('js_runtime') and supports_js_runtimes():
         cmd += ['--js-runtimes', str(y['js_runtime'])]
     if (ca or ca_source(cfg)) == 'system':
         cmd += ['--compat-options', 'no-certifi']
-    cookies = C.state_dir() / 'cookies.txt'
-    if cookies.exists():
+    if cookies:                                      # a private copy of one account's cookies (ytcookies.lease)
         cmd += ['--cookies', str(cookies)]
     return cmd + [str(x) for x in y.get('extra_args') or []] + list(extra)
 
@@ -178,12 +201,15 @@ def cli(cfg, extra, ca=None):
 def call(url, extra, timeout, cfg):
     """Run yt-dlp direct, then through proxies when YouTube blocks. → (run result, blocked: bool)
     On each route the bot check moves on to the next player client (client_order), and so does a client that broke
-    inside yt-dlp (client_error). The route counts as refused when no client could read YouTube and the bot check
-    answered at least one of them; clients that all broke are an error, not a block. blocked also covers a YouTube
-    certificate that neither CA list trusts: the lane must stop asking YouTube.
-    The result's 'attempts' lists every answer, e.g. ['direct web_embedded: client_error', 'direct: ok'], and
-    'errors' what each failed one said. When a route is refused the result is the bot check's answer, not the last
-    client's: that is what stopped the route. last_call() gives both lists for the most recent call."""
+    inside yt-dlp (client_error). When no client was answered, an account cookie is asked (ytcookies): the step with
+    a login comes last, unless a cookie was answered a short while ago, then it comes first. The route counts as
+    refused when nothing could read YouTube and the bot check answered at least once; clients that all broke are an
+    error, not a block. blocked also covers a YouTube certificate that neither CA list trusts: the lane must stop
+    asking YouTube.
+    The result's 'attempts' lists every answer, e.g. ['direct: bot_check', 'direct cookie 2: ok'], and 'errors' what
+    each failed one said. When a route is refused the result is the bot check's answer, not the last step's: that is
+    what stopped the route. last_call() gives both lists for the most recent call."""
+    from . import ytcookies as YC
     yt = is_youtube(url)
     t_end = time.monotonic() + float(timeout)
     pxs = proxies()[:int(cfg['ytdlp']['proxy_tries'])] if yt else []
@@ -209,14 +235,57 @@ def call(url, extra, timeout, cfg):
             return done({'rc': 1, 'out': '', 'err': why, 'timed_out': False, 'dur': 0.0}, True)
     ca = ca_source(cfg)
     clients = client_order(cfg) if yt else [None]
+    steps = [('client', c) for c in clients]
+    if yt and YC.settings(cfg).get('enabled', True) and YC.pool():
+        steps = ([('cookie', None)] + steps) if YC.preferred() else (steps + [('cookie', None)])
     no_time = {'rc': 1, 'out': '', 'err': 'no time left for yt-dlp', 'timed_out': True, 'dur': 0.0}
     last, blocked = None, False
 
-    def once(px, ca_now, client):
+    def once(px, ca_now, client, cookie=None):
         args = (['--proxy', px] if px else []) + client_args(client) + list(extra) + [url]
-        r = C.run(cli(cfg, args, ca_now), max(3.0, t_end - time.monotonic()))
+        r = C.run(cli(cfg, args, ca_now, cookie), max(3.0, t_end - time.monotonic()))
         r['err'] = C.scrub(r['err'])
         return r
+
+    def ask(px, client, cookie=None):
+        """One answer; the other CA list is tried when the first is not trusted. → (result, nothing is trusted)"""
+        nonlocal ca
+        r = once(px, ca, client, cookie)
+        if r['rc'] != 0 and is_cert_error(r['err']):
+            other = CA_SOURCES[1 - CA_SOURCES.index(ca)]
+            r2 = once(px, other, client, cookie) if ca_setting(cfg) == 'auto' and t_end - time.monotonic() > 6 else None
+            if r2 is not None and not r2['timed_out'] and not is_cert_error(r2['err']):
+                ca, r = other, r2                    # the other list is the one this network is trusted by
+                note_ca(other)
+            else:
+                return r, True
+        return r, False
+
+    def with_cookie(px, via):
+        """The step with a login → (label, result, nothing is trusted, the cookie that was used). A cookie that proves
+        broken is retired and the next one asked. The result is None when no cookie could be used; the cookie is None
+        when yt-dlp was answered after it had dropped a broken login."""
+        tried = set()
+        for _ in range(max(1, int(YC.settings(cfg)['tries']))):
+            got = YC.pick(cfg, tried) if t_end - time.monotonic() >= 6 else None
+            if not got:
+                break
+            ck, place = got
+            tried.add(str(ck))
+            label = f'{via} cookie {place}'
+            tmp = YC.lease(ck)
+            try:
+                r, tls = ask(px, None, tmp)
+            finally:
+                YC.release(tmp)
+            bad = None if tls else YC.broken(r['err'])
+            if not bad:
+                return label, r, tls, ck
+            YC.retire(ck, bad)
+            if r['rc'] == 0 and not r['timed_out']:
+                return label, r, False, None
+            failed(label, 'cookie_invalid', r)
+        return None, None, False, None
 
     for px in attempts:
         left = t_end - time.monotonic()
@@ -225,37 +294,52 @@ def call(url, extra, timeout, cfg):
         if yt:
             pace(cfg, left)
         via = 'direct' if px is None else f'proxy {pxs.index(px) + 1}'
-        refused = False                              # no client on this route could read YouTube
-        bot_checks, bot_answer = 0, None             # … how many of them the bot check answered, and its last answer
-        for n, client in enumerate(clients):
-            if n and t_end - time.monotonic() < 6:   # not every client was asked: that is no verdict on the route
+        refused = False                              # nothing on this route could read YouTube
+        bot_checks, bot_answer = 0, None             # … how often the bot check answered, and its last answer
+        for n, (kind, client) in enumerate(steps):
+            if n and t_end - time.monotonic() < 6:   # not every step was taken: that is no verdict on the route
                 last, refused = dict(no_time), False
                 trail.append(f'{via}: no time for another client')
                 break
-            label = via if client is None else f'{via} {client}'
-            r = once(px, ca, client)
-            if r['rc'] != 0 and is_cert_error(r['err']):
-                other = CA_SOURCES[1 - CA_SOURCES.index(ca)]
-                r2 = once(px, other, client) if ca_setting(cfg) == 'auto' and t_end - time.monotonic() > 6 else None
-                if r2 is not None and not r2['timed_out'] and not is_cert_error(r2['err']):
-                    ca, r = other, r2                # the other list is the one this network is trusted by
-                    note_ca(other)
-                else:
-                    failed(label, 'tls_untrusted', r)
-                    if yt:
-                        note_block(cfg, 'tls')
-                    return done(r, yt)
+            ck = None
+            if kind == 'cookie':
+                label, r, tls, ck = with_cookie(px, via)
+                if r is None:
+                    continue                         # no cookie could be used: the other steps decide
+            else:
+                label = via if client is None else f'{via} {client}'
+                r, tls = ask(px, client)
+            if tls:
+                failed(label, 'tls_untrusted', r)
+                if yt:
+                    note_block(cfg, 'tls')
+                return done(r, yt)
             last = r
             if r['rc'] == 0 and not r['timed_out']:
-                if n:
-                    note_client(client)              # asked first from now on
+                if kind == 'cookie':
+                    if ck is not None:
+                        YC.note_works(cfg)           # cookies are asked first for a while
+                else:
+                    if clients.index(client):
+                        note_client(client)          # asked first from now on
+                    if steps[0][0] == 'cookie':
+                        YC.forget()                  # a call without a login is answered again
                 trail.append(f'{label}: ok')
                 return done(r, False)
             if yt and is_block(r['err']):
+                r['said'] = block_line(r['err'])     # the refusal itself, not an error that only followed from it
                 failed(label, 'bot_check', r)
+                if ck is not None:
+                    YC.rest(ck, cfg)                 # the IP's doing, not the account's: no other account is spent
                 refused, bot_checks, bot_answer = True, bot_checks + 1, r
                 continue
-            if yt and len(clients) > 1 and not r['timed_out'] and is_client_error(r['err']):
+            if kind == 'cookie':
+                YC.forget()                          # a login did not help: the clients come first again
+            if kind == 'cookie' and not r['timed_out'] and YC.no_formats(r['err']):
+                failed(label, 'no_formats', r)       # with a login YouTube offered nothing this machine can take
+                refused = True
+                continue
+            if yt and len(steps) > 1 and not r['timed_out'] and is_client_error(r['err']):
                 failed(label, 'client_error', r)     # this client broke: it says nothing about the video
                 refused = True
                 continue

@@ -3,6 +3,7 @@ __pycache__/
 .write-lock
 # machine-specific files never belong in the repository
 cookies.txt
+youtube_cookies/
 proxies.txt
 serpapi_key.txt
 *_api_key.txt

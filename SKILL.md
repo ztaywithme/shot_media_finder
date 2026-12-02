@@ -147,6 +147,6 @@ In `--obs` write what is actually visible: subjects, readable text, brands and m
 ## Where things are
 
 - This folder: `SKILL.md`, `skill.yaml`, `config/` (engine groups, blocklist, thresholds and time limits), `scripts/`, `install/`, `tests/`.
-- State: `~/workspace/shotfinder-state/` (shot states, caches, `installed_commit`, optional `proxies.txt`, `cookies.txt`, `serpapi_key.txt`, `config.local.yml`). Never print the content of these files.
+- State: `~/workspace/shotfinder-state/` (shot states, caches, `installed_commit`, optional `proxies.txt`, `youtube_cookies/`, `serpapi_key.txt`, `config.local.yml`). Never print the content of these files, and never rename or delete a cookie file yourself: the scripts put a broken one aside as `<name>-error`.
 - Results: `~/workspace/shotfinder-out/<shot_id>/result.json` and the media file.
 - SearXNG: `~/workspace/searxng-test/`, served at `http://127.0.0.1:8888`.

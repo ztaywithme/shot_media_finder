@@ -104,8 +104,9 @@ def preflight(cfg):
     checks['youtube_cooldown_s'] = round(left) if left > 0 else 0
     if left > 0:
         checks['youtube_cooldown_why'] = block.get('why') or 'ip'
-    from smflib import serpapi
+    from smflib import serpapi, ytcookies
     checks['youtube_backup'] = serpapi.state_word(cfg)       # the stand-in for the `youtube` engine; files only
+    checks['youtube_cookies'] = ytcookies.state_word(cfg)    # account cookies in <state>/youtube_cookies/; counts only
     return checks, problems
 
 
@@ -369,7 +370,7 @@ def clear_dir(folder):
 
 
 def youtube_probe(cfg):
-    from smflib import ff, storyboard as SB, ytdlp as Y
+    from smflib import ff, storyboard as SB, ytcookies, ytdlp as Y
     url = cfg['doctor']['test_video_url']
     out, timing = {'url': url}, {}
     tmp = C.cache_dir('doctor')
@@ -381,11 +382,11 @@ def youtube_probe(cfg):
     timing['video_meta'] = round(time.monotonic() - t0, 1)
     out.update(ca_certs=Y.ca_source(cfg), client=Y.client_now() or 'default',
                fallback_clients=[str(c) for c in cfg['ytdlp'].get('fallback_clients') or []],
-               cookies=(C.state_dir() / 'cookies.txt').exists(), proxies=len(Y.proxies()),
+               cookies=ytcookies.summary(cfg), proxies=len(Y.proxies()),
                attempts=r.get('attempts') or [])
     failed = r['rc'] != 0 or r['timed_out']
     if failed:
-        out.update(metadata=False, blocked=blocked, detail=Y.err_text(r, 500))
+        out.update(metadata=False, blocked=blocked, detail=Y.err_text(r, 500), errors=r.get('errors') or None)
         broke = any(str(a).endswith('client_error') for a in out['attempts'])
         if (blocked or broke) and not out['detail'].startswith('tls_untrusted'):
             # no configured client reads YouTube here (refused by the bot check, or broken inside yt-dlp): is another
@@ -486,17 +487,24 @@ def download_routes(cfg, url, a, b, height):
     ways = [('section, https formats', ['-f', pick('http'), *cut]),
             ('section, hls formats', ['-f', pick('m3u8'), *cut]),
             ('whole file, smallest, yt-dlp downloader', ['-f', 'wv*[protocol^=http]/wv*'])]
+    from smflib import ytcookies
     rows = []
     for n, (name, args) in enumerate(ways):
         stem = tmp / f'debug_route{n}'
         Y.pace(cfg, 60)
+        # as the machine asks now: with an account cookie while cookies come first, else the client it remembers
+        got_ck = ytcookies.pick(cfg) if ytcookies.preferred() else None
+        lease = ytcookies.lease(got_ck[0]) if got_ck else None
         t0 = time.monotonic()
-        r = C.run(Y.cli(cfg, [*Y.client_args(Y.client_now()), *args, '--merge-output-format', 'mp4', '--no-simulate',
-                              '--print', '%(format_id)s | %(protocol)s | %(vcodec)s | %(width)sx%(height)s',
-                              '-o', str(stem) + '.%(ext)s', url]), 80)
+        try:
+            r = C.run(Y.cli(cfg, [*([] if lease else Y.client_args(Y.client_now())), *args, '--merge-output-format', 'mp4',
+                                  '--no-simulate', '--print', '%(format_id)s | %(protocol)s | %(vcodec)s | %(width)sx%(height)s',
+                                  '-o', str(stem) + '.%(ext)s', url], cookies=lease), 80)
+        finally:
+            ytcookies.release(lease)
         got = next((p for p in sorted(tmp.glob(stem.name + '.*')) if p.stat().st_size > 1000), None)
         row = {'way': name, 'ok': bool(got), 'seconds': round(time.monotonic() - t0, 1),
-               'format': ((r['out'] or '').strip().splitlines() or [None])[-1]}
+               'format': ((r['out'] or '').strip().splitlines() or [None])[-1], 'with_cookie': bool(lease) or None}
         if got:
             row['bytes'] = got.stat().st_size
         else:
@@ -517,7 +525,6 @@ def video_debug(cfg, url, a, b):
     import copy
     from smflib import ff, ytdlp as Y
     cfg = copy.deepcopy(cfg)
-    cfg['ytdlp']['show_warnings'] = True
     v = cfg['video']
     tmp = C.cache_dir('doctor')
     for p in tmp.glob('debug_*'):
@@ -530,6 +537,12 @@ def video_debug(cfg, url, a, b):
                warnings=[ln.strip()[:260] for ln in (r['err'] or '').splitlines() if ln.strip().startswith('WARNING')][:12])
     if r['rc'] != 0 or r['timed_out']:
         out.update(ok=False, blocked=blocked, detail=Y.err_text(r, 500))
+        if blocked:
+            cooldown.unlink(missing_ok=True)
+            out['problem'] = ('YouTube refuses this machine right now (`errors`: what each client was told), so no '
+                              'format could be listed and no download tried. That is YouTube\'s answer to this IP, not '
+                              'a fault of this video. Run this again later; when it stays, the machine needs '
+                              'account cookies in <state>/youtube_cookies/ or a proxy for yt-dlp')
         return out
     j = json.loads(r['out'])
     info = tmp / 'debug_info.json'
@@ -583,7 +596,8 @@ def broken_clients(attempts):
             continue
         words = label.split()
         rest = words[2:] if words[:1] == ['proxy'] else words[1:]
-        out.add(rest[0] if rest else 'default')
+        if rest[:1] != ['cookie']:                   # "direct cookie 2" names an account's cookie, not a client
+            out.add(rest[0] if rest else 'default')
     return sorted(out)
 
 
@@ -597,6 +611,7 @@ def youtube_problem(y):
         broke = [a for a in y.get('attempts') or [] if str(a).endswith('client_error')]
         if y.get('blocked'):
             return ('YouTube refuses this IP (bot check / HTTP 429); yt-dlp cannot read YouTube from here right now'
+                    + (f'. It said: {detail[:150]}' if detail else '')
                     + ('. A player client also broke inside yt-dlp instead of answering (youtube.attempts)' if broke else ''))
         if broke:
             return ('every YouTube player client asked broke inside yt-dlp on what YouTube sends this machine (an '
@@ -712,7 +727,7 @@ def main():
                                  'ytdlp.fallback_clients and run doctor.py full again')
                 elif report['youtube'].get('other_clients'):
                     notes.append('no other YouTube player client is answered without sign-in from this IP: the video '
-                                 'lane needs <state>/cookies.txt or <state>/proxies.txt here')
+                                 'lane needs account cookies in <state>/youtube_cookies/ or <state>/proxies.txt here')
                 if report['youtube'].get('metadata') and report['youtube']['client'] != 'default':
                     notes.append(f"YouTube refuses yt-dlp's default clients from this IP; the client "
                                  f"\"{report['youtube']['client']}\" is answered and is used here")

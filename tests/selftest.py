@@ -1752,6 +1752,219 @@ def test_download_refused_while_metadata_is_answered():
         block.unlink(missing_ok=True)
 
 
+def test_rate_limit_named_only_by_a_warning():
+    """When YouTube answers a page with HTTP 429, yt-dlp only warns and goes on; what breaks after it is the rate
+    limit's doing. The warning is read, the attempt counts as a refusal and the report quotes the 429, not the crash
+    that followed. A warning about a bot check next to an error about the video is no refusal.
+    (A Muse machine, 2026-12-02: `bot_check` stood next to KeyError('INNERTUBE_CONTEXT') in the report.)"""
+    import copy
+    import doctor as D
+    from smflib import ytdlp as Y
+    warn = 'WARNING: [youtube] x: Unable to download webpage: HTTP Error 429: Too Many Requests (caused by <HTTPError 429: Too Many Requests>)'
+    crash = ("ERROR: [youtube] x: An extractor error has occurred. (caused by KeyError('INNERTUBE_CONTEXT')); please report "
+             'this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template.')
+    both = warn + "\nWARNING: [youtube] ('Unable to connect to proxy', RemoteDisconnected('x')). Retrying (1/3)...\n" + crash
+    assert Y.is_block(both) and Y.block_line(both) == warn
+    assert Y.is_client_error(crash) and not Y.is_block(crash)
+    private = "WARNING: [youtube] x: Sign in to confirm you're not a bot.\nERROR: [youtube] x: Private video. Sign in if you've been granted access"
+    assert not Y.is_block(private) and not Y.is_client_error(private), 'a warning about the bot check is no answer'
+    nsig = 'WARNING: [youtube] x: nsig extraction failed; please report this issue on  https://github.com/…\nERROR: [youtube] x: Video unavailable'
+    assert not Y.is_client_error(nsig) and not Y.is_block(nsig)
+    assert Y.is_block('[https @ 0x55] HTTP error 429 Too Many Requests'), 'ffmpeg says it in its own words'
+    assert Y.err_text({'err': both, 'said': warn}) == warn and Y.err_text({'err': both}).startswith('ERROR: [youtube] x: An extractor error')
+
+    cfg = copy.deepcopy(C.config())
+    cfg['tools']['ytdlp'] = [sys.executable, str(ROOT / 'tests' / 'fakes' / 'fake_ytdlp.py')]
+    cfg['ytdlp'].update(pace_s=0, ca_certs='system', fallback_clients=['web_embedded'])
+    assert '--no-warnings' not in Y.cli(cfg, []), 'yt-dlp is always heard out'
+    url, meta = 'https://www.youtube.com/watch?v=GOODVIDEO01', ['-J', '--skip-download']
+    remembered, block = C.state_dir() / 'yt_client.json', C.state_dir() / 'yt_block.json'
+    names = ('SMF_FAKE_CLIENT', 'SMF_FAKE_BROKEN', 'SMF_FAKE_BROKEN_WHY', 'SMF_FAKE_DL_REFUSED', 'SMF_FAKE_BASE', 'SMF_FAKE_LOG')
+    keep = {k: os.environ.get(k) for k in names}
+    for k in names:
+        os.environ.pop(k, None)
+    os.environ.update(SMF_FAKE_BASE='http://127.0.0.1:9', SMF_FAKE_CLIENT='nobody', SMF_FAKE_BROKEN='web_embedded',
+                      SMF_FAKE_BROKEN_WHY='429')
+    try:
+        remembered.unlink(missing_ok=True)
+        block.unlink(missing_ok=True)
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] != 0 and blocked and r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check'], r['attempts']
+        said = [e['said'] for e in r['errors']]
+        assert said[0].startswith("ERROR: [youtube] x: Sign in to confirm you're not a bot") and said[1] == warn, said
+        assert Y.err_text(r) == warn and Y.block_why() == 'ip'
+
+        Y.note_client('web_embedded')                        # asked first and alone refused: the next client is still asked
+        block.unlink()
+        os.environ.pop('SMF_FAKE_CLIENT')
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] == 0 and r['attempts'] == ['direct web_embedded: bot_check', 'direct: ok'] and Y.client_now() is None, r['attempts']
+
+        os.environ['SMF_FAKE_CLIENT'] = 'nobody'             # doctor.py video on the refused machine says so in words
+        rep = D.video_debug(cfg, url, 5.0, 10.0)
+        assert rep['blocked'] and not rep['ok'] and 'refuses this machine' in rep['problem'] and rep['detail'] == warn, rep
+        assert rep['warnings'][0] == warn and not block.exists()
+        why = D.youtube_problem({'metadata': False, 'blocked': True, 'detail': warn, 'attempts': rep['attempts']})
+        assert 'refuses this IP' in why and 'HTTP Error 429' in why, why
+    finally:
+        for k, v in keep.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        remembered.unlink(missing_ok=True)
+        block.unlink(missing_ok=True)
+
+
+def test_account_cookies_in_turn():
+    """Account cookies from <state>/youtube_cookies/ are asked only after YouTube refused the machine without a login,
+    in turn, each as a private copy. A cookie that proves broken is renamed -error and the next one asked; the bot
+    check while a cookie is used rests that cookie and spends no other account. Outputs name a cookie by its place."""
+    try:
+        from PIL import Image  # noqa: F401
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    import copy
+    import shutil as sh
+    import doctor as D
+    from smflib import ytcookies as YC, ytdlp as Y
+    fakes = ROOT / 'tests' / 'fakes'
+    glob = C.config()
+    keep_tools = {k: list(glob['tools'][k]) for k in ('ffmpeg', 'ffprobe')}
+    glob['tools'].update(ffmpeg=[sys.executable, str(fakes / 'fake_ff.py'), 'ffmpeg'],
+                         ffprobe=[sys.executable, str(fakes / 'fake_ff.py'), 'ffprobe'])
+    cfg = copy.deepcopy(glob)
+    cfg['tools']['ytdlp'] = [sys.executable, str(fakes / 'fake_ytdlp.py')]
+    cfg['ytdlp'].update(pace_s=0, ca_certs='system', fallback_clients=['web_embedded'])
+    url, meta = 'https://www.youtube.com/watch?v=GOODVIDEO01', ['-J', '--skip-download']
+    st = C.state_dir()
+    pool, log = st / 'youtube_cookies', TMP / 'fake_cookie.log'
+    state_files = [st / n for n in ('yt_client.json', 'yt_block.json', 'yt_cookies.json', 'cookies.txt', 'cookies.txt-error')]
+    names = ('SMF_FAKE_CLIENT', 'SMF_FAKE_BROKEN', 'SMF_FAKE_NEEDS_LOGIN', 'SMF_FAKE_DL_REFUSED', 'SMF_FAKE_BASE', 'SMF_FAKE_LOG')
+    keep = {k: os.environ.get(k) for k in names}
+    for k in names:
+        os.environ.pop(k, None)
+    os.environ.update(SMF_FAKE_BASE='http://127.0.0.1:9', SMF_FAKE_LOG=str(log))
+    secret = 'AFmmF2swRQSECRETVALUE'
+    in_300_days = int(time.time() + 86400 * 300)
+
+    def jar(word='', exp=None):
+        exp = int(exp or in_300_days)
+        return ('# Netscape HTTP Cookie File\n'
+                f'.youtube.com\tTRUE\t/\tTRUE\t{exp}\tLOGIN_INFO\t{secret}{word}\n'
+                f'#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t{exp}\t__Secure-3PAPISID\tabc/def\n'
+                f'.google.com\tTRUE\t/\tTRUE\t{exp}\tNID\t511=xyz\n')
+
+    def calls():
+        return [json.loads(ln) for ln in log.read_text(encoding='utf-8').splitlines()] if log.exists() else []
+
+    def with_cookies():
+        return [c for c in calls() if '--cookies' in c]
+
+    try:
+        for f in state_files:
+            f.unlink(missing_ok=True)
+        sh.rmtree(pool, ignore_errors=True)
+        pool.mkdir()
+        (pool / 'a.txt').write_text(jar(), encoding='utf-8')
+        (pool / 'b.txt').write_text(jar(), encoding='utf-8')
+        (pool / 'b.txt:Zone.Identifier.txt').write_text('x', encoding='utf-8') if os.name != 'nt' else None
+        assert YC.login_problem(pool / 'a.txt') is None
+        (TMP / 'ck_bad.txt').write_text('hello there', encoding='utf-8')
+        assert YC.login_problem(TMP / 'ck_bad.txt') == 'not a Netscape cookie file'
+        (TMP / 'ck_bad.txt').write_text(jar().replace('LOGIN_INFO', 'PREF'), encoding='utf-8')
+        assert YC.login_problem(TMP / 'ck_bad.txt').startswith('no YouTube login')
+        (TMP / 'ck_bad.txt').write_text(jar(exp=time.time() - 60), encoding='utf-8')
+        assert YC.login_problem(TMP / 'ck_bad.txt') == 'LOGIN_INFO expired'
+        assert YC.state_word(cfg) == '2 usable' and D.broken_clients(['direct cookie 2: client_error', 'direct tv: client_error']) == ['tv']
+
+        # a machine YouTube answers: no call carries a login
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['attempts'] == ['direct: ok'] and not with_cookies(), r['attempts']
+
+        # refused without a login: every client first, then the first cookie. It is a private copy: the file stays as it was
+        os.environ['SMF_FAKE_NEEDS_LOGIN'] = '1'
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] == 0 and not blocked, r
+        assert r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 1: ok'], r['attempts']
+        last = with_cookies()[-1]
+        assert not any('player_client' in a for a in last), 'with a login yt-dlp chooses its own clients'
+        assert pathlib.Path(last[last.index('--cookies') + 1]).parent.name == 'yt_cookies_tmp' and not list(C.cache_dir('yt_cookies_tmp').glob('*'))
+        assert (pool / 'a.txt').read_text(encoding='utf-8') == jar() and not (st / 'yt_block.json').exists()
+        assert YC.preferred() and Y.client_now() is None
+
+        # cookies are asked first for a while, in turn
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['attempts'] == ['direct cookie 2: ok'], r['attempts']
+
+        # yt-dlp says a cookie is no longer valid: the file is renamed -error, the reason logged, the next cookie asked
+        (pool / 'a.txt').write_text(jar('INVALIDLOGIN'), encoding='utf-8')
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] == 0 and r['attempts'] == ['direct cookie 1: cookie_invalid', 'direct cookie 1: ok'], r['attempts']
+        assert not (pool / 'a.txt').exists() and (pool / 'a.txt-error').exists()
+        logged = (pool / '_errors.log').read_text(encoding='utf-8')
+        assert 'a.txt\tthe account cookies are no longer valid' in logged and secret not in logged, logged
+        assert secret not in json.dumps(r['errors']) and 'a.txt' not in json.dumps([r['attempts'], r['errors']])
+
+        # the bot check while a cookie is used: the IP's doing. The cookie rests, it is not renamed, and that is a block
+        (pool / 'b.txt').write_text(jar('BOTCHECKED'), encoding='utf-8')
+        (pool / 'c.txt').write_text(jar(), encoding='utf-8')        # another account: not spent on this call
+        before = len(with_cookies())
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert blocked and r['attempts'] == ['direct cookie 1: bot_check', 'direct: bot_check', 'direct web_embedded: bot_check'], r['attempts']
+        assert len(with_cookies()) == before + 1 and (pool / 'b.txt').exists() and not YC.preferred()
+        assert YC.summary(cfg) == {'enabled': True, 'files': 2, 'usable': 1, 'resting': 1, 'retired': 1, 'asked_first': False}
+        assert YC.state_word(cfg) == '1 usable, 1 resting, 1 retired'
+
+        # after the cooldown the clients come first again, then the cookie that does not rest
+        (st / 'yt_block.json').unlink()
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] == 0 and r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 2: ok'], r['attempts']
+
+        # a file that is no cookie file is put aside before yt-dlp ever sees it
+        (pool / 'c.txt').write_text('not a cookie file', encoding='utf-8')
+        before = len(with_cookies())
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert blocked and (pool / 'c.txt-error').exists() and len(with_cookies()) == before, r['attempts']
+        assert r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check'], r['attempts']
+        (st / 'yt_block.json').unlink()
+
+        # with a login YouTube offers nothing this machine can take: not the cookie's fault, the file stays.
+        # (cookies were still asked first here; after this they are not)
+        (pool / 'd.txt').write_text(jar('NOFORMATS'), encoding='utf-8')
+        assert YC.preferred()
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert blocked and (pool / 'd.txt').exists() and not YC.preferred(), r['attempts']
+        assert r['attempts'] == ['direct cookie 2: no_formats', 'direct: bot_check', 'direct web_embedded: bot_check'], r['attempts']
+        assert Y.err_text(r).startswith("ERROR: [youtube] x: Sign in to confirm you're not a bot"), 'the refusal is what is reported'
+        (st / 'yt_block.json').unlink()
+
+        # an answer about the video ends the asking before any cookie is touched
+        os.environ.pop('SMF_FAKE_NEEDS_LOGIN')
+        Y.note_client('web_embedded')
+        before = len(with_cookies())
+        r, blocked = Y.call('https://www.youtube.com/watch?v=NOEMBED0001', meta, 30, cfg)
+        assert r['attempts'] == ['direct web_embedded: error'] and len(with_cookies()) == before, r['attempts']
+        (st / 'yt_client.json').unlink()
+
+        # the single <state>/cookies.txt of older installs is one more cookie; doctor counts and never names
+        sh.rmtree(pool)
+        (st / 'yt_cookies.json').unlink(missing_ok=True)
+        (st / 'cookies.txt').write_text(jar(), encoding='utf-8')
+        os.environ['SMF_FAKE_NEEDS_LOGIN'] = '1'
+        y, _timing = D.youtube_probe(cfg)
+        assert y['metadata'] and y['attempts'][-1] == 'direct cookie 1: ok' and y['section'], y
+        assert y['cookies'] == {'enabled': True, 'files': 1, 'usable': 1, 'resting': 0, 'retired': 0, 'asked_first': True}, y['cookies']
+        cfg['ytdlp']['cookies'] = {'enabled': False}                # switched off: as if there were none
+        (st / 'yt_cookies.json').unlink()
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert blocked and r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check'] and YC.state_word(cfg) == 'off'
+    finally:
+        glob['tools'].update(keep_tools)
+        for k, v in keep.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        sh.rmtree(pool, ignore_errors=True)
+        for f in state_files:
+            f.unlink(missing_ok=True)
+
+
 def test_doctor_reading():
     """The parts of doctor.py that turn answers into a verdict."""
     import doctor as D

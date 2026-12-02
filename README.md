@@ -142,7 +142,7 @@ Các file sau nằm trong `~/workspace/shotfinder-state/`, không bao giờ nằ
 |---|---|
 | `config.local.yml` | Ghi đè bất kỳ khóa nào của `config/*.yml`, ví dụ giới hạn thời gian, đường dẫn ffmpeg, hoặc `ytdlp.ca_certs` (`system` / `certifi`) khi muốn ép yt-dlp dùng một kho chứng chỉ |
 | `proxies.txt` | Mỗi dòng một proxy (`socks5://user:pass@host:port`). Chỉ dùng cho yt-dlp khi YouTube chặn |
-| `cookies.txt` | Cookie YouTube dạng Netscape. Nên dùng tài khoản phụ |
+| `youtube_cookies/*.txt` | Cookie YouTube dạng Netscape, mỗi tài khoản một file, dùng luân phiên khi YouTube từ chối máy (xem mục bên dưới). File `cookies.txt` đơn lẻ của bản cũ vẫn được tính là một cookie |
 | `serpapi_key.txt` | Một dòng: key của serpapi.com. Dùng làm dự phòng khi engine `youtube` của SearXNG không cho kết quả (xem mục bên dưới) |
 
 ## Khi YouTube chặn IP của máy
@@ -151,17 +151,23 @@ YouTube có thể đòi đăng nhập để xác nhận không phải bot ("Sign
 
 1. Hỏi bằng các player client mặc định của yt-dlp.
 2. Nếu bị bot check, hỏi lại bằng từng client trong `ytdlp.fallback_clients` (hiện là `web_embedded`). Client nào được trả lời thì máy đó nhớ và hỏi nó trước ở các lần sau.
-3. Nếu mọi client đều bị từ chối, YouTube được coi là bị chặn trong 5 phút; shot chuyển sang nguồn video khác rồi sang nhánh ảnh.
+3. Nếu không client nào được trả lời và máy có cookie tài khoản, hỏi lại bằng một cookie (xem "Cookie tài khoản" bên dưới).
+4. Nếu vẫn bị từ chối, YouTube được coi là bị chặn trong 5 phút; shot chuyển sang nguồn video khác rồi sang nhánh ảnh.
 
 Client `web_embedded` không đọc được video mà chủ kênh tắt quyền nhúng. Video đó bị loại như một ứng viên lỗi, không tính là YouTube chặn.
 
 Một client cũng có thể bị sập ngay trong yt-dlp ("An extractor error has occurred"). Lỗi đó không nói gì về video, nên skill hỏi tiếp client kế tiếp, như sau một lần bot check. Nếu client kế tiếp trả lời thì máy nhớ client đó. Nếu các client còn lại bị bot check thì coi là YouTube chặn. Nếu mọi client đều sập thì đó là lỗi của yt-dlp, không tính là chặn và không có thời gian chờ.
 
-Trường hợp này xảy ra trên Muse ngày 02/12/2026 với yt-dlp 2026.11.23 (bản mới nhất lúc đó): YouTube trả cho IP của máy ảo một trang nhúng không có phần cấu hình, và `web_embedded` sập với `KeyError('INNERTUBE_CONTEXT')` ở mọi video. Vì `web_embedded` là client máy đó đang nhớ, bản skill trước dừng ngay ở lỗi này và không hỏi client nào khác, nên nhánh video hỏng hoàn toàn.
+Trường hợp này xảy ra trên Muse ngày 02/12/2026 với yt-dlp 2026.11.23 (bản mới nhất lúc đó): `web_embedded` sập với `KeyError('INNERTUBE_CONTEXT')` ở mọi video. Cảnh báo của yt-dlp cho thấy nguyên nhân: YouTube trả HTTP 429 (quá nhiều yêu cầu) cho trang xem video, rồi proxy của máy ảo ngắt kết nối khi tải trang nhúng, nên client không có trang nào để đọc và sập. Cùng lúc đó các client mặc định bị bot check, có lần được trả lời rồi bị từ chối ở lần hỏi kế tiếp. Tức là YouTube đang giới hạn IP của máy ảo; đây không phải lỗi của một client.
+
+yt-dlp chỉ cảnh báo về HTTP 429 chứ không báo lỗi, nên skill nay luôn đọc cả cảnh báo: một lần hỏi có cảnh báo 429 mà hỏng thì tính là bị từ chối, và báo cáo trích dòng 429 thay cho lỗi sập đi sau nó. Cảnh báo về bot check đứng cạnh một lỗi về chính video (ví dụ video riêng tư) thì không tính là bị từ chối.
+
+Khi YouTube giới hạn IP như vậy, skill không sửa được gì: nó coi YouTube là bị chặn, chuyển sang nguồn video khác rồi sang nhánh ảnh. Muốn dùng lại YouTube từ máy đó thì chờ giới hạn hết, hoặc đặt cookie tài khoản hay proxy như ở cuối mục này.
 
 Mục `youtube` của báo cáo `doctor.py full` cho biết:
 
-- `attempts`: từng lần hỏi và kết quả, ví dụ `direct web_embedded: client_error`, `direct: bot_check`, `direct tv_simply: ok`.
+- `attempts`: từng lần hỏi và kết quả, ví dụ `direct web_embedded: client_error`, `direct: bot_check`, `direct cookie 2: ok`. Cookie được gọi theo số thứ tự trong bộ, không bao giờ theo tên file.
+- `cookies`: số cookie đang có (`files`), dùng được (`usable`), đang nghỉ (`resting`), đã bị loại (`retired`), và cookie có đang được hỏi trước không (`asked_first`).
 - `client`: client máy này đang dùng.
 - `other_clients`: chỉ có khi không client đã cấu hình nào đọc được YouTube (bị từ chối hoặc bị sập). Doctor thử thêm tối đa 5 client khác và dừng ở client đầu tiên trả lời.
 - `learned_client`: client doctor vừa tìm được. Máy nhớ nó trong `yt_client.json` và dùng ngay từ đó, không cần sửa cấu hình. Muốn giữ nó sau khi thư mục state bị xóa thì thêm tên vào `ytdlp.fallback_clients` trong `config.local.yml`.
@@ -171,10 +177,28 @@ Khi một tuyến bị tính là chặn, lỗi được báo là câu trả lờ
 
 Khi siêu dữ liệu đọc được mà không tải được gì, chạy `doctor.py video --url URL`. Ngoài danh sách định dạng và lần tải thử ở từng độ phân giải, mục `routes` thử riêng từng cách tải bằng client máy đang dùng: cắt đoạn từ định dạng HTTPS, cắt đoạn từ định dạng HLS, và tải cả file nhỏ nhất bằng bộ tải của yt-dlp. Mỗi dòng cho biết có ra file không, mất bao lâu, yt-dlp chọn định dạng nào, và nguyên văn lỗi. Lệnh này bỏ qua và xóa thời gian chờ của YouTube.
 
-Nếu không client nào qua, máy đó cần một trong hai file ở bảng trên:
+### Cookie tài khoản
 
-- `cookies.txt` của một tài khoản YouTube. Dùng tài khoản phụ: tài khoản có thể bị khóa, và ai quản lý máy ảo cũng đọc được file này.
-- `proxies.txt` với proxy ngoài. Trên máy chỉ ra mạng được qua proxy riêng của nó (biến `HTTPS_PROXY`), proxy ngoài có thể không kết nối được; chạy lại `doctor.py full` để biết.
+Đặt mỗi tài khoản một file cookie dạng Netscape vào `~/workspace/shotfinder-state/youtube_cookies/`, tên file kết thúc bằng `.txt`. Cách dùng theo đúng các quy tắc của crew_v2 (`scripts/visual_stock/yt_cookies.py`), khác một điểm: crew_v2 dùng cookie cho mọi lệnh, còn skill chỉ dùng sau khi bị từ chối.
+
+- **Khi nào dùng:** chỉ khi không client nào được trả lời mà không cần đăng nhập. Sau một lần hỏi bằng cookie thành công, cookie được hỏi trước trong 30 phút (`ytdlp.cookies.prefer_s`), rồi skill thử lại đường không đăng nhập.
+- **Luân phiên:** mỗi lệnh lấy cookie kế tiếp. yt-dlp nhận một bản sao riêng và xóa nó khi xong; file bạn đặt vào không bị ghi đè.
+- **Cookie hỏng:** file không đúng định dạng, không có đăng nhập YouTube, đã hết hạn, hoặc yt-dlp báo cookie hết hiệu lực hay tài khoản bị khóa. File được đổi tên thêm `-error`, lý do ghi vào `youtube_cookies/_errors.log`, và lệnh đó hỏi tiếp cookie kế (tối đa 3). Thay file mới vào là skill tự nhận.
+- **Bị bot check khi đang dùng cookie:** đó là do IP, không phải do tài khoản. Cookie nghỉ 30 phút (`ytdlp.cookies.rest_s`), không bị đổi tên, và lệnh đó không thử tài khoản khác.
+- **Có đăng nhập mà không có định dạng nào:** không tính là lỗi của cookie; cookie không được hỏi trước nữa.
+- Giá trị cookie không bao giờ được ghi ra log hay báo cáo. Tắt hẳn: `ytdlp.cookies.enabled: false` trong `config.local.yml`.
+
+Lưu ý khi tạo cookie:
+
+- Dùng tài khoản phụ, và dùng tài khoản riêng cho máy này. Một tài khoản dùng từ hai mạng dễ bị YouTube vô hiệu cookie, và đăng nhập tự động từ IP của trung tâm dữ liệu có thể làm tài khoản bị khóa.
+- Xuất cookie từ một cửa sổ ẩn danh rồi đóng cửa sổ đó mà không đăng xuất. Nếu tiếp tục dùng phiên đó trong trình duyệt, YouTube sẽ đổi cookie và file đã xuất mất hiệu lực.
+- Ai quản lý máy ảo cũng đọc được các file này.
+
+Chưa kiểm chứng trên Muse: chưa biết cookie có vượt được việc YouTube từ chối IP của máy ảo hay không. `doctor.py full` sẽ cho biết qua `attempts`.
+
+### Proxy
+
+`proxies.txt` với proxy ngoài, mỗi dòng một proxy. Trên máy chỉ ra mạng được qua proxy riêng của nó (biến `HTTPS_PROXY`), proxy ngoài có thể không kết nối được; chạy lại `doctor.py full` để biết.
 
 ## Dự phòng cho engine `youtube`: SerpApi
 
@@ -217,9 +241,10 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 39 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 41 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
+- Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.
 - Đọc metadata thật của một video YouTube qua code của skill, và chọn đúng storyboard 320×180, 5 giây mỗi ô.
 - Mở shot từ file `vs_sequence_plan.json` thật (201 shot).
 - Phần chẩn đoán TLS của `doctor.py` (trực tiếp và qua một proxy CONNECT dựng tạm), và yt-dlp thật đọc metadata bằng kho chứng chỉ của máy.
