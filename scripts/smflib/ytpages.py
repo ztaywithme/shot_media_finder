@@ -23,14 +23,20 @@ No login. One request per form, nothing but the page is asked, each with yt-dlp'
   plain_headers_again   the plain form once more: answers that change while asking say nothing about a header
   as_ytdlp_again        the first form once more
 
-The other forms are asked only when the first one fails (--all: always). An address on this machine is never asked
-through a proxy. Prints one JSON object on its last line; no part of a proxy address or a cookie is in it.
+The other forms are asked only when the first one fails (--all: always, as doctor.py does). When all were asked,
+first_hop follows: the same request with yt-dlp's headers, then with the plain ones, sent with plain urllib and no
+redirect followed. It shows the first answer itself (a 302 to a "sorry" page, say), which yt-dlp never reports.
+
+An address on this machine is never asked through a proxy. Prints one JSON object on its last line; no part of a
+proxy address or a cookie is in it.
 """
 import argparse
 import json
 import sys
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 
 ADDED = {'bpctr': '9999999999', 'has_verified': '1'}       # what yt-dlp adds to the watch address
 NAMES = {'sec_fetch_mode': 'Sec-Fetch-Mode', 'accept_language': 'Accept-Language', 'accept': 'Accept',
@@ -122,6 +128,35 @@ def ask(ydl, url, query=None):
     return row
 
 
+class _Stay(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):             # a redirect is not followed: it is the answer
+        return None
+
+
+def first_hop(url, heads, timeout):
+    """The watch page request with these headers, yt-dlp's address parameters and its two cookies, through plain
+    urllib, no redirect followed → {'answered', 'status', 'to': host and path a redirect names, 'ms'}"""
+    full = url + ('&' if '?' in url else '?') + urllib.parse.urlencode(ADDED)
+    req = urllib.request.Request(full, headers={**named(heads), 'Cookie': 'PREF=hl=en&tz=UTC; SOCS=CAI'})
+    local = urllib.parse.urlsplit(url).hostname in ('127.0.0.1', 'localhost', '::1')
+    opener = urllib.request.build_opener(_Stay, *([urllib.request.ProxyHandler({})] if local else []))
+    t0 = time.monotonic()
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            row = {'answered': True, 'status': resp.status}
+    except urllib.error.HTTPError as e:
+        row = {'answered': True, 'status': e.code}
+        to = e.headers.get('Location') if e.headers else None
+        if to:
+            there = urllib.parse.urlsplit(urllib.parse.urljoin(full, to))
+            row['to'] = (there.hostname or '') + there.path
+        e.close()
+    except Exception as e:  # noqa: BLE001
+        row = {'answered': False, 'error': f'{type(e).__name__}: {e}'[:220]}
+    row['ms'] = int((time.monotonic() - t0) * 1000)
+    return row
+
+
 def run(args):
     try:
         from yt_dlp.version import __version__ as version
@@ -145,6 +180,10 @@ def run(args):
             forms[name] = ask(make(args, heads), args.url, ADDED)
         except Exception as e:  # noqa: BLE001
             forms[name] = {'ok': False, 'error': f'{type(e).__name__}: {e}'[:220]}
+    out['first_hop'] = {}
+    for name, heads in (('ytdlp', theirs), ('plain', plain)):
+        time.sleep(max(0.0, args.gap))
+        out['first_hop'][name] = first_hop(args.url, heads, args.timeout)
     return out
 
 
