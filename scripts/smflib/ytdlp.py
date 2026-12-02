@@ -251,9 +251,23 @@ def supports_js_runtimes():
     return v is None or v >= (2025, 11, 12)
 
 
-def cli(cfg, extra, ca=None, cookies=None):
-    y = cfg['ytdlp']
+LAUNCHER = pathlib.Path(__file__).resolve().parent / 'ytdlp_run.py'
+
+
+def launcher(cfg, headers):
+    """The command that starts yt-dlp with its default request headers edited (ytdlp_run.py; headers: {'drop': [names],
+    'set': {name: value}}). None when yt-dlp is not started as a module of a Python here (tools.ytdlp names a program
+    of its own): its defaults cannot be edited from outside then."""
     base = [str(x) for x in (cfg.get('tools') or {}).get('ytdlp') or []] or [sys.executable, '-m', 'yt_dlp']
+    if not headers or base[-2:] != ['-m', 'yt_dlp']:
+        return None
+    return base[:-2] + [str(LAUNCHER), '--smf-headers', json.dumps(headers, sort_keys=True)]
+
+
+def cli(cfg, extra, ca=None, cookies=None, headers=None):
+    y = cfg['ytdlp']
+    base = (launcher(cfg, headers) or [str(x) for x in (cfg.get('tools') or {}).get('ytdlp') or []]
+            or [sys.executable, '-m', 'yt_dlp'])
     # warnings stay on: yt-dlp only warns when YouTube answers a page with HTTP 429, and that is the real answer
     cmd = base + ['--no-playlist', '--no-progress', '--socket-timeout', str(y['socket_timeout_s']), '--retries', '2',
                   # a page the machine's proxy drops is dropped again: one more try, not three, on a shot's clock

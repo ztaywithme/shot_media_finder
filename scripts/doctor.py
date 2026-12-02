@@ -4,7 +4,8 @@
   doctor.py preflight   fast, run before every shot: tools, Python modules, SearXNG (started when it is down), disk
   doctor.py full        preflight + engine registry against config/engines.yml + one live query per engine group
                         + one real picture download + who signs TLS on this network + which YouTube pages the
-                        machine can fetch (plain HTTP; the watch page also the way yt-dlp asks it) + a YouTube probe
+                        machine can fetch (plain HTTP; the watch page also the way yt-dlp asks it, with one header
+                        changed at a time when that fails, and one call without a login) + a YouTube probe
                         (metadata, storyboard sheet, 5 s section; when YouTube refuses the IP, a few other clients)
                         + the SerpApi stand-in for the `youtube` engine when a key is there (what the account has
                         left, and one live search: one paid search). Writes <state>/measured.json.
@@ -377,10 +378,12 @@ def clear_dir(folder):
             p.unlink(missing_ok=True)
 
 
-PAGE_FORMS = {'legacy_handler': "through yt-dlp's urllib handler (--compat-options prefer-legacy-http-handler)",
-              'plain_address': 'without the bpctr and has_verified parameters yt-dlp adds to the address',
-              'plain_headers': "with two plain headers instead of yt-dlp's browser headers",
-              'no_cookies': "without yt-dlp's consent and PREF cookies"}
+PAGE_HEADERS = {'sec_fetch_mode': 'Sec-Fetch-Mode: navigate', 'accept_language': 'Accept-Language',
+                'accept': "yt-dlp's Accept for HTML in place of */*",
+                'user_agent': "the User-Agent yt-dlp's extractor sets for this page"}
+# what smflib/ytdlp_run.py changes in yt-dlp's defaults to leave one of them out (the User-Agent: page_headers_spec)
+PAGE_SPECS = {'sec_fetch_mode': {'drop': ['Sec-Fetch-Mode']}, 'accept_language': {'drop': ['Accept-Language']},
+              'accept': {'set': {'Accept': '*/*'}}}
 
 
 def ytdlp_page_forms(cfg, url):
@@ -389,7 +392,7 @@ def ytdlp_page_forms(cfg, url):
     from smflib import ytdlp as Y
     script = pathlib.Path(__file__).resolve().parent / 'smflib' / 'ytpages.py'
     gap = min(1.0, float(cfg['ytdlp'].get('pace_s') or 0))
-    r = C.run([sys.executable, script, '--url', url, '--ca', Y.ca_source(cfg), '--timeout', 12, '--ua', C.UA, '--gap', gap], 150)
+    r = C.run([sys.executable, script, '--url', url, '--ca', Y.ca_source(cfg), '--timeout', 10, '--ua', C.UA, '--gap', gap], 180)
     answer = [ln for ln in C.scrub(r['out'] or '').splitlines() if ln.startswith('{')]
     try:
         return json.loads(answer[-1])
@@ -397,19 +400,132 @@ def ytdlp_page_forms(cfg, url):
         return {'ok': False, 'error': 'timeout' if r['timed_out'] else (C.scrub(C.tail(r['err'], 300)) or f"exit {r['rc']}")}
 
 
-def page_forms_reading(t):
-    """What the forms of ytdlp_page_forms say, in one sentence; None when yt-dlp's own request was answered."""
+def page_forms_facts(t):
+    """What the forms of ytdlp_page_forms say about yt-dlp's headers. None when yt-dlp's own request was answered, or
+    no form was asked. Else {'again': the same request was answered a moment later,
+    'plain': how many of the two requests with plain headers were answered (0-2),
+    'stops': the headers of yt-dlp that each stop the page when added to the two plain ones,
+    'frees': the headers that each let the page come when left out of yt-dlp's set}.
+    stops and frees are read only when both plain requests were answered and the repeat of yt-dlp's was not: answers
+    that change while asking say nothing about a header."""
     forms = (t or {}).get('forms') or {}
     if not forms or (forms.get('as_ytdlp') or {}).get('ok'):
         return None
+
+    def ok(name):
+        return bool((forms.get(name) or {}).get('ok'))
+
+    facts = {'again': ok('as_ytdlp_again'), 'plain': sum(ok(n) for n in ('plain_headers', 'plain_headers_again')),
+             'stops': [], 'frees': []}
+    if facts['plain'] == 2 and not facts['again']:
+        facts['stops'] = [h for h in PAGE_HEADERS if f'plain_plus_{h}' in forms and not ok(f'plain_plus_{h}')]
+        facts['frees'] = [h for h in PAGE_HEADERS if ok(f'ytdlp_minus_{h}')]
+    return facts
+
+
+def page_forms_reading(t):
+    """What the forms of ytdlp_page_forms say, in one note; None when yt-dlp's own request was answered."""
+    facts = page_forms_facts(t)
+    if not facts:
+        return None
     start = (f"plain HTTP gets the watch page from this machine, yt-dlp's own request for it does not "
              f"(youtube_pages.through_ytdlp; its HTTP handler here: {t.get('http_handler')})")
-    if (forms.get('as_ytdlp_again') or {}).get('ok'):
+    if facts['again']:
         return start + ', but the same request was answered a moment later: dropped by chance, not for its form'
-    passed = [k for k in PAGE_FORMS if (forms.get(k) or {}).get('ok')]
-    if passed:
-        return start + '. It is answered ' + '; and '.join(PAGE_FORMS[k] for k in passed)
-    return start + ', in none of the forms tried'
+    if facts['plain'] < 2:
+        return start + ('. Through yt-dlp it is not answered with two plain headers either' if not facts['plain']
+                        else '. With two plain headers it was answered once and not answered once'
+                        ) + ': the answers do not follow the headers in this run'
+    text = start + '. It is answered with two plain headers (User-Agent, Accept: */*), before and after the other forms'
+    text += ('. Added to those two, each of these stops it: ' + '; '.join(PAGE_HEADERS[h] for h in facts['stops'])
+             if facts['stops'] else ". None of yt-dlp's headers stops it when added to those two alone")
+    return text + (". Left out of yt-dlp's set, each of these lets it come: " + '; '.join(PAGE_HEADERS[h] for h in facts['frees'])
+                   if facts['frees'] else ". Leaving one header out of yt-dlp's set does not let it come")
+
+
+def page_headers_spec(t):
+    """What smflib/ytdlp_run.py is to change in yt-dlp's default headers so that the watch page comes, as the forms
+    found it → (spec | None, why there is none | None). Each spec makes yt-dlp's request one of the forms that was
+    answered: one header left out; or all of yt-dlp's but the User-Agent; or the plain form itself.
+    The User-Agent can be changed when it comes from yt-dlp's defaults (through_ytdlp.agent_from), not when the
+    extractor sets it on the request itself."""
+    facts = page_forms_facts(t)
+    if not facts:
+        return None, None
+    if facts['again'] or facts['plain'] < 2:
+        return None, 'the answers did not follow the headers in this run'
+    plain_agent = ((t.get('headers') or {}).get('plain') or {}).get('User-Agent')
+    agent = {'set': {'User-Agent': plain_agent}} if t.get('agent_from') == 'defaults' and plain_agent else None
+    for h, spec in {**PAGE_SPECS, 'user_agent': agent}.items():
+        if spec and h in facts['frees']:
+            return spec, None
+    whole = {'drop': ['Sec-Fetch-Mode', 'Accept-Language'], 'set': {'Accept': '*/*'}}
+    if (t['forms'].get('plain_plus_user_agent') or {}).get('ok'):
+        return whole, None                           # the form plain_plus_user_agent
+    if agent:
+        return {'drop': whole['drop'], 'set': {**whole['set'], **agent['set']}}, None      # the form plain_headers
+    return None, ("the page comes only without the User-Agent yt-dlp's extractor sets for it, which cannot be changed "
+                  'from outside yt-dlp')
+
+
+def without_login(cfg, url, spec, run=None):
+    """One yt-dlp call without a login and without anything the skill has learned (no client, no player named): is a
+    call that gets its watch page answered from this address? spec: what ytdlp_run.py changes in yt-dlp's default
+    headers (page_headers_spec), None = yt-dlp as it is.
+    → {'changed': spec, 'answer': ok | bot_check | reload_page | no_player | client_error | tls_untrusted | timeout |
+       error, 'page': what yt-dlp said when the page did not come (ytdlp.page_said), 's'} + formats, max_height when
+       answered, said and warnings when not; or {'skipped': why}."""
+    from smflib import ytdlp as Y
+    if spec and not Y.launcher(cfg, spec):
+        return {'skipped': 'yt-dlp is not started as a module of this Python here (tools.ytdlp): its default headers '
+                           'cannot be edited from outside'}
+    r = (run or C.run)(Y.cli(cfg, ['-J', '--skip-download', url], headers=spec), 60)
+    err = C.scrub(r.get('err') or '')
+    out = {'changed': spec, 'answer': 'error', 'page': Y.page_said(err) or None, 's': round(float(r.get('dur') or 0), 1)}
+    if r.get('timed_out'):
+        out['answer'] = 'timeout'
+    elif r.get('rc') == 0:
+        try:
+            j = json.loads(r.get('out') or '')
+            out.update(answer='ok', formats=len(j.get('formats') or []), max_height=Y.max_height(j))
+        except ValueError:
+            out['said'] = 'yt-dlp ended well but printed no JSON'
+    elif Y.is_cert_error(err):
+        out['answer'] = 'tls_untrusted'
+    elif Y.is_block(err):
+        out['answer'] = 'reload_page' if Y.RELOAD_MARK in (Y.block_line(err) or '').lower() else 'bot_check'
+    else:
+        out['answer'] = Y.player_trouble(err) or ('client_error' if Y.is_client_error(err) else 'error')
+    if out['answer'] not in ('ok', 'timeout') and 'said' not in out:
+        out['said'] = Y.err_text({**r, 'err': err}, 240)
+    if out['answer'] != 'ok':
+        warned = []
+        for ln in err.splitlines():
+            ln = ln.strip()[:190]
+            if ln.lower().startswith('warning') and 'retrying (' not in ln.lower() and ln not in warned:
+                warned.append(ln)
+        if warned:
+            out['warnings'] = warned[-5:]
+    return out
+
+
+def without_login_reading(w):
+    """The note for youtube_pages.without_login; None when the call was not made."""
+    if not (w or {}).get('answer'):
+        return None
+    how = ('started with its default headers changed (youtube_pages.without_login.changed)' if w.get('changed')
+           else 'as it is')
+    start = f'a YouTube call without a login, yt-dlp {how}, '
+    if w['answer'] == 'ok':
+        return (start + f"was answered on this machine: {w.get('formats')} formats up to {w.get('max_height')}p. Shots do "
+                'not use this yet: they still take the step with a login first')
+    if w.get('page'):
+        return (start + f"did not get the watch page ({', '.join(w['page'])}) and ended with {w['answer']}: nothing is "
+                'learned about a call that has its page')
+    if w['answer'] == 'bot_check':
+        return (start + 'got its watch page and was still refused by the bot check: this address needs a login, '
+                'whatever the headers')
+    return start + f"got its watch page and ended with {w['answer']}: {w.get('said')}"
 
 
 PAGE_SAID = {'http_429': 'YouTube answered it with HTTP 429 (too many requests from this address)',
@@ -453,7 +569,9 @@ def youtube_pages(cfg):
     player_script: every call that reads formats downloads it. What the last two say becomes this machine's pin for
     the player (smflib/ytplayer.py), so the YouTube probe that follows already uses it.
     through_ytdlp: when plain HTTP gets the watch page, the same page asked the way yt-dlp asks it; when that fails,
-    in a few more forms that each change one thing (ytdlp_page_forms)."""
+    with one of yt-dlp's headers changed at a time (ytdlp_page_forms).
+    without_login: one yt-dlp call without a login, with the headers the forms found to get the page (or yt-dlp's
+    own when those got it): whether a call that has its page is answered from this address at all."""
     from smflib import ytplayer
     s = ytplayer.settings(cfg)
     watch = str(cfg['doctor']['test_video_url']).replace('https://www.youtube.com', str(s['base_url']).rstrip('/'), 1)
@@ -467,11 +585,23 @@ def youtube_pages(cfg):
     tries = 1
     if not got.get('ok'):
         got, tries = ytplayer.refresh(cfg, force=True, script_always=True), 2
-    return {'watch_page': row, 'iframe_api': got.get('iframe_api'),
-            'player_script': got.get('player_script') or {'ok': None, 'skipped': 'iframe_api named no player'},
-            'player_tries': tries, 'player': ytplayer.summary(cfg),
-            'through_ytdlp': (ytdlp_page_forms(cfg, watch) if row['ok']
-                              else {'skipped': 'plain HTTP does not get the watch page either'})}
+    out = {'watch_page': row, 'iframe_api': got.get('iframe_api'),
+           'player_script': got.get('player_script') or {'ok': None, 'skipped': 'iframe_api named no player'},
+           'player_tries': tries, 'player': ytplayer.summary(cfg)}
+    if not row['ok']:
+        why = {'skipped': 'plain HTTP does not get the watch page either'}
+        return {**out, 'through_ytdlp': why, 'without_login': dict(why)}
+    forms = out['through_ytdlp'] = ytdlp_page_forms(cfg, watch)
+    if not forms.get('ok'):
+        out['without_login'] = {'skipped': 'the watch page could not be asked through yt-dlp'}
+        return out
+    spec, why = page_headers_spec(forms)
+    if why:
+        out['without_login'] = {'skipped': why}
+    else:
+        time.sleep(min(1.0, float(cfg['ytdlp'].get('pace_s') or 0)))
+        out['without_login'] = without_login(cfg, watch, spec)
+    return out
 
 
 def youtube_probe(cfg):
@@ -842,9 +972,10 @@ def main():
                                  '(youtube_pages.iframe_api): the one named to yt-dlp is the pin shipped with the skill '
                                  '(youtube_pages.player). YouTube drops old players after a while; an update of the '
                                  'skill brings a newer pin')
-                reading = page_forms_reading(pages.get('through_ytdlp'))
-                if reading:
-                    notes.append(reading)
+                for reading in (page_forms_reading(pages.get('through_ytdlp')),
+                                without_login_reading(pages.get('without_login'))):
+                    if reading:
+                        notes.append(reading)
             except Exception as e:  # noqa: BLE001
                 notes.append(f'YouTube page check failed: {type(e).__name__}: {e}'[:160])
             try:

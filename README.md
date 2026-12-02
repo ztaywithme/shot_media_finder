@@ -239,23 +239,41 @@ Trên máy Windows thì chưa đi được trọn đường có đăng nhập: v
 
 Lần chạy trên Muse ở commit `81c8c33` cho thấy một điểm lạ: HTTP thường tải được trang xem video (1,4 MB trong 1,3 giây), nhưng ngay sau đó yt-dlp vẫn không tải được trang và hai lần hỏi không đăng nhập đều bị bot check. Tức là trang không bị chặn với mọi chương trình. Nếu tìm ra chỗ khác nhau và chỉnh được, YouTube có thể chạy trên Muse mà không cần cookie.
 
-Vì vậy mục `youtube_pages` có thêm `through_ytdlp`: trang xem video được hỏi bằng chính bộ mạng của yt-dlp (`scripts/smflib/ytpages.py`), không đăng nhập, mỗi dạng một yêu cầu. Dạng đầu là `as_ytdlp`, đúng như yt-dlp gửi. Nếu dạng đó được trả lời thì dừng. Nếu không, hỏi thêm năm dạng, mỗi dạng chỉ đổi một thứ:
+Vì vậy mục `youtube_pages` có thêm `through_ytdlp`: trang xem video được hỏi bằng chính bộ mạng của yt-dlp (`scripts/smflib/ytpages.py`), không đăng nhập, mỗi dạng một yêu cầu. Dạng đầu là `as_ytdlp`, đúng như yt-dlp gửi. Nếu dạng đó được trả lời thì dừng.
 
-| Dạng | Đổi gì so với `as_ytdlp` |
+Bản đầu của bước này (commit `f521010`) hỏi thêm năm dạng: qua bộ `urllib` của yt-dlp, bỏ hai tham số yt-dlp thêm vào địa chỉ, chỉ hai header thường, bỏ cookie đồng ý, và hỏi lại dạng đầu. Lần chạy trên Muse ở commit `0b3fec3` cho kết quả rõ: cả năm yêu cầu mang bộ header mặc định của yt-dlp đều bị ngắt kết nối, còn dạng chỉ có hai header thường (`User-Agent`, `Accept: */*`) được trả lời, nằm giữa chuỗi. HTTP thường ngay trước đó cũng được trả lời. Vậy bộ `requests`, hai tham số địa chỉ và cookie đồng ý không phải nguyên nhân; nguyên nhân nằm trong bốn header mặc định của yt-dlp. Gộp ba lần chạy trên Muse, yêu cầu mang bộ header đó chỉ được trả lời 1 trên khoảng 10 lần, yêu cầu hai header thường được trả lời 4 trên 4.
+
+Từ đó các dạng được viết lại để tách từng header. yt-dlp gửi bốn header mặc định: `User-Agent` (kiểu Chrome, chọn ngẫu nhiên mỗi lần chạy), `Accept` cho HTML, `Accept-Language` và `Sec-Fetch-Mode: navigate`. Khi `as_ytdlp` hỏng, doctor hỏi thêm 11 dạng:
+
+| Dạng | Gửi gì |
 |---|---|
-| `legacy_handler` | Đi qua bộ `urllib` của yt-dlp thay cho `requests` (tùy chọn `--compat-options prefer-legacy-http-handler`) |
-| `plain_address` | Bỏ hai tham số `bpctr` và `has_verified` mà yt-dlp thêm vào địa chỉ |
-| `plain_headers` | Chỉ hai header thường (`User-Agent`, `Accept`) thay cho bộ header giả trình duyệt |
-| `no_cookies` | Bỏ hai cookie đồng ý và `PREF` mà yt-dlp tự đặt |
-| `as_ytdlp_again` | Không đổi gì: hỏi lại dạng đầu, để biết lần rớt có phải ngẫu nhiên không |
+| `plain_headers` | Hai header thường: `User-Agent` của skill và `Accept: */*` |
+| `plain_plus_<header>` (4 dạng) | Hai header thường, thêm đúng một header của yt-dlp: `sec_fetch_mode`, `accept_language`, `accept`, `user_agent` |
+| `ytdlp_minus_<header>` (4 dạng) | Bộ của yt-dlp, bớt đúng một header đó |
+| `plain_headers_again` | Hỏi lại dạng hai header thường, làm đối chứng ở cuối |
+| `as_ytdlp_again` | Hỏi lại dạng đầu |
 
-`http_handler` cho biết yt-dlp trên máy đó đi qua bộ nào (`Requests` trên Muse; `Urllib` khi máy không có `requests` đủ mới). Doctor ghi một dòng trong `notes` nói dạng nào được trả lời. Bước này chỉ chạy khi HTTP thường tải được trang.
+Mục `headers` ghi đúng các giá trị đã gửi. Doctor chỉ đọc kết quả khi cả hai lần đối chứng đều được trả lời và lần hỏi lại `as_ytdlp_again` vẫn hỏng; nếu không, câu trả lời đổi theo thời điểm chứ không theo header, và ghi chú nói vậy. Khi đọc được, ghi chú nêu header nào làm trang bị ngắt khi thêm vào, và bớt header nào thì trang về.
 
-Trên máy Windows, với yt-dlp 2026.11.23 và bộ `requests` như trên Muse, cả sáu dạng đều được YouTube trả lời (trang đầy đủ, khoảng 1,4 MB mỗi lần). Vậy dạng nào hỏng trên Muse là do mạng của máy đó chứ không do dạng yêu cầu tự nó sai.
+`http_handler` cho biết yt-dlp trên máy đó đi qua bộ nào (`Requests` trên Muse; `Urllib` khi máy không có `requests` đủ mới). Bước này chỉ chạy khi HTTP thường tải được trang.
+
+#### Lần gọi không đăng nhập
+
+Tìm ra header chưa đủ để biết Muse có chạy được YouTube mà không cần cookie hay không: còn phải biết một lần gọi có được trang thì YouTube có trả lời không. Vì vậy `youtube_pages` có thêm `without_login`: đúng một lệnh yt-dlp đọc siêu dữ liệu, không cookie, không nêu client hay phiên bản player.
+
+- Nếu `as_ytdlp` được trả lời, lệnh chạy yt-dlp nguyên trạng (`changed: null`).
+- Nếu không, lệnh chạy với bộ header mà các dạng ở trên cho thấy là qua được (`changed` ghi đã bỏ và đã thay gì). Ưu tiên bớt đúng một header; nếu không đủ thì bỏ cả ba header kia; nếu cả `User-Agent` cũng gây ngắt thì thay nốt.
+- `answer` là `ok` (kèm số định dạng và độ cao lớn nhất), `bot_check`, `reload_page`, `no_player`, `client_error`, `timeout` hoặc `error`. `page` cho biết trong lệnh đó yt-dlp có lấy được trang không.
+
+Dòng lệnh của yt-dlp thay được giá trị một header mặc định (`--add-headers`) nhưng không bỏ được header đó. Vì vậy lệnh này khởi động yt-dlp qua `scripts/smflib/ytdlp_run.py`: file này sửa bảng header mặc định của yt-dlp rồi chạy đúng dòng lệnh của yt-dlp; yt-dlp không bị sửa. Nếu `tools.ytdlp` trỏ tới một chương trình riêng thay cho module Python thì không sửa được, và mục này ghi `skipped`.
+
+Shot thật chưa dùng cách này: vẫn hỏi bằng cookie như trước. `without_login` chỉ trả lời câu hỏi có nên đổi hay không.
+
+Trên máy Windows, với yt-dlp 2026.11.23 và bộ `requests` như trên Muse, cả 12 dạng đều được YouTube trả lời (trang đầy đủ, khoảng 1,4 MB mỗi lần). Ba lệnh không đăng nhập (yt-dlp nguyên trạng, bỏ ba header, và chỉ còn hai header thường) đều được trả lời như nhau: 61 định dạng, tới 2160p. Vậy bớt header không làm yt-dlp đọc sai YouTube; dạng nào hỏng trên Muse là do mạng của máy đó.
 
 Mục `youtube.errors` nay có cả khi lần hỏi cuối thành công, để xem được các lần hỏi trước đó đã nói gì.
 
-Kết quả trên Muse (commit `f521010`, 02/12/2026): dạng `as_ytdlp` được trả lời ngay (HTTP 200, 1,4 MB, qua bộ `Requests`), nên năm dạng kia không được hỏi. Vài giây sau, trong lệnh yt-dlp thật, cũng yêu cầu đó nhận HTTP 429, và lần thử lại bị ngắt kết nối. Vậy dạng yêu cầu của yt-dlp không phải là nguyên nhân: YouTube giới hạn số lần IP của máy đó được hỏi các trang HTML. Chưa rõ các yêu cầu ngay trước đó (của doctor, của SearXNG) có góp phần làm cạn hạn mức hay không. Cookie vẫn là đường dùng được trên Muse, vì lệnh có cookie không cần trang nào.
+Kết quả trên Muse (commit `f521010`, 02/12/2026): dạng `as_ytdlp` được trả lời ngay (HTTP 200, 1,4 MB, qua bộ `Requests`), nên năm dạng kia không được hỏi. Vài giây sau, trong lệnh yt-dlp thật, cũng yêu cầu đó nhận HTTP 429, và lần thử lại bị ngắt kết nối. Kết luận lúc đó là dạng yêu cầu của yt-dlp không phải nguyên nhân; lần chạy ở `0b3fec3` cho thấy kết luận đó sai (xem trên): giới hạn áp vào yêu cầu mang bộ header mặc định của yt-dlp, và một lần được trả lời là ngoại lệ. Cookie vẫn là đường dùng được trên Muse, vì lệnh có cookie không cần trang nào.
 
 Để lần sau đọc ra ngay điều này:
 
