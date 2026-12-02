@@ -2149,13 +2149,27 @@ def test_proxies_probed_rested_and_taken_in_turn():
         allow_reuse_address = True
         daemon_threads = True
 
-    socks, mach = Server(('127.0.0.1', 0), Socks), Server(('127.0.0.1', 0), Machine)
-    for srv in (socks, mach):
+    class Gate(socketserver.BaseRequestHandler):             # a network that takes every connection itself and answers
+        def handle(self):                                    # in the proxy's place, as the sandbox of a Muse machine does
+            try:
+                self.request.recv(64)
+                self.request.sendall(b'HTTP/1.1 400 Bad Request\r\n\r\n')
+            except OSError:
+                pass
+
+    socks, mach, gate = Server(('127.0.0.1', 0), Socks), Server(('127.0.0.1', 0), Machine), Server(('127.0.0.1', 0), Gate)
+    for srv in (socks, mach, gate):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
     sport = socks.server_address[1]
     machine['target'] = ('127.0.0.1', sport)
     good, dead = f'socks5h://user:secretpw@127.0.0.1:{sport}', 'socks5h://user:secretpw@127.0.0.1:9'
-    outside = 'socks5h://user:secretpw@proxy.invalid:1080'         # a name this machine cannot reach by itself
+    # An address no connection reaches: a port nothing listens on, found by taking one and giving it back. Not a name
+    # that "does not exist": on a Muse machine every name resolves and every connection is accepted by its own gate.
+    hole = socket.socket()
+    hole.bind(('127.0.0.1', 0))
+    outside = f'socks5h://user:secretpw@127.0.0.1:{hole.getsockname()[1]}'
+    hole.close()
+    walled = f'socks5h://user:secretpw@127.0.0.1:{gate.server_address[1]}'
     st = C.state_dir()
     files = [st / n for n in ('proxies.txt', 'yt_proxies.json', 'yt_block.json', 'yt_client.json', 'yt_cookies.json')]
     pool, log = st / 'youtube_cookies', TMP / 'fake_proxy.log'
@@ -2198,6 +2212,10 @@ def test_proxies_probed_rested_and_taken_in_turn():
         gone = YP.reach(dead, cfg)
         assert not gone['ok'] and gone['stage'] == 'tcp' and 'secretpw' not in json.dumps(gone), gone
 
+        # a network gate answers in the proxy's place: that is not a refused password, and not a proxy either
+        at_gate = YP.reach(walled, cfg)
+        assert not at_gate['ok'] and at_gate['stage'] == 'not_socks' and 'not the proxy' in at_gate['error'], at_gate
+
         # a machine that only gets out through a proxy of its own: no connection to the outside proxy, a tunnel would do
         assert YP.reach(outside, cfg)['stage'] == 'tcp'
         os.environ['HTTPS_PROXY'] = f'http://127.0.0.1:{mach.server_address[1]}'
@@ -2209,11 +2227,16 @@ def test_proxies_probed_rested_and_taken_in_turn():
         assert rep['rows'][0]['direct'].startswith('tcp: ') and rep['rows'][0]['through_machine_proxy'] == 'ok' and rep['rows'][1]['direct'] == 'ok'
         fresh(f'{outside}\n')
         assert YP.probe(cfg)['how'] == 'only_through_machine_proxy'
+        fresh(f'{walled}\n')                                  # the Muse sandbox: its gate takes the direct connection
+        rep = YP.probe(cfg)
+        assert rep['how'] == 'only_through_machine_proxy' and rep['rows'][0]['direct'].startswith('not_socks: '), rep
+        assert rep['rows'][0]['through_machine_proxy'] == 'ok' and YP.summary(cfg)['resting'] == 1, rep
+        fresh(f'{outside}\n')
         machine['mode'] = 'deny'
         rep = YP.probe(cfg)
         assert rep['how'] == 'unreachable' and '403' in rep['rows'][0]['through_machine_proxy'], rep
         told = json.dumps(rep) + (st / 'yt_proxies.json').read_text(encoding='utf-8')
-        assert not any(w in told for w in ('secretpw', 'proxy.invalid', '127.0.0.1')), 'no address, no password'
+        assert not any(w in told for w in ('secretpw', '127.0.0.1')), 'no address, no password'
         os.environ.pop('HTTPS_PROXY')
 
         # a machine YouTube answers: no proxy is probed or used
@@ -2260,7 +2283,7 @@ def test_proxies_probed_rested_and_taken_in_turn():
                                                   'proxy 1: ok'], r['attempts']
         assert '--cookies' not in [c for c in calls() if '--proxy' in c][-1] and YC.summary(cfg)['resting'] == 1
     finally:
-        for srv in (socks, mach):
+        for srv in (socks, mach, gate):
             srv.shutdown()
             srv.server_close()
         for k, v in keep.items():

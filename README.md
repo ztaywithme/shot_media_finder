@@ -197,7 +197,9 @@ Lưu ý khi tạo cookie:
 
 Trên Muse (commit `8d406a5`, 02/12/2026) cookie có tác dụng nhưng không ổn định. Trong một lần chạy `doctor.py full`, ba lần hỏi bằng ba cookie khác nhau cho ba kết quả: một lần được trả lời đầy đủ (định dạng tới 2160p), một lần yt-dlp sập (`expected string or bytes-like object, got 'NoneType'`), một lần YouTube trả "The page needs to be reloaded". Lần được trả lời là lần đọc siêu dữ liệu; lần tải đoạn 5 giây ngay sau đó thì hỏng. Không đăng nhập, client `tv_simply` được trả lời một lần (chỉ tới 360p) rồi bị bot check ở lần hỏi kế tiếp. Tức là IP của máy ảo vẫn bị YouTube từ chối phần lớn thời gian, có cookie hay không.
 
-Ba điều chỉnh rút ra từ lần chạy đó:
+Ở lần chạy doctor kế tiếp cùng ngày (vẫn commit `8d406a5`), cookie đi trọn đường: đọc được siêu dữ liệu tới 2160p và tải được đoạn 5 giây ở 480p, `lanes.video` là `true`. Tức là kết quả thay đổi theo từng lần chạy.
+
+Ba điều chỉnh rút ra từ lần chạy đầu:
 
 - "The page needs to be reloaded" được tính là YouTube từ chối máy, không phải câu trả lời về video. Cookie đang dùng lúc đó nghỉ 30 phút.
 - Client được nhớ vì từng được trả lời, nếu nay bị bot check thì không còn được hỏi trước.
@@ -222,7 +224,20 @@ Máy chỉ ra mạng được qua proxy riêng của nó (biến `HTTPS_PROXY`, 
 |---|---|
 | `direct` | Máy nối thẳng được tới proxy; yt-dlp dùng được |
 | `only_through_machine_proxy` | Nối thẳng không được, nhưng proxy của máy chịu mở đường hầm tới proxy ngoài. yt-dlp không dùng được theo cách đó; cần một bộ chuyển tiếp chạy trên máy, skill chưa có |
-| `unreachable` | Không nối được bằng cách nào; `rows` cho biết từng proxy dừng ở bước nào (`tcp`, `tunnel`, `auth`, `connect`) |
+| `unreachable` | Không nối được bằng cách nào; `rows` cho biết từng proxy dừng ở bước nào (xem bảng dưới) |
+
+Các bước trong `rows`:
+
+| Bước | Ý nghĩa |
+|---|---|
+| `tcp` | Không mở được kết nối |
+| `tunnel` | Proxy của máy từ chối mở đường hầm tới proxy ngoài |
+| `handshake` | Nối được nhưng bên kia im lặng hoặc ngắt kết nối |
+| `not_socks` | Nối được, nhưng thứ trả lời không phải proxy: có một lớp mạng ở giữa nhận kết nối thay |
+| `auth` | Proxy từ chối tên và mật khẩu |
+| `connect` | Proxy không nối được tới YouTube |
+
+Trên máy Muse, mọi tên miền đều phân giải ra một địa chỉ giả và mọi kết nối đi ra đều được cổng mạng của máy ảo nhận rồi trả lời thay cho đích. Vì vậy ở đó "nối được" chưa có nghĩa là tới được proxy: phép dò báo `not_socks`, rồi thử tiếp qua proxy của máy. (Bài thử đầu tiên của phần này giả định một tên miền không tồn tại thì không nối được; nó hỏng trên Muse vì lý do đó và làm lệnh cập nhật lùi lại.)
 
 Skill không tự dựng đường hầm qua proxy của máy. Proxy đó là lớp kiểm soát của bên vận hành máy ảo, nên việc này chỉ làm khi họ cho phép.
 

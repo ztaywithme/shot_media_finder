@@ -128,10 +128,13 @@ def _http_connect(sock, host, port, auth=None):
 
 
 def _socks5(sock, user, password, host, port):
-    """The SOCKS5 handshake up to "connected to host:port" → None, or the stage that failed ('auth' | 'connect')."""
+    """The SOCKS5 handshake up to "connected to host:port" → None, or what stopped it: 'not_socks' (the answer is no
+    SOCKS5 answer: something else sits at that address), 'auth' (name and password refused), 'connect'."""
     sock.sendall(b'\x05\x02\x00\x02' if user else b'\x05\x01\x00')
     ver, method = _read(sock, 2)
-    if ver != 5 or method == 0xFF:
+    if ver != 5:
+        return 'not_socks'
+    if method == 0xFF:
         return 'auth'
     if method == 2:
         u, pw = user.encode('utf-8'), password.encode('utf-8')
@@ -140,7 +143,9 @@ def _socks5(sock, user, password, host, port):
             return 'auth'
     name = host.encode('idna')
     sock.sendall(b'\x05\x01\x00\x03' + bytes([len(name)]) + name + struct.pack('>H', int(port)))
-    _ver, rep, _rsv, atyp = _read(sock, 4)
+    ver, rep, _rsv, atyp = _read(sock, 4)
+    if ver != 5:
+        return 'not_socks'
     if rep != 0:
         return 'connect'
     _read(sock, {1: 4, 4: 16}.get(atyp) or _read(sock, 1)[0])
@@ -150,7 +155,14 @@ def _socks5(sock, user, password, host, port):
 
 def reach(p, cfg=None, through_machine_proxy=False):
     """Can this proxy be used from here? A connection to it, its handshake, its CONNECT to the check host; nothing
-    more is sent. → {'ok', 'stage': 'tcp' | 'tunnel' | 'auth' | 'connect' | None, 'error': short words | None}
+    more is sent. → {'ok', 'stage', 'error': short words | None}. stage is None, or where it stopped:
+      tcp        no connection
+      tunnel     the machine proxy refused to carry it
+      handshake  connected, then silence or a closed connection
+      not_socks  connected, but what answers is not the proxy: a network that takes every connection itself, as the
+                 sandbox of a Muse machine does (any name resolves there, any connection is accepted by its own gate)
+      auth       the proxy refused the name and password
+      connect    the proxy cannot reach the check host
     through_machine_proxy: the same through the machine's own HTTP proxy (a tunnel to the outside proxy first)."""
     s = settings(cfg)
     kind, user, password, host, port = parse(p)
@@ -170,16 +182,17 @@ def reach(p, cfg=None, through_machine_proxy=False):
         else:
             sock = socket.create_connection((host, port), timeout=timeout)
         sock.settimeout(timeout)
-        stage = 'auth'
+        stage = 'handshake'
         if kind == 'socks':
             failed = _socks5(sock, user, password, s['check_host'], 443)
         else:
             auth = ('Basic ' + base64.b64encode(f'{user}:{password}'.encode()).decode()) if user else None
             code = _http_connect(sock, s['check_host'], 443, auth)
-            failed = None if code == 200 else ('auth' if code == 407 else 'connect')
+            failed = None if code == 200 else ('auth' if code == 407 else 'connect' if code else 'not_socks')
         if failed:
-            return {'ok': False, 'stage': failed, 'error': 'the proxy refused the name and password' if failed == 'auth'
-                    else f"the proxy could not connect to {s['check_host']}"}
+            said = {'auth': 'the proxy refused the name and password',
+                    'not_socks': 'what answers at that address is not the proxy: something takes the connection in its place'}
+            return {'ok': False, 'stage': failed, 'error': said.get(failed) or f"the proxy could not connect to {s['check_host']}"}
         return {'ok': True, 'stage': None, 'error': None}
     except Exception as e:  # noqa: BLE001      (never the address: only what kind of failure)
         return {'ok': False, 'stage': stage, 'error': type(e).__name__}
@@ -278,7 +291,7 @@ def probe(cfg):
             _save(st)
         else:
             rest(cfg, p, direct['stage'] or 'probe')         # yt-dlp cannot use it now: the counts say so too
-            if mp and direct['stage'] == 'tcp':
+            if mp and direct['stage'] in ('tcp', 'handshake', 'not_socks'):     # the proxy itself was not reached
                 via = reach(p, cfg, through_machine_proxy=True)
                 row['through_machine_proxy'] = 'ok' if via['ok'] else f"{via['stage']}: {via['error']}"
                 out['through_machine_proxy'] += 1 if via['ok'] else 0
