@@ -159,6 +159,35 @@ def youtube_args(client=None, skip_page=False, player=None):
 
 
 PAGE_MARK = 'unable to download webpage'
+_CLOSED = ('remotedisconnected', 'remote end closed', 'connection reset', 'connection aborted', 'connection broken',
+           'incompleteread', 'eof occurred')
+
+
+def page_said(text):
+    """What yt-dlp said when it did not get the watch page, read from its output: 'http_429' (YouTube limits how often
+    the address may ask its pages), 'http_<code>', 'proxy_refused', 'connection_closed', 'timeout', 'other'; each once,
+    in the order said. [] when it said nothing about the page. Seen on a Muse machine in one call: http_429 for the
+    first request, connection_closed for the retry, while the same request asked on its own seconds earlier got 200."""
+    out = []
+    for ln in str(text or '').lower().splitlines():
+        if PAGE_MARK not in ln:
+            continue
+        code = re.search(r'http error (\d{3})', ln)
+        if code:
+            what = f'http_{code.group(1)}'
+        elif 'too many requests' in ln:
+            what = 'http_429'
+        elif 'tunnel connection failed' in ln:
+            what = 'proxy_refused'
+        elif any(w in ln for w in _CLOSED):
+            what = 'connection_closed'
+        elif 'timed out' in ln or 'timeout' in ln:
+            what = 'timeout'
+        else:
+            what = 'other'
+        if what not in out:
+            out.append(what)
+    return out
 
 
 def page_fails_now():
@@ -281,6 +310,9 @@ def call(url, extra, timeout, cfg):
                 warned.append(ln)
         if warned:
             row['warnings'] = warned[-5:]
+        about_page = page_said(r.get('err'))
+        if about_page:
+            row['page'] = about_page                 # why the watch page did not come in this call
         errors.append(row)
 
     skip_direct = False                              # the machine's own address is in its cooldown

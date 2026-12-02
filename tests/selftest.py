@@ -1802,6 +1802,8 @@ def test_rate_limit_named_only_by_a_warning():
         said = [e['said'] for e in r['errors']]
         assert said[0].startswith("ERROR: [youtube] x: Sign in to confirm you're not a bot") and said[1] == warn, said
         assert Y.err_text(r) == warn and Y.block_why() == 'ip'
+        # what stopped the watch page is kept with the step that said it
+        assert 'page' not in r['errors'][0] and r['errors'][1]['page'] == ['http_429'], r['errors']
 
         Y.note_client('web_embedded')                        # asked first and alone refused: the next client is still asked
         block.unlink()
@@ -2357,6 +2359,7 @@ def test_login_call_leaves_out_a_watch_page_that_cannot_be_fetched():
         page_warning = ("WARNING: [youtube] x: Unable to download webpage: ('Unable to connect to proxy', "
                         "RemoteDisconnected('Remote end closed connection without response'))")
         assert r['errors'][0]['warnings'] == [page_warning], r['errors'][0]
+        assert r['errors'][0]['page'] == ['connection_closed'] and r['errors'][1]['page'] == ['connection_closed'], r['errors']
         assert Y.page_fails_now()
 
         # remembered: with cookies asked first, the next call does not ask for the page either
@@ -2374,6 +2377,10 @@ def test_login_call_leaves_out_a_watch_page_that_cannot_be_fetched():
         y, _timing = D.youtube_probe(cfg)
         assert not y['metadata'] and y['blocked'] and 'other_clients' not in y and y['other_clients_not_tried'], y
         assert y['attempts'] == ['direct cookie 1: bot_check', 'direct: bot_check', 'direct web_embedded: bot_check'], y['attempts']
+        # its note says what yt-dlp said about the page, and nothing about a page asked on its own that was not asked
+        note = D.watch_page_reading(y, None)
+        assert note.startswith('in the YouTube call yt-dlp did not get the watch page: the connection was closed before '
+                               'the page came (youtube.errors[].warnings). While that lasts'), note
         (st / 'yt_block.json').unlink()
         (st / 'yt_cookies.json').unlink()
         (pool / 'a.txt').write_text((pool / 'a.txt').read_text(encoding='utf-8').replace('BOTCHECKED', 'x'), encoding='utf-8')
@@ -2588,6 +2595,38 @@ def test_watch_page_asked_the_way_ytdlp_asks():
     assert said.endswith(D.PAGE_FORMS['plain_address'] + '; and ' + D.PAGE_FORMS['no_cookies']), said
     said = D.page_forms_reading({'http_handler': 'Requests', 'forms': dict(failing, plain_headers=yes, as_ytdlp_again=yes)})
     assert said.endswith('dropped by chance, not for its form'), said
+
+    # what yt-dlp said about the page inside its own call (as on that Muse machine: HTTP 429, then the retry cut off),
+    # set against the page asked on its own a moment earlier
+    from smflib import ytdlp as Y
+    cut_off = "('Unable to connect to proxy', RemoteDisconnected('Remote end closed connection without response'))"
+    muse = ('WARNING: [youtube] x: Unable to download webpage: HTTP Error 429: Too Many Requests (caused by <HTTPError '
+            f'429: Too Many Requests>)\nWARNING: [youtube] {cut_off}. Retrying (1/1)...\n'
+            f"WARNING: [youtube] x: Unable to download webpage: {cut_off}\nERROR: [youtube] x: Sign in to confirm you're not a bot.")
+    assert Y.page_said(muse) == ['http_429', 'connection_closed'], Y.page_said(muse)
+    assert Y.page_said('ERROR: unable to download video data: HTTP Error 429: Too Many Requests') == [] and Y.page_said(None) == []
+    assert Y.page_said('WARNING: [youtube] x: Unable to download webpage: HTTP Error 403: Forbidden') == ['http_403']
+    assert Y.page_said('WARNING: [youtube] x: Unable to download webpage: The read operation timed out') == ['timeout']
+    assert Y.page_said("WARNING: [youtube] x: Unable to download webpage: ('Unable to connect to proxy', "
+                       "OSError('Tunnel connection failed: 403 Forbidden'))") == ['proxy_refused']
+    assert Y.page_said('WARNING: [youtube] x: Unable to download webpage: something new') == ['other']
+    y = {'errors': [{'attempt': 'direct', 'answer': 'bot_check', 'page': ['http_429', 'connection_closed']},
+                    {'attempt': 'direct web_embedded', 'answer': 'client_error', 'page': ['connection_closed']},
+                    {'attempt': 'proxy 1', 'answer': 'bot_check', 'page': ['timeout']}]}
+    alone = {'watch_page': {'ok': True}, 'through_ytdlp': {'http_handler': 'Requests', 'forms': {'as_ytdlp': yes}}}
+    said = D.watch_page_reading(y, alone)
+    assert said.startswith('in the YouTube call yt-dlp did not get the watch page: YouTube answered it with HTTP 429 (too '
+                           'many requests from this address); then the connection was closed before the page came'), said
+    assert 'the page is not closed to yt-dlp, YouTube limits how often this address may ask its pages. While' in said, said
+    assert 'no answer came in time' not in said and said.endswith('(youtube.player)'), said      # a proxy's page is not this machine's
+    said = D.watch_page_reading({'errors': y['errors'][1:]}, alone)
+    assert 'it comes at some times and not at others' in said and '429' not in said, said
+    said = D.watch_page_reading({'errors': [{'attempt': 'direct', 'page': ['http_403', 'other']}]},
+                                {'watch_page': {'ok': False}, 'through_ytdlp': {'skipped': 'x'}})
+    assert 'YouTube answered it with HTTP 403; then it was not fetched (youtube.errors' in said, said
+    assert 'Plain HTTP did not get it either (youtube_pages.watch_page). While' in said and 'not closed' not in said, said
+    said = D.watch_page_reading({'errors': None}, {'watch_page': {'ok': True}, 'through_ytdlp': {'forms': failing}})
+    assert said.startswith('yt-dlp did not get the watch page from this machine a short while ago') and 'Plain HTTP' not in said, said
     if importlib.util.find_spec('yt_dlp') is None:
         return 'SKIP: yt_dlp not installed (the requests themselves were not made)'
 

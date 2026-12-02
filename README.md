@@ -255,6 +255,13 @@ Trên máy Windows, với yt-dlp 2026.11.23 và bộ `requests` như trên Muse,
 
 Mục `youtube.errors` nay có cả khi lần hỏi cuối thành công, để xem được các lần hỏi trước đó đã nói gì.
 
+Kết quả trên Muse (commit `f521010`, 02/12/2026): dạng `as_ytdlp` được trả lời ngay (HTTP 200, 1,4 MB, qua bộ `Requests`), nên năm dạng kia không được hỏi. Vài giây sau, trong lệnh yt-dlp thật, cũng yêu cầu đó nhận HTTP 429, và lần thử lại bị ngắt kết nối. Vậy dạng yêu cầu của yt-dlp không phải là nguyên nhân: YouTube giới hạn số lần IP của máy đó được hỏi các trang HTML. Chưa rõ các yêu cầu ngay trước đó (của doctor, của SearXNG) có góp phần làm cạn hạn mức hay không. Cookie vẫn là đường dùng được trên Muse, vì lệnh có cookie không cần trang nào.
+
+Để lần sau đọc ra ngay điều này:
+
+- Mỗi dòng của `youtube.errors` có thêm `page` khi yt-dlp không lấy được trang xem video trong lần hỏi đó. Giá trị là một danh sách theo thứ tự yt-dlp báo: `http_429`, `http_<mã>`, `connection_closed` (kết nối bị ngắt), `proxy_refused` (proxy của máy từ chối), `timeout`, `other`.
+- Dòng ghi chú của doctor về trang xem video nay nói yt-dlp đã báo gì. Nếu cùng yêu cầu đó vừa được trả lời khi hỏi riêng (`youtube_pages.through_ytdlp`), ghi chú nói rõ trang bị giới hạn chứ không bị chặn hẳn. Trước đây ghi chú chỉ nói "yt-dlp cannot fetch the watch page from this machine", dễ hiểu thành trang không bao giờ tải được.
+
 ### Proxy
 
 Đặt proxy vào `~/workspace/shotfinder-state/proxies.txt`, mỗi dòng một proxy: `socks5://user:pass@host:port` hoặc `http://user:pass@host:port`. Dòng không ghi giao thức được hiểu là SOCKS5. Hai dạng mà nơi bán proxy hay giao cũng được nhận: `host:port:user:pass` và `user:pass:host:port`, có hoặc không có giao thức ở đầu. Cách dùng theo các quy tắc của crew_v2 (`scripts/visual_stock/yt_proxy.py`).

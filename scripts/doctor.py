@@ -412,6 +412,41 @@ def page_forms_reading(t):
     return start + ', in none of the forms tried'
 
 
+PAGE_SAID = {'http_429': 'YouTube answered it with HTTP 429 (too many requests from this address)',
+             'proxy_refused': "this machine's proxy refused the connection",
+             'connection_closed': 'the connection was closed before the page came',
+             'timeout': 'no answer came in time'}
+
+
+def watch_page_reading(y, pages):
+    """The note for a machine where yt-dlp did not get the watch page in the YouTube probe: what yt-dlp said about it
+    (youtube.errors[].page, the calls on the machine's own address) set against the same page asked on its own a
+    moment earlier (youtube_pages). A page that came then and not in the call is limited, not closed: seen on a Muse
+    machine, where the request was answered with 200 and, seconds later inside yt-dlp's call, with HTTP 429."""
+    said = []
+    for row in (y or {}).get('errors') or []:
+        if str(row.get('attempt') or '').startswith('direct'):
+            said += [w for w in row.get('page') or [] if w not in said]
+    if said:
+        words = [PAGE_SAID.get(w) or (f'YouTube answered it with HTTP {w[5:]}' if w.startswith('http_') else 'it was not fetched')
+                 for w in said]
+        text = f"in the YouTube call yt-dlp did not get the watch page: {'; then '.join(words)} (youtube.errors[].warnings)"
+    else:
+        text = ('yt-dlp did not get the watch page from this machine a short while ago (remembered for '
+                'ytdlp.page_rest_s; no call without a login was asked this time)')
+    pages = pages or {}
+    if (((pages.get('through_ytdlp') or {}).get('forms') or {}).get('as_ytdlp') or {}).get('ok'):
+        text += ('. Asked on its own a moment earlier, the same request was answered (youtube_pages.through_ytdlp): the '
+                 'page is not closed to yt-dlp, '
+                 + ('YouTube limits how often this address may ask its pages' if 'http_429' in said
+                    else 'it comes at some times and not at others'))
+    elif (pages.get('watch_page') or {}).get('ok') is False:
+        text += '. Plain HTTP did not get it either (youtube_pages.watch_page)'
+    return text + ('. While that lasts a call without a login is not answered; a call with an account cookie leaves the '
+                   'page out and is asked first. yt-dlp has no page to learn the player script from then: every call '
+                   'names it up front (youtube.player)')
+
+
 def youtube_pages(cfg):
     """Which YouTube pages this machine can fetch at all: plain HTTP, no login, one request each.
     watch_page: a call without a login needs it. iframe_api: names the player script YouTube uses now.
@@ -459,9 +494,9 @@ def youtube_probe(cfg):
         out.update(metadata=False, blocked=blocked, detail=Y.err_text(r, 500), errors=r.get('errors') or None)
         broke = any(str(a).endswith('client_error') for a in out['attempts'])
         if Y.page_fails_now():
-            # a client without a login needs the watch page; while that page cannot be fetched here none of them is
+            # a client without a login needs the watch page; while yt-dlp does not get that page here none of them is
             # answered, whatever its name: trying five more would only add refused requests
-            out['other_clients_not_tried'] = 'the watch page cannot be fetched from this machine'
+            out['other_clients_not_tried'] = 'yt-dlp does not get the watch page from this machine now'
         elif (blocked or broke) and not out['detail'].startswith('tls_untrusted'):
             # no configured client reads YouTube here (refused by the bot check, or broken inside yt-dlp): is another
             # one answered? The first that is gets remembered for this machine, and the probe goes on with it.
@@ -850,10 +885,7 @@ def main():
                                  'lane needs account cookies in <state>/youtube_cookies/ or <state>/proxies.txt here')
                 from smflib import ytdlp as _Y
                 if report['youtube'].get('other_clients_not_tried') or _Y.page_fails_now():
-                    notes.append('yt-dlp cannot fetch the watch page from this machine (youtube.errors[].warnings). A call '
-                                 'without a login is refused then; a call with an account cookie leaves the page out and '
-                                 'is asked first. yt-dlp has no page to learn the player script from then: every call '
-                                 'names it up front (youtube.player)')
+                    notes.append(watch_page_reading(report['youtube'], report.get('youtube_pages')))
                 if report['youtube'].get('metadata') and report['youtube']['client'] != 'default':
                     notes.append(f"YouTube refuses yt-dlp's default clients from this IP; the client "
                                  f"\"{report['youtube']['client']}\" is answered and is used here")
