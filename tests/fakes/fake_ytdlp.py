@@ -6,7 +6,8 @@
   a URL containing BLOCKED answers like YouTube's bot check
   $SMF_FAKE_CA  system | certifi | none: the only CA list that "trusts" the network; a call using another list fails
                 the way yt-dlp does on a network that re-signs TLS (system = --compat-options no-certifi was passed)
-  $SMF_FAKE_CLIENT  the only YouTube player client that is answered ("default" = none named); others get the bot check
+  $SMF_FAKE_CLIENT  the only YouTube player client that is answered ("default" = none named; several with commas);
+                others get the bot check. $SMF_FAKE_SMALL_CLIENT: a client that is answered with 360p only
   a URL containing NOEMBED cannot be read by the web_embedded client (an answer about the video, not a bot check)
   $SMF_FAKE_BROKEN  a player client that dies inside the extractor, as yt-dlp 2026.11.23 did with web_embedded on a
                 Muse machine ("default" = the call that names no client, "*" = every client).
@@ -15,8 +16,11 @@
                 above); $SMF_FAKE_DL_OK_ROUTE: a piece of the -f selector that is downloaded all the same (m3u8)
   $SMF_FAKE_NEEDS_LOGIN  YouTube refuses every call without --cookies. With cookies the answer depends on a word in
                 the cookie file: INVALIDLOGIN (yt-dlp says the cookies are no longer valid, then is refused),
-                BOTCHECKED (refused all the same), NOFORMATS (no formats with a login), anything else: answered.
+                BOTCHECKED (refused all the same), RELOADPAGE ("The page needs to be reloaded"), NOFORMATS (no
+                formats with a login), anything else: answered.
                 A cookie file it is given is rewritten, as the real yt-dlp does.
+  $SMF_FAKE_PROXY  what a call that carries --proxy meets: ok (answered whatever the machine's own address gets),
+                refused (the bot check there too), conn (the proxy lets the call down)
 Every call is appended to $SMF_FAKE_LOG as a JSON list of its arguments.
 """
 import json
@@ -43,6 +47,13 @@ if trusted and trusted != ('system' if 'no-certifi' in argv else 'certifi'):
         "CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate in certificate chain "
         "(_ssl.c:1000)')); please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the "
         'appropriate issue template. Confirm you are on the latest version using  yt-dlp -U\n')
+    sys.exit(1)
+# a call that carries --proxy: answered like a machine YouTube does not refuse (ok), refused there too (refused),
+# or let down by the proxy itself (conn)
+proxied = os.environ.get('SMF_FAKE_PROXY') if '--proxy' in argv else None
+if proxied == 'conn':
+    sys.stderr.write('ERROR: [youtube] x: Unable to download API page: SOCKS5 proxy connection failed (caused by '
+                     "ProxyError('Unable to connect to proxy'))\n")
     sys.exit(1)
 only_client = os.environ.get('SMF_FAKE_CLIENT')
 client = ([a.split('=', 1)[1] for a in argv if a.startswith('youtube:player_client=')] or [None])[-1]   # the last one wins
@@ -71,7 +82,7 @@ if cookie_file:
         jar = f.read()
     with open(cookie_file, 'a', encoding='utf-8') as f:    # yt-dlp writes the jar back when it ends
         f.write('# rewritten by yt-dlp\n')
-if os.environ.get('SMF_FAKE_NEEDS_LOGIN') and 'youtube' in url:
+if os.environ.get('SMF_FAKE_NEEDS_LOGIN') and 'youtube' in url and proxied != 'ok':
     if not cookie_file or 'BOTCHECKED' in jar:
         sys.stderr.write(BOT)
         sys.exit(1)
@@ -79,12 +90,18 @@ if os.environ.get('SMF_FAKE_NEEDS_LOGIN') and 'youtube' in url:
         sys.stderr.write('WARNING: [youtube] The provided YouTube account cookies are no longer valid. They have likely '
                          'been rotated in the browser as a security measure.\n' + BOT)
         sys.exit(1)
+    if 'RELOADPAGE' in jar:                           # a web client's answer to a session YouTube does not trust
+        sys.stderr.write('WARNING: [youtube] x: tv_samsung client: sign in to confirm\n'
+                         'ERROR: [youtube] x: The page needs to be reloaded.\n')
+        sys.exit(1)
     if 'NOFORMATS' in jar:
         sys.stderr.write('ERROR: [youtube] x: No video formats found!; please report this issue on  '
                          'https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template.\n')
         sys.exit(1)
     logged_in = True
-if 'BLOCKED' in url or (not logged_in and only_client and (client or 'default') != only_client):
+if proxied == 'ok':
+    logged_in = True
+if 'BLOCKED' in url or (not logged_in and only_client and (client or 'default') not in only_client.split(',')):
     sys.stderr.write(BOT)
     sys.exit(1)
 if '-J' in argv:
@@ -97,7 +114,8 @@ if '-J' in argv:
         'formats': [
             {'format_id': 'sb0', 'columns': 3, 'rows': 3, 'width': 320, 'height': 180, 'fps': 0.2,
              'fragments': [{'url': f'{base}/sb/{n}'} for n in range(14)]},
-            {'format_id': '137', 'height': 1080, 'vcodec': 'avc1.640028'},
+            ({'format_id': '18', 'height': 360, 'vcodec': 'avc1.42001E'} if client and client == os.environ.get('SMF_FAKE_SMALL_CLIENT')
+             else {'format_id': '137', 'height': 1080, 'vcodec': 'avc1.640028'}),
             {'format_id': '140', 'vcodec': 'none', 'acodec': 'mp4a'}],
         'subtitles': {'en': [{'ext': 'json3', 'url': f'{base}/subs.json'}, {'ext': 'vtt', 'url': f'{base}/subs.vtt'}]},
     }))

@@ -115,7 +115,15 @@ ytdlp:
   pace_s: 6                        # minimum gap between two YouTube extractions
   block_cooldown_s: 300            # after a bot check / HTTP 429 YouTube is skipped for this long
   socket_timeout_s: 20
-  proxy_tries: 2
+  proxy_tries: 3                   # proxies asked in one call at most, after the machine's own address was refused
+  # <state>/proxies.txt, one per line (socks5://user:pass@host:port or http://…). Each proxy is probed before it is
+  # used (its handshake and its CONNECT to check_host; nothing is sent to YouTube); see scripts/smflib/ytproxy.py.
+  proxy:
+    check_timeout_s: 8
+    check_ttl_s: 600               # an answer of the probe is trusted for this long
+    rest_s: 1800                   # after a failed probe, a dropped call, or YouTube refusing the proxy's address too
+    check_host: www.youtube.com
+    probe_most: 5                  # doctor.py full probes this many lines of the file
   # CA list yt-dlp checks servers against: system (the machine's store, as curl and git use), certifi (the list
   # bundled with the Python package), or auto (system first; switches by itself to the one that works and remembers).
   ca_certs: auto
@@ -141,6 +149,7 @@ ytdlp:
     # yt-dlp's own clients for a call with a login, without web_embedded: that client needs the video's embed page,
     # and when the page cannot be fetched yt-dlp 2026.11.23 breaks on it and takes the whole call down.
     player_client: "default,-web_embedded"
+    through_proxy: false           # a call through a proxy carries no login: one address per account
   extra_args: []                   # added to every yt-dlp call
 
 doctor:

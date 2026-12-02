@@ -1984,6 +1984,292 @@ def test_account_cookies_in_turn():
             f.unlink(missing_ok=True)
 
 
+def test_reload_page_stale_memory_and_small_client():
+    """Three things a Muse machine showed on 2026-12-02. "The page needs to be reloaded" is a refusal of the machine, a
+    cookie used then rests, and what yt-dlp warned about its other clients is kept. A remembered client that the bot
+    check refuses is no longer asked first. doctor passes over a client that only offers pictures too small to read."""
+    try:
+        from PIL import Image  # noqa: F401
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    import copy
+    import shutil as sh
+    import doctor as D
+    from smflib import ytcookies as YC, ytdlp as Y
+    fakes = ROOT / 'tests' / 'fakes'
+    glob = C.config()
+    keep_tools = {k: list(glob['tools'][k]) for k in ('ffmpeg', 'ffprobe')}
+    glob['tools'].update(ffmpeg=[sys.executable, str(fakes / 'fake_ff.py'), 'ffmpeg'],
+                         ffprobe=[sys.executable, str(fakes / 'fake_ff.py'), 'ffprobe'])
+    cfg = copy.deepcopy(glob)
+    cfg['tools']['ytdlp'] = [sys.executable, str(fakes / 'fake_ytdlp.py')]
+    cfg['ytdlp'].update(pace_s=0, ca_certs='system', fallback_clients=['web_embedded'])
+    url, meta = 'https://www.youtube.com/watch?v=GOODVIDEO01', ['-J', '--skip-download']
+    st = C.state_dir()
+    pool = st / 'youtube_cookies'
+    state_files = [st / n for n in ('yt_client.json', 'yt_block.json', 'yt_cookies.json')]
+    names = ('SMF_FAKE_CLIENT', 'SMF_FAKE_BROKEN', 'SMF_FAKE_NEEDS_LOGIN', 'SMF_FAKE_SMALL_CLIENT', 'SMF_FAKE_BASE', 'SMF_FAKE_LOG')
+    keep = {k: os.environ.get(k) for k in names}
+    for k in names:
+        os.environ.pop(k, None)
+    os.environ['SMF_FAKE_BASE'] = 'http://127.0.0.1:9'
+    reload_page = 'ERROR: [youtube] x: The page needs to be reloaded.'
+    exp = int(time.time() + 86400 * 300)
+    real_others = D.other_clients
+    try:
+        for f in state_files:
+            f.unlink(missing_ok=True)
+        sh.rmtree(pool, ignore_errors=True)
+        assert Y.is_block(reload_page) and Y.block_line(reload_page) == reload_page
+
+        # with a login: the cookie rests, no other account is asked, and the warning about the other client is kept
+        pool.mkdir()
+        for name in ('a.txt', 'b.txt'):
+            (pool / name).write_text('# Netscape HTTP Cookie File\n'
+                                     f'.youtube.com\tTRUE\t/\tTRUE\t{exp}\tLOGIN_INFO\tRELOADPAGE\n'
+                                     f'.youtube.com\tTRUE\t/\tTRUE\t{exp}\t__Secure-3PAPISID\tx\n', encoding='utf-8')
+        os.environ['SMF_FAKE_NEEDS_LOGIN'] = '1'
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert blocked and r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 1: bot_check'], r['attempts']
+        last = r['errors'][-1]
+        assert last['said'] == reload_page and last['warnings'] == ['WARNING: [youtube] x: tv_samsung client: sign in to confirm'], last
+        assert 'warnings' not in r['errors'][0] and YC.summary(cfg)['resting'] == 1 and Y.err_text(r) == reload_page
+        sh.rmtree(pool)
+        for f in state_files:
+            f.unlink(missing_ok=True)
+        os.environ.pop('SMF_FAKE_NEEDS_LOGIN')
+
+        # a client is remembered because it was answered once; the bot check refuses it now: it is not asked first again
+        Y.note_client('tv_simply')
+        os.environ['SMF_FAKE_CLIENT'] = 'nobody'
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert blocked and r['attempts'] == ['direct tv_simply: bot_check', 'direct: bot_check', 'direct web_embedded: bot_check'], r['attempts']
+        assert Y.client_now() is None and Y.client_order(cfg) == [None, 'web_embedded']
+        (st / 'yt_block.json').unlink()
+
+        # doctor: tv_simply is answered, but with 360p only; the next client that offers readable pictures is taken
+        D.other_clients = lambda skip=(): ['android_vr', 'tv_simply', 'tv']
+        os.environ.update(SMF_FAKE_CLIENT='tv_simply,tv', SMF_FAKE_SMALL_CLIENT='tv_simply')
+        rows = D.client_ladder(cfg, url, 480)
+        assert [(c['client'], c['ok'], c.get('too_small')) for c in rows] == [('android_vr', False, None), ('tv_simply', True, True),
+                                                                             ('tv', True, None)], rows
+        assert rows[1]['max_height'] == 360 and rows[2]['max_height'] == 1080
+        y, _timing = D.youtube_probe(cfg)
+        assert y['metadata'] and y['learned_client'] == 'tv' and Y.client_now() == 'tv', y
+        os.environ['SMF_FAKE_CLIENT'] = 'tv_simply'          # only the small one is answered: nothing is learned
+        for f in state_files:
+            f.unlink(missing_ok=True)
+        y, _timing = D.youtube_probe(cfg)
+        assert not y['metadata'] and y['blocked'] and 'learned_client' not in y and Y.client_now() is None, y
+        assert [c.get('too_small') for c in y['other_clients']] == [None, True, None]
+    finally:
+        D.other_clients = real_others
+        glob['tools'].update(keep_tools)
+        for k, v in keep.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        sh.rmtree(pool, ignore_errors=True)
+        for f in state_files:
+            f.unlink(missing_ok=True)
+
+
+def test_proxies_probed_rested_and_taken_in_turn():
+    """Proxies of <state>/proxies.txt are a route only after YouTube refused the machine's own address. Each is probed
+    before use (its handshake and its CONNECT to YouTube, nothing more); one that fails, lets a call down or is refused
+    too rests, and the next is asked. A machine that only gets out through a proxy of its own is told so. No address,
+    name or password of a proxy reaches an output or the state file. (A fake SOCKS5 proxy and a fake machine proxy.)"""
+    import copy
+    import select
+    import shutil as sh
+    import socket
+    import socketserver
+    import threading
+    from smflib import ytcookies as YC, ytdlp as Y, ytproxy as YP
+    asked_for, machine = [], {'mode': 'allow', 'target': None}
+
+    def read(s, n):
+        buf = b''
+        while len(buf) < n:
+            chunk = s.recv(n - len(buf))
+            if not chunk:
+                raise OSError('closed')
+            buf += chunk
+        return buf
+
+    class Socks(socketserver.BaseRequestHandler):            # a SOCKS5 proxy that wants user / secretpw
+        def handle(self):
+            s = self.request
+            try:
+                methods = read(s, read(s, 2)[1])
+                if 2 not in methods:
+                    return s.sendall(b'\x05\xff')
+                s.sendall(b'\x05\x02')
+                user = read(s, read(s, 2)[1])
+                password = read(s, read(s, 1)[0])
+                if (user, password) != (b'user', b'secretpw'):
+                    return s.sendall(b'\x01\x01')
+                s.sendall(b'\x01\x00')
+                read(s, 4)
+                host = read(s, read(s, 1)[0])
+                read(s, 2)
+                asked_for.append(host.decode())
+                s.sendall(b'\x05\x00\x00\x01' + b'\x00' * 6)
+            except OSError:
+                pass
+
+    class Machine(socketserver.BaseRequestHandler):          # the machine's own HTTP proxy: CONNECT, then bytes both ways
+        def handle(self):
+            s = self.request
+            head = b''
+            while b'\r\n\r\n' not in head:
+                chunk = s.recv(1)
+                if not chunk:
+                    return
+                head += chunk
+            if machine['mode'] != 'allow':
+                return s.sendall(b'HTTP/1.1 403 Forbidden\r\n\r\n')
+            up = socket.create_connection(machine['target'], timeout=5)
+            s.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
+            try:
+                while True:
+                    ready, _w, _x = select.select([s, up], [], [], 5)
+                    if not ready:
+                        break
+                    for a, b in ((s, up), (up, s)):
+                        if a in ready:
+                            data = a.recv(4096)
+                            if not data:
+                                return
+                            b.sendall(data)
+            except OSError:
+                pass
+            finally:
+                up.close()
+
+    class Server(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    socks, mach = Server(('127.0.0.1', 0), Socks), Server(('127.0.0.1', 0), Machine)
+    for srv in (socks, mach):
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    sport = socks.server_address[1]
+    machine['target'] = ('127.0.0.1', sport)
+    good, dead = f'socks5h://user:secretpw@127.0.0.1:{sport}', 'socks5h://user:secretpw@127.0.0.1:9'
+    outside = 'socks5h://user:secretpw@proxy.invalid:1080'         # a name this machine cannot reach by itself
+    st = C.state_dir()
+    files = [st / n for n in ('proxies.txt', 'yt_proxies.json', 'yt_block.json', 'yt_client.json', 'yt_cookies.json')]
+    pool, log = st / 'youtube_cookies', TMP / 'fake_proxy.log'
+    cfg = copy.deepcopy(C.config())
+    cfg['tools']['ytdlp'] = [sys.executable, str(ROOT / 'tests' / 'fakes' / 'fake_ytdlp.py')]
+    cfg['ytdlp'].update(pace_s=0, ca_certs='system', fallback_clients=['web_embedded'])
+    cfg['ytdlp']['proxy'] = {'check_timeout_s': 3}
+    url, meta = 'https://www.youtube.com/watch?v=GOODVIDEO01', ['-J', '--skip-download']
+    names = ('SMF_FAKE_CLIENT', 'SMF_FAKE_BROKEN', 'SMF_FAKE_NEEDS_LOGIN', 'SMF_FAKE_PROXY', 'SMF_FAKE_BASE', 'SMF_FAKE_LOG',
+             'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy')
+    keep = {k: os.environ.get(k) for k in names}
+    for k in names:
+        os.environ.pop(k, None)
+    os.environ.update(SMF_FAKE_BASE='http://127.0.0.1:9', SMF_FAKE_LOG=str(log))
+
+    def calls():
+        return [json.loads(ln) for ln in log.read_text(encoding='utf-8').splitlines()] if log.exists() else []
+
+    def fresh(text=None):
+        for f in files:
+            f.unlink(missing_ok=True)
+        if text is not None:
+            (st / 'proxies.txt').write_text(text, encoding='utf-8')
+
+    try:
+        sh.rmtree(pool, ignore_errors=True)
+        fresh(f'# my proxies\n\nuser:secretpw@127.0.0.1:{sport}\nhttp://u:p@10.0.0.1:3128\n')
+        assert YP.lines() == [good, 'http://u:p@10.0.0.1:3128'] and Y.proxies() == YP.lines()
+        # the layouts proxy sellers hand out: host:port:user:pass and user:pass:host:port, with or without a scheme
+        assert YP.normal('socks5://10.1.2.3:23456:user:secretpw') == 'socks5h://user:secretpw@10.1.2.3:23456'
+        assert YP.normal('10.1.2.3:23456:user:p@ss/w') == 'socks5h://user:p%40ss%2Fw@10.1.2.3:23456'
+        assert YP.normal('http://user:secretpw:10.1.2.3:8080') == 'http://user:secretpw@10.1.2.3:8080'
+        assert YP.parse(YP.normal('10.1.2.3:23456:user:p@ss/w')) == ('socks', 'user', 'p@ss/w', '10.1.2.3', 23456)
+        assert YP.parse(good) == ('socks', 'user', 'secretpw', '127.0.0.1', sport) and YP.parse('http://u:p@h')[0] == 'http'
+
+        # the probe: the proxy's handshake and its CONNECT to YouTube; a wrong password and a dead proxy are told apart
+        assert YP.reach(good, cfg) == {'ok': True, 'stage': None, 'error': None} and asked_for == ['www.youtube.com']
+        bad = YP.reach(good.replace('secretpw', 'wrong'), cfg)
+        assert not bad['ok'] and bad['stage'] == 'auth', bad
+        gone = YP.reach(dead, cfg)
+        assert not gone['ok'] and gone['stage'] == 'tcp' and 'secretpw' not in json.dumps(gone), gone
+
+        # a machine that only gets out through a proxy of its own: no connection to the outside proxy, a tunnel would do
+        assert YP.reach(outside, cfg)['stage'] == 'tcp'
+        os.environ['HTTPS_PROXY'] = f'http://127.0.0.1:{mach.server_address[1]}'
+        assert YP.machine_proxy() == ('127.0.0.1', mach.server_address[1], None)
+        assert YP.reach(outside, cfg, through_machine_proxy=True)['ok']
+        fresh(f'{outside}\n{good}\n')
+        rep = YP.probe(cfg)
+        assert rep['how'] == 'direct' and (rep['lines'], rep['probed'], rep['direct'], rep['through_machine_proxy']) == (2, 2, 1, 1), rep
+        assert rep['rows'][0]['direct'].startswith('tcp: ') and rep['rows'][0]['through_machine_proxy'] == 'ok' and rep['rows'][1]['direct'] == 'ok'
+        fresh(f'{outside}\n')
+        assert YP.probe(cfg)['how'] == 'only_through_machine_proxy'
+        machine['mode'] = 'deny'
+        rep = YP.probe(cfg)
+        assert rep['how'] == 'unreachable' and '403' in rep['rows'][0]['through_machine_proxy'], rep
+        told = json.dumps(rep) + (st / 'yt_proxies.json').read_text(encoding='utf-8')
+        assert not any(w in told for w in ('secretpw', 'proxy.invalid', '127.0.0.1')), 'no address, no password'
+        os.environ.pop('HTTPS_PROXY')
+
+        # a machine YouTube answers: no proxy is probed or used
+        fresh(f'{dead}\n{good}\n')
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['attempts'] == ['direct: ok'] and not (st / 'yt_proxies.json').exists()
+
+        # refused on its own address: the dead proxy fails its probe and rests, the next one carries the call
+        os.environ.update(SMF_FAKE_CLIENT='nobody', SMF_FAKE_PROXY='ok')
+        r, blocked = Y.call(url, meta, 40, cfg)
+        assert r['rc'] == 0 and not blocked, r
+        assert r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'proxy 2: ok'], r['attempts']
+        through = [c for c in calls() if '--proxy' in c]
+        assert len(through) == 1 and through[0][through[0].index('--proxy') + 1] == good
+        assert 'secretpw' not in json.dumps([r['attempts'], r['errors']]) and YP.summary(cfg) == {'lines': 2, 'usable': 1, 'resting': 1}
+        assert YP.state_word(cfg) == '1 usable, 1 resting'
+        r, blocked = Y.call(url, meta, 40, cfg)                # the cooldown of the own address: straight to the proxy
+        assert r['rc'] == 0 and r['attempts'] == ['direct: skipped (cooldown)', 'proxy 2: ok'], r['attempts']
+
+        # YouTube refuses the proxy's address too: that proxy rests, and with none left it is a block
+        os.environ['SMF_FAKE_PROXY'] = 'refused'
+        r, blocked = Y.call(url, meta, 40, cfg)
+        assert blocked and r['attempts'] == ['direct: skipped (cooldown)', 'proxy 2: bot_check', 'proxy 2 web_embedded: bot_check'], r['attempts']
+        assert YP.summary(cfg)['usable'] == 0
+        r, blocked = Y.call(url, meta, 40, cfg)
+        assert blocked and r['attempts'] == ['direct: skipped (cooldown)'] and 'no proxy of <state>/proxies.txt can be used' in r['err'], r
+
+        # the proxy lets the call down: no word about YouTube or the video; it rests and the call stays refused
+        fresh(f'{good}\n')
+        Y.note_block(cfg)
+        os.environ['SMF_FAKE_PROXY'] = 'conn'
+        r, blocked = Y.call(url, meta, 40, cfg)
+        assert blocked and r['attempts'] == ['direct: skipped (cooldown)', 'proxy 1: proxy_error'] and YP.summary(cfg)['resting'] == 1, r
+
+        # an account's cookie stays on the machine's own address: the call through a proxy carries no login
+        fresh(f'{good}\n')
+        pool.mkdir()
+        exp = int(time.time() + 86400 * 300)
+        (pool / 'a.txt').write_text(f'# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t{exp}\tLOGIN_INFO\tBOTCHECKED\n'
+                                    f'.youtube.com\tTRUE\t/\tTRUE\t{exp}\t__Secure-3PAPISID\tx\n', encoding='utf-8')
+        os.environ.update(SMF_FAKE_NEEDS_LOGIN='1', SMF_FAKE_PROXY='ok')
+        r, blocked = Y.call(url, meta, 40, cfg)
+        assert r['rc'] == 0 and r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 1: bot_check',
+                                                  'proxy 1: ok'], r['attempts']
+        assert '--cookies' not in [c for c in calls() if '--proxy' in c][-1] and YC.summary(cfg)['resting'] == 1
+    finally:
+        for srv in (socks, mach):
+            srv.shutdown()
+            srv.server_close()
+        for k, v in keep.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        sh.rmtree(pool, ignore_errors=True)
+        for f in files:
+            f.unlink(missing_ok=True)
+
+
 def test_doctor_reading():
     """The parts of doctor.py that turn answers into a verdict."""
     import doctor as D

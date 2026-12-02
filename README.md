@@ -141,7 +141,7 @@ Các file sau nằm trong `~/workspace/shotfinder-state/`, không bao giờ nằ
 | File | Tác dụng |
 |---|---|
 | `config.local.yml` | Ghi đè bất kỳ khóa nào của `config/*.yml`, ví dụ giới hạn thời gian, đường dẫn ffmpeg, hoặc `ytdlp.ca_certs` (`system` / `certifi`) khi muốn ép yt-dlp dùng một kho chứng chỉ |
-| `proxies.txt` | Mỗi dòng một proxy (`socks5://user:pass@host:port`). Chỉ dùng cho yt-dlp khi YouTube chặn |
+| `proxies.txt` | Mỗi dòng một proxy (`socks5://user:pass@host:port`). Chỉ dùng cho yt-dlp khi YouTube từ chối địa chỉ của máy; được dò trước khi dùng (xem mục Proxy bên dưới) |
 | `youtube_cookies/*.txt` | Cookie YouTube dạng Netscape, mỗi tài khoản một file, dùng luân phiên khi YouTube từ chối máy (xem mục bên dưới). File `cookies.txt` đơn lẻ của bản cũ vẫn được tính là một cookie |
 | `serpapi_key.txt` | Một dòng: key của serpapi.com. Dùng làm dự phòng khi engine `youtube` của SearXNG không cho kết quả (xem mục bên dưới) |
 
@@ -195,13 +195,40 @@ Lưu ý khi tạo cookie:
 - Xuất cookie từ một cửa sổ ẩn danh rồi đóng cửa sổ đó mà không đăng xuất. Nếu tiếp tục dùng phiên đó trong trình duyệt, YouTube sẽ đổi cookie và file đã xuất mất hiệu lực.
 - Ai quản lý máy ảo cũng đọc được các file này.
 
-Trên Muse (commit `b323ac4`, 02/12/2026) bước cookie chưa được thử thật: lệnh mang cookie sập vì `web_embedded` như mô tả ở trên, trước khi YouTube kịp trả lời cho tài khoản. Vì vậy vẫn chưa biết cookie có vượt được việc YouTube từ chối IP của máy ảo hay không; `doctor.py full` sẽ cho biết qua `attempts`.
+Trên Muse (commit `8d406a5`, 02/12/2026) cookie có tác dụng nhưng không ổn định. Trong một lần chạy `doctor.py full`, ba lần hỏi bằng ba cookie khác nhau cho ba kết quả: một lần được trả lời đầy đủ (định dạng tới 2160p), một lần yt-dlp sập (`expected string or bytes-like object, got 'NoneType'`), một lần YouTube trả "The page needs to be reloaded". Lần được trả lời là lần đọc siêu dữ liệu; lần tải đoạn 5 giây ngay sau đó thì hỏng. Không đăng nhập, client `tv_simply` được trả lời một lần (chỉ tới 360p) rồi bị bot check ở lần hỏi kế tiếp. Tức là IP của máy ảo vẫn bị YouTube từ chối phần lớn thời gian, có cookie hay không.
+
+Ba điều chỉnh rút ra từ lần chạy đó:
+
+- "The page needs to be reloaded" được tính là YouTube từ chối máy, không phải câu trả lời về video. Cookie đang dùng lúc đó nghỉ 30 phút.
+- Client được nhớ vì từng được trả lời, nếu nay bị bot check thì không còn được hỏi trước.
+- Doctor bỏ qua client chỉ đưa hình nhỏ hơn mức skill đọc frame (`video.fine_height`), và mục `errors` giữ thêm các cảnh báo của yt-dlp về những client khác trong cùng lệnh.
 
 File cookie phải được xuất khi đang ở một trang của `youtube.com`. File xuất từ một trang của `google.com` không có đăng nhập YouTube; skill sẽ đổi tên nó thêm `-error` ngay lần đầu định dùng.
 
 ### Proxy
 
-`proxies.txt` với proxy ngoài, mỗi dòng một proxy. Trên máy chỉ ra mạng được qua proxy riêng của nó (biến `HTTPS_PROXY`), proxy ngoài có thể không kết nối được; chạy lại `doctor.py full` để biết.
+Đặt proxy vào `~/workspace/shotfinder-state/proxies.txt`, mỗi dòng một proxy: `socks5://user:pass@host:port` hoặc `http://user:pass@host:port`. Dòng không ghi giao thức được hiểu là SOCKS5. Hai dạng mà nơi bán proxy hay giao cũng được nhận: `host:port:user:pass` và `user:pass:host:port`, có hoặc không có giao thức ở đầu. Cách dùng theo các quy tắc của crew_v2 (`scripts/visual_stock/yt_proxy.py`).
+
+- **Khi nào dùng:** chỉ sau khi YouTube từ chối địa chỉ của chính máy, hoặc trong lúc địa chỉ đó đang ở thời gian chờ. Khi đó các bước hỏi (client mặc định, client dự phòng) được lặp lại qua proxy.
+- **Dò trước khi dùng:** nối tới proxy, bắt tay bằng tên và mật khẩu của dòng đó, rồi nhờ proxy nối tới `www.youtube.com:443`. Không có gì được gửi tới YouTube. Kết quả được nhớ 10 phút.
+- **Cho nghỉ:** proxy không qua phép dò, làm rớt lệnh, hoặc cũng bị YouTube từ chối thì nghỉ 30 phút; lệnh đó hỏi tiếp proxy kế, tối đa 3 proxy mỗi lệnh, xoay vòng qua danh sách.
+- **Cookie không đi qua proxy:** lệnh đi qua proxy không mang đăng nhập, để mỗi tài khoản chỉ xuất hiện từ một địa chỉ. Đổi bằng `ytdlp.cookies.through_proxy: true`.
+- **Tải đoạn qua proxy:** ffmpeg không dùng được proxy SOCKS, nên lệnh tải một đoạn qua proxy thường hỏng với 403. Khi đó skill tải cả video bằng bộ tải của yt-dlp rồi cắt trên máy, như vẫn làm khi tải đoạn hỏng.
+- Địa chỉ, tên và mật khẩu của proxy không xuất hiện trong báo cáo hay file trạng thái. Proxy được gọi theo số dòng (`proxy 2`).
+
+Máy chỉ ra mạng được qua proxy riêng của nó (biến `HTTPS_PROXY`, như máy Muse) thì không tự nối được tới proxy ngoài. `doctor.py full` có mục `youtube_proxies` cho biết điều đó, dò tối đa 5 dòng đầu của file:
+
+| `how` | Ý nghĩa |
+|---|---|
+| `direct` | Máy nối thẳng được tới proxy; yt-dlp dùng được |
+| `only_through_machine_proxy` | Nối thẳng không được, nhưng proxy của máy chịu mở đường hầm tới proxy ngoài. yt-dlp không dùng được theo cách đó; cần một bộ chuyển tiếp chạy trên máy, skill chưa có |
+| `unreachable` | Không nối được bằng cách nào; `rows` cho biết từng proxy dừng ở bước nào (`tcp`, `tunnel`, `auth`, `connect`) |
+
+Skill không tự dựng đường hầm qua proxy của máy. Proxy đó là lớp kiểm soát của bên vận hành máy ảo, nên việc này chỉ làm khi họ cho phép.
+
+Đã thử với một proxy SOCKS5 giả và một proxy máy giả; client SOCKS5 của skill cho cùng kết quả với client của yt-dlp trên proxy giả đó.
+
+Với proxy thật, từ máy Windows (02/12/2026, yt-dlp 2026.11.23): danh sách 19 proxy SOCKS5 dạng `socks5://host:port:user:pass` được đọc đúng; phép dò cho 17 proxy trả lời (mỗi cái dưới 0,2 giây) và 2 proxy ngắt kết nối ở bước bắt tay, hai cái đó được cho nghỉ. Khi địa chỉ của máy đang ở thời gian chờ, lệnh đọc siêu dữ liệu đi qua proxy được trả lời (40 định dạng, tới 2160p), và lệnh tải cả file nhỏ nhất qua proxy kế tiếp ra một file mp4 4,3 MB trong 7 giây. Danh sách proxy cũ của crew_v2 thì không trả lời bước bắt tay, với cả client của skill lẫn của yt-dlp. Chưa chạy trên Muse.
 
 ## Dự phòng cho engine `youtube`: SerpApi
 
@@ -244,7 +271,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 41 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 43 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.

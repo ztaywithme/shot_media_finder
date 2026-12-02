@@ -104,9 +104,10 @@ def preflight(cfg):
     checks['youtube_cooldown_s'] = round(left) if left > 0 else 0
     if left > 0:
         checks['youtube_cooldown_why'] = block.get('why') or 'ip'
-    from smflib import serpapi, ytcookies
+    from smflib import serpapi, ytcookies, ytproxy
     checks['youtube_backup'] = serpapi.state_word(cfg)       # the stand-in for the `youtube` engine; files only
     checks['youtube_cookies'] = ytcookies.state_word(cfg)    # account cookies in <state>/youtube_cookies/; counts only
+    checks['youtube_proxies'] = ytproxy.state_word(cfg)      # the lines of <state>/proxies.txt; counts only, no probe
     return checks, problems
 
 
@@ -338,7 +339,7 @@ def other_clients(skip=()):
         return [n for n in CLIENT_LADDER if n not in skip][:LADDER_TRIES]
 
 
-def client_ladder(cfg, url):
+def client_ladder(cfg, url, min_height=0):
     """No configured client reads YouTube here (the bot check refused them, or they broke inside yt-dlp): is another
     one answered without sign-in? Stops at the first that is."""
     from smflib import storyboard as SB, ytdlp as Y
@@ -354,7 +355,13 @@ def client_ladder(cfg, url):
                 row.update(max_height=Y.max_height(j), storyboard=bool(SB.pick(j.get('formats'), None)))
             except ValueError:
                 pass
+            # a client that only offers pictures smaller than the frames the skill reads is no way out: go on
+            small = bool(min_height and row.get('max_height') and int(row['max_height']) < int(min_height))
+            if small:
+                row['too_small'] = True
             out.append(row)
+            if small:
+                continue
             break
         out.append({'client': name, 'ok': False, 'error': Y.err_text(r, 140)})
     return out
@@ -370,7 +377,7 @@ def clear_dir(folder):
 
 
 def youtube_probe(cfg):
-    from smflib import ff, storyboard as SB, ytcookies, ytdlp as Y
+    from smflib import ff, storyboard as SB, ytcookies, ytdlp as Y, ytproxy
     url = cfg['doctor']['test_video_url']
     out, timing = {'url': url}, {}
     tmp = C.cache_dir('doctor')
@@ -382,7 +389,7 @@ def youtube_probe(cfg):
     timing['video_meta'] = round(time.monotonic() - t0, 1)
     out.update(ca_certs=Y.ca_source(cfg), client=Y.client_now() or 'default',
                fallback_clients=[str(c) for c in cfg['ytdlp'].get('fallback_clients') or []],
-               cookies=ytcookies.summary(cfg), proxies=len(Y.proxies()),
+               cookies=ytcookies.summary(cfg), proxies=ytproxy.summary(cfg),
                attempts=r.get('attempts') or [])
     failed = r['rc'] != 0 or r['timed_out']
     if failed:
@@ -391,8 +398,8 @@ def youtube_probe(cfg):
         if (blocked or broke) and not out['detail'].startswith('tls_untrusted'):
             # no configured client reads YouTube here (refused by the bot check, or broken inside yt-dlp): is another
             # one answered? The first that is gets remembered for this machine, and the probe goes on with it.
-            out['other_clients'] = client_ladder(cfg, url)
-            works = next((c['client'] for c in out['other_clients'] if c.get('ok')), None)
+            out['other_clients'] = client_ladder(cfg, url, cfg['video']['fine_height'])
+            works = next((c['client'] for c in out['other_clients'] if c.get('ok') and not c.get('too_small')), None)
             if works:
                 Y.note_client(works)
                 (C.state_dir() / 'yt_block.json').unlink(missing_ok=True)
@@ -650,6 +657,11 @@ def main():
         from smflib import serpapi
         backup = report['youtube_backup'] = serpapi.doctor(cfg, cfg['doctor']['test_video_query'])
         checks['youtube_backup'] = serpapi.state_word(cfg)
+        from smflib import ytproxy
+        if ytproxy.lines():
+            # can this machine use the proxies of <state>/proxies.txt at all? Nothing is sent to YouTube for this
+            report['youtube_proxies'] = ytproxy.probe(cfg)
+            checks['youtube_proxies'] = ytproxy.state_word(cfg)
     if args.mode == 'full' and checks.get('searxng'):
         notes, lanes = [], {'image': True, 'video': True}
         if backup.get('enabled') and not backup.get('key'):
@@ -658,6 +670,17 @@ def main():
         elif backup.get('ok') is False:
             notes.append(f"the SerpApi stand-in for the `youtube` engine does not work here: {backup.get('error')}"
                          + (f" ({backup['detail']})" if backup.get('detail') else ''))
+        px = report.get('youtube_proxies') or {}
+        if px.get('how') == 'direct':
+            notes.append(f"{px['direct']} of the {px['probed']} proxies probed answer from this machine: yt-dlp goes "
+                         "through them when YouTube refuses the machine's own address")
+        elif px.get('how') == 'only_through_machine_proxy':
+            notes.append('this machine cannot open a connection to the proxies of <state>/proxies.txt; its own proxy '
+                         'would carry a tunnel to them, but yt-dlp cannot use them that way. That needs a relay on this '
+                         'machine, which the skill does not have')
+        elif px.get('how') == 'unreachable':
+            notes.append('the proxies of <state>/proxies.txt cannot be reached from this machine, neither directly '
+                         'nor through its own proxy (youtube_proxies.rows says where each one stops): no use here')
         try:
             report['registry'] = registry(cfg)
             if not report['registry']['pass']:
@@ -713,7 +736,13 @@ def main():
                 if why:
                     lanes['video'] = False
                     problems.append(why)
-                works = next((c['client'] for c in report['youtube'].get('other_clients') or [] if c.get('ok')), None)
+                works = next((c['client'] for c in report['youtube'].get('other_clients') or []
+                              if c.get('ok') and not c.get('too_small')), None)
+                small = [f"{c['client']} ({c.get('max_height')}p)" for c in report['youtube'].get('other_clients') or []
+                         if c.get('too_small')]
+                if small:
+                    notes.append(f"YouTube answers {', '.join(small)} without sign-in, but with pictures smaller than "
+                                 'the skill reads: not used')
                 broken = broken_clients(report['youtube'].get('attempts'))
                 if broken:
                     notes.append(f"the YouTube player client(s) {', '.join(broken)} break inside yt-dlp on what YouTube "

@@ -31,7 +31,8 @@ from . import common as C
 # player_client: with a login yt-dlp adds web_embedded to its own clients; that one needs the video's embed page, and
 # when the page cannot be fetched (a Muse machine, 2026-12-02) yt-dlp 2026.11.23 dies on it and takes the whole call
 # down, the clients that could have answered included. So the call with a login asks yt-dlp's clients without it.
-DEFAULTS = {'enabled': True, 'tries': 3, 'rest_s': 1800, 'prefer_s': 1800, 'player_client': 'default,-web_embedded'}
+DEFAULTS = {'enabled': True, 'tries': 3, 'rest_s': 1800, 'prefer_s': 1800, 'player_client': 'default,-web_embedded',
+            'through_proxy': False}        # an account stays on the machine's own address: one IP per account
 ERR_SUFFIX = '-error'
 _INVALID = re.compile(r'account cookies are no longer valid|cookies? (have|has) (likely )?been rotated', re.I)
 _DEAD = re.compile(r'account (has been|was) (terminated|suspended|disabled)|this account has been terminated', re.I)
