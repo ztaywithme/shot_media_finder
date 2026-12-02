@@ -2535,15 +2535,23 @@ def test_player_script_named_when_no_page_tells_it():
         # doctor: which pages can be fetched; what iframe_api and the script say becomes the machine's pin
         fresh()
         pg = D.youtube_pages(cfg)
-        assert served == ['/watch', '/iframe_api', script_path], served
-        assert pg['watch_page']['ok'] and pg['iframe_api']['player'] == 'bbbbbbbb' and pg['player_script']['sts'] == '21000', pg
+        assert served[:3] == ['/watch', '/iframe_api', script_path], served
+        assert pg['watch_page']['ok'] and pg['watch_page']['watch_page'] is False, pg       # answered, but not YouTube's page
+        assert pg['iframe_api']['player'] == 'bbbbbbbb' and pg['player_script']['sts'] == '21000', pg
         assert pg['player_tries'] == 1 and pg['player'] == {'pin': new, 'source': 'learned', 'age_days': 0.0}, pg
+        # plain HTTP got the page: it is then asked once the way yt-dlp asks it (where yt-dlp can be imported)
+        through = pg['through_ytdlp']
+        if through.get('ok'):
+            assert list(through['forms']) == ['as_ytdlp'] and through['forms']['as_ytdlp']['ok'] and served[3:] == ['/watch'], through
+        else:
+            assert through['error'].startswith('yt-dlp cannot be used') and len(served) == 3, through
         D.youtube_pages(cfg)                         # the script is fetched again although the player is known
         assert served.count(script_path) == 2
         pg = D.youtube_pages(offline)
         assert not pg['watch_page']['ok'] and pg['watch_page']['tries'] == 2 and pg['watch_page']['error'], pg
         assert not pg['iframe_api']['ok'] and pg['player_script'] == {'ok': None, 'skipped': 'iframe_api named no player'}, pg
         assert pg['player_tries'] == 2 and pg['player']['pin'] == new       # what was learned stays
+        assert pg['through_ytdlp'] == {'skipped': 'plain HTTP does not get the watch page either'}, pg
     finally:
         srv.shutdown()
         srv.server_close()
@@ -2552,6 +2560,98 @@ def test_player_script_named_when_no_page_tells_it():
         sh.rmtree(pool, ignore_errors=True)
         for f in state_files:
             f.unlink(missing_ok=True)
+
+
+def test_watch_page_asked_the_way_ytdlp_asks():
+    """On a Muse machine plain HTTP got the watch page while yt-dlp's own request for it was dropped. doctor asks the
+    page through yt-dlp's network code: once as yt-dlp does, and when that fails in forms that each change one thing,
+    then once more as yt-dlp does. Its note names the form that is answered, or says the drop was chance."""
+    import copy
+    import http.server
+    import importlib.util
+    import threading
+    import urllib.parse
+    import doctor as D
+
+    # the reading, from answers as smflib/ytpages.py gives them
+    no, yes = {'ok': False, 'error': 'TransportError: x'}, {'ok': True, 'status': 200}
+    failing = {'as_ytdlp': no, 'legacy_handler': no, 'plain_address': no, 'plain_headers': no, 'no_cookies': no, 'as_ytdlp_again': no}
+    assert D.page_forms_reading(None) is None and D.page_forms_reading({'skipped': 'x'}) is None
+    assert D.page_forms_reading({'ok': False, 'error': 'yt-dlp cannot be used from this Python'}) is None
+    assert D.page_forms_reading({'http_handler': 'Requests', 'forms': {'as_ytdlp': yes}}) is None
+    said = D.page_forms_reading({'http_handler': 'Requests', 'forms': failing})
+    assert said.endswith('in none of the forms tried') and 'its HTTP handler here: Requests' in said, said
+    said = D.page_forms_reading({'http_handler': 'Requests', 'forms': dict(failing, legacy_handler=yes)})
+    assert said.endswith('It is answered ' + D.PAGE_FORMS['legacy_handler']) and 'prefer-legacy-http-handler' in said, said
+    said = D.page_forms_reading({'http_handler': 'Urllib', 'forms': dict(failing, plain_address=yes, no_cookies=yes,
+                                                                        legacy_handler={'skipped': 'x'})})
+    assert said.endswith(D.PAGE_FORMS['plain_address'] + '; and ' + D.PAGE_FORMS['no_cookies']), said
+    said = D.page_forms_reading({'http_handler': 'Requests', 'forms': dict(failing, plain_headers=yes, as_ytdlp_again=yes)})
+    assert said.endswith('dropped by chance, not for its form'), said
+    if importlib.util.find_spec('yt_dlp') is None:
+        return 'SKIP: yt_dlp not installed (the requests themselves were not made)'
+
+    seen, drop = [], {'when': 'never'}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            u = urllib.parse.urlsplit(self.path)
+            q = dict(urllib.parse.parse_qsl(u.query))
+            seen.append({'query': q, 'agent': self.headers.get('User-Agent'), 'mode': self.headers.get('Sec-Fetch-Mode')})
+            dropped = {'never': False, 'first': len(seen) == 1, 'address': 'has_verified' in q,
+                       'headers': self.headers.get('Sec-Fetch-Mode') is not None}[drop['when']]
+            if dropped:                              # the connection is closed without an answer, as that proxy did
+                self.close_connection = True
+                return
+            body = b'<html>ytInitialPlayerResponse = {};</html>'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cfg = copy.deepcopy(C.config())
+    cfg['ytdlp'].update(pace_s=0, ca_certs='system')
+    url = f'http://127.0.0.1:{srv.server_address[1]}/watch?v=GOODVIDEO01'
+    extra = ('legacy_handler', 'plain_address', 'plain_headers', 'no_cookies', 'as_ytdlp_again')
+
+    def forms(when):
+        seen.clear()
+        drop['when'] = when
+        t = D.ytdlp_page_forms(cfg, url)
+        assert t.get('ok') and t['yt_dlp'] and t['http_handler'] in ('Requests', 'Urllib'), t
+        return t, {k: bool(v.get('ok')) for k, v in t['forms'].items() if 'skipped' not in v}
+
+    try:
+        # answered as yt-dlp asks it: one request, with what yt-dlp adds to the address and its browser headers
+        t, ok = forms('never')
+        assert ok == {'as_ytdlp': True} and len(seen) == 1 and D.page_forms_reading(t) is None, t
+        row = t['forms']['as_ytdlp']
+        assert row['status'] == 200 and row['watch_page'] is True and row['bytes'] == 42, row
+        assert seen[0]['query'] == {'v': 'GOODVIDEO01', 'bpctr': '9999999999', 'has_verified': '1'} and seen[0]['mode'] == 'navigate', seen
+
+        # the address with yt-dlp's two parameters is dropped: only the form without them is answered
+        t, ok = forms('address')
+        assert [k for k in extra if ok.get(k)] == ['plain_address'] and not ok['as_ytdlp'], t
+        assert t['forms']['as_ytdlp']['error'] and D.page_forms_reading(t).endswith(D.PAGE_FORMS['plain_address']), t
+
+        # yt-dlp's browser headers are dropped: only the form with two plain headers is answered, and it carries them
+        t, ok = forms('headers')
+        assert [k for k in extra if ok.get(k)] == ['plain_headers'], t
+        plain = [s for s in seen if s['mode'] is None]
+        assert len(plain) == 1 and plain[0]['agent'] == C.UA and plain[0]['query'].get('has_verified') == '1', seen
+
+        # dropped once: every later form is answered, the repeat included, and the note says it was chance
+        t, ok = forms('first')
+        assert not ok['as_ytdlp'] and ok['as_ytdlp_again'] and D.page_forms_reading(t).endswith('not for its form'), t
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_doctor_reading():

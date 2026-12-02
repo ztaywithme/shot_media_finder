@@ -3,8 +3,9 @@
 
   doctor.py preflight   fast, run before every shot: tools, Python modules, SearXNG (started when it is down), disk
   doctor.py full        preflight + engine registry against config/engines.yml + one live query per engine group
-                        + one real picture download + who signs TLS on this network + a YouTube probe (metadata,
-                        storyboard sheet, 5 s section; when YouTube refuses the IP, a few other player clients)
+                        + one real picture download + who signs TLS on this network + which YouTube pages the
+                        machine can fetch (plain HTTP; the watch page also the way yt-dlp asks it) + a YouTube probe
+                        (metadata, storyboard sheet, 5 s section; when YouTube refuses the IP, a few other clients)
                         + the SerpApi stand-in for the `youtube` engine when a key is there (what the account has
                         left, and one live search: one paid search). Writes <state>/measured.json.
   doctor.py video --url URL [--from 5 --to 10]
@@ -376,25 +377,66 @@ def clear_dir(folder):
             p.unlink(missing_ok=True)
 
 
+PAGE_FORMS = {'legacy_handler': "through yt-dlp's urllib handler (--compat-options prefer-legacy-http-handler)",
+              'plain_address': 'without the bpctr and has_verified parameters yt-dlp adds to the address',
+              'plain_headers': "with two plain headers instead of yt-dlp's browser headers",
+              'no_cookies': "without yt-dlp's consent and PREF cookies"}
+
+
+def ytdlp_page_forms(cfg, url):
+    """The watch page asked through yt-dlp's own network code, one request per form, no login
+    (smflib/ytpages.py, with the yt_dlp module of the Python that runs this script)."""
+    from smflib import ytdlp as Y
+    script = pathlib.Path(__file__).resolve().parent / 'smflib' / 'ytpages.py'
+    gap = min(1.0, float(cfg['ytdlp'].get('pace_s') or 0))
+    r = C.run([sys.executable, script, '--url', url, '--ca', Y.ca_source(cfg), '--timeout', 12, '--ua', C.UA, '--gap', gap], 150)
+    answer = [ln for ln in C.scrub(r['out'] or '').splitlines() if ln.startswith('{')]
+    try:
+        return json.loads(answer[-1])
+    except (IndexError, ValueError):
+        return {'ok': False, 'error': 'timeout' if r['timed_out'] else (C.scrub(C.tail(r['err'], 300)) or f"exit {r['rc']}")}
+
+
+def page_forms_reading(t):
+    """What the forms of ytdlp_page_forms say, in one sentence; None when yt-dlp's own request was answered."""
+    forms = (t or {}).get('forms') or {}
+    if not forms or (forms.get('as_ytdlp') or {}).get('ok'):
+        return None
+    start = (f"plain HTTP gets the watch page from this machine, yt-dlp's own request for it does not "
+             f"(youtube_pages.through_ytdlp; its HTTP handler here: {t.get('http_handler')})")
+    if (forms.get('as_ytdlp_again') or {}).get('ok'):
+        return start + ', but the same request was answered a moment later: dropped by chance, not for its form'
+    passed = [k for k in PAGE_FORMS if (forms.get(k) or {}).get('ok')]
+    if passed:
+        return start + '. It is answered ' + '; and '.join(PAGE_FORMS[k] for k in passed)
+    return start + ', in none of the forms tried'
+
+
 def youtube_pages(cfg):
     """Which YouTube pages this machine can fetch at all: plain HTTP, no login, one request each.
     watch_page: a call without a login needs it. iframe_api: names the player script YouTube uses now.
     player_script: every call that reads formats downloads it. What the last two say becomes this machine's pin for
-    the player (smflib/ytplayer.py), so the YouTube probe that follows already uses it."""
+    the player (smflib/ytplayer.py), so the YouTube probe that follows already uses it.
+    through_ytdlp: when plain HTTP gets the watch page, the same page asked the way yt-dlp asks it; when that fails,
+    in a few more forms that each change one thing (ytdlp_page_forms)."""
     from smflib import ytplayer
     s = ytplayer.settings(cfg)
     watch = str(cfg['doctor']['test_video_url']).replace('https://www.youtube.com', str(s['base_url']).rstrip('/'), 1)
-    _text, row = ytplayer._fetch(watch, float(s['timeout_s']), 8_000_000)
+    text, row = ytplayer._fetch(watch, float(s['timeout_s']), 8_000_000)
     if not row['ok']:                                # a connection this machine's proxy drops may come the next time
-        _text, again = ytplayer._fetch(watch, float(s['timeout_s']), 8_000_000)
+        text, again = ytplayer._fetch(watch, float(s['timeout_s']), 8_000_000)
         row = {**again, 'tries': 2}
+    if row['ok']:
+        row['watch_page'] = 'ytInitialPlayerResponse' in (text or '')      # the page itself, not a consent page
     got = ytplayer.refresh(cfg, force=True, script_always=True)
     tries = 1
     if not got.get('ok'):
         got, tries = ytplayer.refresh(cfg, force=True, script_always=True), 2
     return {'watch_page': row, 'iframe_api': got.get('iframe_api'),
             'player_script': got.get('player_script') or {'ok': None, 'skipped': 'iframe_api named no player'},
-            'player_tries': tries, 'player': ytplayer.summary(cfg)}
+            'player_tries': tries, 'player': ytplayer.summary(cfg),
+            'through_ytdlp': (ytdlp_page_forms(cfg, watch) if row['ok']
+                              else {'skipped': 'plain HTTP does not get the watch page either'})}
 
 
 def youtube_probe(cfg):
@@ -436,6 +478,8 @@ def youtube_probe(cfg):
         if failed:
             return out, timing
     j = json.loads(r['out'])
+    if r.get('errors') and not out.get('errors'):
+        out['errors'] = r['errors']                  # what the steps before the one that was answered said
     out.update(metadata=True, max_height=Y.max_height(j), subtitles=Y.sub_track(j)[1])
     sb = SB.pick(j.get('formats'), cfg['video']['coarse_max_step_s']) or SB.pick(j.get('formats'), None)
     if sb:
@@ -763,6 +807,9 @@ def main():
                                  '(youtube_pages.iframe_api): the one named to yt-dlp is the pin shipped with the skill '
                                  '(youtube_pages.player). YouTube drops old players after a while; an update of the '
                                  'skill brings a newer pin')
+                reading = page_forms_reading(pages.get('through_ytdlp'))
+                if reading:
+                    notes.append(reading)
             except Exception as e:  # noqa: BLE001
                 notes.append(f'YouTube page check failed: {type(e).__name__}: {e}'[:160])
             try:

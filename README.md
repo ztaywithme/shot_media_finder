@@ -231,7 +231,29 @@ Cách xử lý: skill tự nói cho yt-dlp biết phiên bản player (tham số
 
 `doctor.py full` có thêm mục `youtube_pages`: thử tải bằng HTTP thường, không đăng nhập, ba thứ là trang xem video (`watch_page`), `iframe_api` và file player (`player_script`), mỗi thứ kèm kết quả, số byte và thời gian. Mục `player` cho biết phiên bản đang dùng, nguồn (`shipped` là bản đi kèm skill, `learned` là bản máy tự học) và tuổi tính bằng ngày.
 
-Chưa kiểm chứng được trọn đường có đăng nhập trên máy Windows: với các trang bị chặn giả lập và có kèm phiên bản player, yt-dlp đã qua được bước player, nhưng YouTube trả "Sign in to confirm you're not a bot" cho client `tv_samsung` của cookie thử, và client `web` chỉ nhận định dạng SABR mà yt-dlp không tải được. Cùng cookie đó, cùng dạng lệnh, buổi sáng cùng ngày được trả lời đầy đủ. Phần không đăng nhập thì đã kiểm chứng: kèm phiên bản player, client `tv_samsung` trả 25 định dạng tới 2160p.
+Đã kiểm chứng trên Muse (commit `81c8c33`, 02/12/2026): lệnh có cookie kèm phiên bản player được trả lời ngay lần đầu (`direct cookie 2: ok`), định dạng tới 2160p, có storyboard, tải được đoạn 5 giây ở 854×480, bốn bước ffmpeg đều chạy; `doctor.py full` không còn lỗi nào và `lanes.video` là `true`. Muse tải được file player (2,6 MB trong 1,6 giây) và tự học được phiên bản hiện hành. Đó là một video thử của doctor; chưa có shot thật nào chạy lại.
+
+Trên máy Windows thì chưa đi được trọn đường có đăng nhập: với các trang bị chặn giả lập và có kèm phiên bản player, yt-dlp qua được bước player, nhưng YouTube trả "Sign in to confirm you're not a bot" cho client `tv_samsung` của cookie thử, và client `web` chỉ nhận định dạng SABR mà yt-dlp không tải được. Cùng cookie đó, cùng dạng lệnh, buổi sáng cùng ngày được trả lời đầy đủ. Phần không đăng nhập thì đã kiểm chứng: kèm phiên bản player, client `tv_samsung` trả 25 định dạng tới 2160p.
+
+#### Vì sao yt-dlp không tải được trang mà HTTP thường tải được
+
+Lần chạy trên Muse ở commit `81c8c33` cho thấy một điểm lạ: HTTP thường tải được trang xem video (1,4 MB trong 1,3 giây), nhưng ngay sau đó yt-dlp vẫn không tải được trang và hai lần hỏi không đăng nhập đều bị bot check. Tức là trang không bị chặn với mọi chương trình. Nếu tìm ra chỗ khác nhau và chỉnh được, YouTube có thể chạy trên Muse mà không cần cookie.
+
+Vì vậy mục `youtube_pages` có thêm `through_ytdlp`: trang xem video được hỏi bằng chính bộ mạng của yt-dlp (`scripts/smflib/ytpages.py`), không đăng nhập, mỗi dạng một yêu cầu. Dạng đầu là `as_ytdlp`, đúng như yt-dlp gửi. Nếu dạng đó được trả lời thì dừng. Nếu không, hỏi thêm năm dạng, mỗi dạng chỉ đổi một thứ:
+
+| Dạng | Đổi gì so với `as_ytdlp` |
+|---|---|
+| `legacy_handler` | Đi qua bộ `urllib` của yt-dlp thay cho `requests` (tùy chọn `--compat-options prefer-legacy-http-handler`) |
+| `plain_address` | Bỏ hai tham số `bpctr` và `has_verified` mà yt-dlp thêm vào địa chỉ |
+| `plain_headers` | Chỉ hai header thường (`User-Agent`, `Accept`) thay cho bộ header giả trình duyệt |
+| `no_cookies` | Bỏ hai cookie đồng ý và `PREF` mà yt-dlp tự đặt |
+| `as_ytdlp_again` | Không đổi gì: hỏi lại dạng đầu, để biết lần rớt có phải ngẫu nhiên không |
+
+`http_handler` cho biết yt-dlp trên máy đó đi qua bộ nào (`Requests` trên Muse; `Urllib` khi máy không có `requests` đủ mới). Doctor ghi một dòng trong `notes` nói dạng nào được trả lời. Bước này chỉ chạy khi HTTP thường tải được trang.
+
+Trên máy Windows, với yt-dlp 2026.11.23 và bộ `requests` như trên Muse, cả sáu dạng đều được YouTube trả lời (trang đầy đủ, khoảng 1,4 MB mỗi lần). Vậy dạng nào hỏng trên Muse là do mạng của máy đó chứ không do dạng yêu cầu tự nó sai.
+
+Mục `youtube.errors` nay có cả khi lần hỏi cuối thành công, để xem được các lần hỏi trước đó đã nói gì.
 
 ### Proxy
 
@@ -314,7 +336,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 45 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 46 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.
