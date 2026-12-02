@@ -4,4 +4,6 @@ __pycache__/
 # machine-specific files never belong in the repository
 cookies.txt
 proxies.txt
+serpapi_key.txt
+*_api_key.txt
 config.local.yml

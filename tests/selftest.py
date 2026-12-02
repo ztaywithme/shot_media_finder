@@ -30,9 +30,11 @@ sys.path.insert(0, str(ROOT / 'install'))
 from smflib import common as C              # noqa: E402
 from smflib import ff, scoring, searx, storyboard as SB, vtt     # noqa: E402
 
-# SearXNG must never be reached from a test: point it at a closed port.
+# SearXNG and SerpApi must never be reached from a test: point them at a closed port, and drop a key of this machine.
 # One media per shot unless a test asks for more: the shipped default (three) has a test of its own.
-(C.state_dir() / 'config.local.yml').write_text('searxng:\n  url: "http://127.0.0.1:9"\nresult:\n  min_media: 1\n',
+os.environ.pop('SERPAPI_API_KEY', None)
+(C.state_dir() / 'config.local.yml').write_text('searxng:\n  url: "http://127.0.0.1:9"\nresult:\n  min_media: 1\n'
+                                                'video:\n  youtube_backup:\n    url: "http://127.0.0.1:9"\n',
                                                 encoding='utf-8')
 
 SHOT = {
@@ -1243,6 +1245,187 @@ def test_video_lane_end_to_end():
         assert sum(1 for c in meta if c[-1].endswith('GOODVIDEO01')) == 1, 'metadata is fetched once per video, then read from the cache'
         refused = [c for c in meta if c[-1].endswith('BLOCKEDVID1')]        # the default clients, then each fallback client
         assert len(refused) == 2 and 'youtube:player_client=web_embedded' in refused[1] and len(meta) == 3, meta
+    finally:
+        srv.shutdown()
+
+
+def test_serpapi_rows_and_scrub():
+    """A SerpApi answer becomes rows the video filter reads like an engine's; a key in a URL never survives scrub()."""
+    from smflib import serpapi
+    data = {'video_results': [
+        {'title': 'Cassette deck demo', 'link': 'https://www.youtube.com/watch?v=AAAAAAAAAAA', 'video_id': 'AAAAAAAAAAA',
+         'channel': {'name': 'Tape Films'}, 'published_date': '6y ago', 'views': 1200, 'length': '15:33',
+         'description': 'A deck plays.', 'thumbnail': {'static': 'https://i.ytimg.com/vi/AAAAAAAAAAA/hq.jpg'}},
+        {'title': 'Radio now', 'link': 'https://www.youtube.com/watch?v=LIVELIVE001', 'extensions': ['LIVE']},
+        {'title': 'no link'}],
+        'shorts_results': [{'title': 'a Short', 'link': 'https://www.youtube.com/shorts/SSSSSSSSSSS'}],
+        'playlist_results': [{'title': 'a list', 'link': 'https://www.youtube.com/playlist?list=PL1'}]}
+    r = serpapi.rows(data)
+    assert len(r) == 1 and r[0]['engine'] == 'serpapi' and r[0]['author'] == 'Tape Films' and r[0]['length'] == '15:33', r
+    assert r[0]['content'] == '6y ago · 1200 views · A deck plays.' and r[0]['thumbnail'].endswith('hq.jpg'), r
+    kept, count, _dropped = searx.process(r, 'video', 8, {}, None, set(), allowed_hosts=['youtube.com'], shot_dur=5)
+    assert kept[0]['key'] == 'yt:AAAAAAAAAAA' and kept[0]['length_s'] == 933.0 and count == {'serpapi': 1}, kept
+    assert serpapi.rows({'error': "YouTube hasn't returned any results for this query."}) == []
+    assert C.scrub('GET https://serpapi.com/search.json?engine=youtube&api_key=SECRET123&q=x failed') == \
+        'GET https://serpapi.com/search.json?engine=youtube&api_key=***&q=x failed'
+    assert serpapi.settings({'video': {'youtube_backup': {'queries': 1}}})['params']['sp'] == 'EgIQAQ=='
+
+
+def test_youtube_backup_through_serpapi():
+    """The `youtube` engine gives nothing → the round's queries go to YouTube's search through SerpApi (a fake one
+    here). Not when the engine answers, not without a key; an answer is paid for once; a spent account pauses it;
+    with SearXNG down the round lives on what the stand-in found."""
+    try:
+        import yaml
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    import hashlib
+    import http.server
+    import threading
+    import urllib.parse
+    from smflib import serpapi
+    key = 'TESTKEYabcdef0123456789TESTKEYabcdef0123456789'
+    mode = {'searx': 'yt_silent', 'serp': 'ok'}
+    asked = []                                   # every search the fake SerpApi was sent
+
+    def video(q, n, title, length='10:00'):
+        vid = 'S%d' % n + hashlib.md5(q.encode()).hexdigest()[:9]
+        return {'title': title, 'link': f'https://www.youtube.com/watch?v={vid}', 'video_id': vid, 'length': length,
+                'channel': {'name': 'Archive Films'}, 'published_date': '6y ago', 'views': 100, 'description': 'period footage'}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def answer(self, code, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            u = urllib.parse.urlsplit(self.path)
+            p = urllib.parse.parse_qs(u.query)
+            if u.path == '/search':                                  # SearXNG
+                if mode['searx'] == 'down':
+                    return self.answer(500, {})
+                rows = [{'engine': 'google videos', 'url': 'https://www.youtube.com/watch?v=GOOGLEVID01',
+                         'title': 'hi-fi stereo cassette deck tour', 'length': '8:00'}]
+                if mode['searx'] == 'yt_ok':
+                    rows.append({'engine': 'youtube', 'url': 'https://www.youtube.com/watch?v=YTENGINE001',
+                                 'title': 'stereo cassette deck in a den', 'length': '6:00'})
+                return self.answer(200, {'results': rows, 'unresponsive_engines':
+                                         [['youtube', 'timeout']] if mode['searx'] == 'yt_silent' else []})
+            if u.path in ('/search.json', '/account.json'):          # SerpApi
+                if p.get('api_key') != [key]:
+                    return self.answer(401, {'error': 'Invalid API key. Your API key should be here: https://serpapi.com/manage-api-key'})
+                if u.path == '/account.json':
+                    return self.answer(200, {'plan_name': 'Free Plan', 'searches_per_month': 250, 'total_searches_left': 241,
+                                             'account_rate_limit_per_hour': 250, 'this_hour_searches': 1})
+                asked.append(p)
+                if mode['serp'] == 'spent':
+                    return self.answer(429, {'error': 'Your account has run out of searches.'})
+                q = p['search_query'][0]
+                return self.answer(200, {'search_metadata': {'status': 'Success'}, 'video_results': [
+                    video(q, 1, f'{q} period film'), video(q, 2, f'{q} blink', length='0:03'), {'title': 'no link here'}],
+                    'shorts_results': [{'title': 'a Short', 'link': 'https://www.youtube.com/shorts/SSSSSSSSSSS'}]})
+            self.send_error(404)
+
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f'http://127.0.0.1:{srv.server_address[1]}'
+        st_dir = TMP / 'state_backup'
+        st_dir.mkdir()
+        (st_dir / 'config.local.yml').write_text(yaml.safe_dump({
+            'searxng': {'url': base, 'query_gap_s': 0}, 'result': {'min_media': 1},
+            'video': {'youtube_backup': {'url': base}}}), encoding='utf-8')
+        env = dict(os.environ, SMF_STATE=str(st_dir), SMF_OUT=str(TMP / 'out_backup'))
+        keyfile = st_dir / 'serpapi_key.txt'
+        keyfile.write_text(key + '\n', encoding='utf-8')
+
+        def search(sid, *hints):
+            (st_dir / 'active.json').unlink(missing_ok=True)
+            rc, j = cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid, allowed_sources=['youtube_real'],
+                                                                     search_hints=list(hints))), env=env)
+            assert rc == 0 and j['lanes'] == ['video'], j
+            return cli('search.py', '--lane', 'video', env=env)
+
+        # the engine does not answer: the first two of the three queries go to SerpApi
+        rc, j = search('bk_s01', 'den stereo cassette deck 1980', 'walnut hi-fi rack footage', 'never sent to the stand-in')
+        b = j.get('youtube_backup')
+        assert rc == 0 and b == {'used': True, 'why': 'youtube: timeout', 'searches': 2, 'results': 4, 'kept': 2}, j
+        assert j['engines'][-1] == 'serpapi' and j['kept_per_engine'] == {'google videos': 1, 'serpapi': 2}, j
+        assert j['dropped'] == {'duplicate': 2, 'too_short': 2}, j['dropped']
+        mine = [c for c in j['candidates'] if c['engines'] == ['serpapi']]
+        assert len(mine) == 2 and all(c['author'] == 'Archive Films' and c['length_s'] == 600.0 for c in mine), j['candidates']
+        # the two go out at the same time, so their order at the service is not fixed
+        assert sorted(a['search_query'][0] for a in asked) == ['den stereo cassette deck 1980', 'walnut hi-fi rack footage'], asked
+        assert all(a['engine'] == ['youtube'] and a['sp'] == ['EgIQAQ=='] and a['gl'] == ['us'] for a in asked), asked
+        state_text = (st_dir / 'shots' / 'bk_s01' / 'state.json').read_text(encoding='utf-8')
+        assert key not in json.dumps(j) and key not in state_text, 'the key stays in its file'
+        r = cli('shot.py', 'finish', '--force', env=env)[1]['result']
+        assert r['search']['video']['youtube_backup'] == [{'round': 1, 'used': True, 'why': 'youtube: timeout',
+                                                           'searches': 2, 'kept': 2}], r['search']
+
+        # the same questions for another shot: answered from the cache, nothing is paid twice
+        rc, j = search('bk_s02', 'den stereo cassette deck 1980', 'walnut hi-fi rack footage')
+        b = j['youtube_backup']
+        assert rc == 0 and b['used'] and b['searches'] == 0 and b['cached'] == 2 and b['kept'] == 2 and len(asked) == 2, (j, len(asked))
+
+        # the engine answers: the stand-in is not asked and not mentioned
+        mode['searx'] = 'yt_ok'
+        rc, j = search('bk_s03', 'kitchen radio 1979 footage', 'fm tuner dial closeup')
+        assert rc == 0 and 'youtube_backup' not in j and j['kept_per_engine'] == {'google videos': 1, 'youtube': 1}, j
+        assert len(asked) == 2
+
+        # no key on this machine: the round goes on as it always did, and says why nothing stood in
+        mode['searx'] = 'yt_silent'
+        keyfile.unlink()
+        rc, j = search('bk_s04', 'record shop 1982 footage', 'turntable stylus closeup')
+        assert rc == 0 and j['youtube_backup'] == {'used': False, 'why': 'youtube: timeout', 'reason': 'no_key'}, j
+        assert j['new_candidates'] == 1 and len(asked) == 2
+
+        # the account is spent: noted once, then not asked again until the pause is over
+        keyfile.write_text(key, encoding='utf-8')
+        mode['serp'] = 'spent'
+        rc, j = search('bk_s05', 'boombox street 1984 footage', 'cassette single rack')
+        b = j['youtube_backup']
+        assert rc == 0 and b == {'used': False, 'why': 'youtube: timeout', 'reason': 'quota',
+                                 'detail': 'Your account has run out of searches.', 'paused_min': 360}, j
+        assert len(asked) == 4 and C.read_json(st_dir / 'serpapi_block.json')['why'] == 'quota'
+        mode['serp'] = 'ok'
+        rc, j = search('bk_s06', 'car stereo 1983 footage', 'graphic equalizer sliders')
+        b = j['youtube_backup']
+        assert rc == 0 and b['used'] is False and b['reason'] == 'quota' and 0 < b['paused_min'] <= 360 and len(asked) == 4, j
+
+        # SearXNG itself is down: the round lives on what the stand-in found; without it the round fails as before
+        (st_dir / 'serpapi_block.json').unlink()
+        mode['searx'] = 'down'
+        rc, j = search('bk_s07', 'tape duplication plant 1981', 'cassette shells conveyor')
+        b = j.get('youtube_backup') or {}
+        assert rc == 0 and b.get('used') and b['why'] == 'searxng does not answer' and b['kept'] == 2, j
+        assert all(c['engines'] == ['serpapi'] for c in j['candidates']) and j['errors'], j
+        keyfile.unlink()
+        rc, j = search('bk_s08', 'hi-fi shop window 1980', 'receiver dial glow')
+        assert rc == 1 and j['error'] == 'searxng_down', j
+
+        # doctor: the account (free) and one live search; a refused key is named and never printed
+        cfg = json.loads(json.dumps(C.config()))
+        cfg['video']['youtube_backup']['url'] = base
+        os.environ['SERPAPI_API_KEY'] = key
+        try:
+            d = serpapi.doctor(cfg, 'diner footage')
+            assert d['ok'] and d['account']['searches_left'] == 241 and d['results'] == 2 and d['with_length'] == 2, d
+            assert serpapi.state_word(cfg) == 'ready'
+            os.environ['SERPAPI_API_KEY'] = 'WRONGKEYWRONGKEYWRONGKEY'
+            d = serpapi.doctor(cfg, 'diner footage')
+            assert d['ok'] is False and d['error'] == 'bad_key' and 'WRONGKEY' not in json.dumps(d), d
+        finally:
+            os.environ.pop('SERPAPI_API_KEY', None)
+        assert serpapi.state_word(cfg) == 'no key'
     finally:
         srv.shutdown()
 

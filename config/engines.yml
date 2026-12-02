@@ -91,6 +91,24 @@ video:
     - engines: [youtube, google videos, bing videos, brave.videos, duckduckgo videos]
     - engines: [vimeo, dailymotion, wikicommons.videos]
       api: [archive_org]
+  # Stand-in for the `youtube` engine. When that engine gives no result for any query of its round (it does not
+  # answer, it is suspended, its answer is empty, or SearXNG itself is down), the round's queries go to YouTube's own
+  # search through serpapi.com. It needs a key in <state>/serpapi_key.txt; without one nothing changes.
+  # One query is one paid search (the free plan has 250 a month). Answers are kept for searxng.cache_ttl_s.
+  youtube_backup:
+    enabled: true
+    for_engine: youtube
+    url: "https://serpapi.com"
+    queries: 2                         # searches spent per round at most (the round's first queries)
+    timeout_s: 12
+    cooldown_s: 21600                  # after "out of searches" or a refused key it is not asked for this long
+    retry_s: 300                       # after a network or server error
+    # sp is YouTube's filter token for "videos only". Without it playlists, Shorts and channels take most of the
+    # page and the ranking is much worse.
+    params:
+      sp: "EgIQAQ=="
+      gl: us
+      hl: en
   # Results on other hosts are dropped: yt-dlp support and footage quality are unknown there.
   allowed_hosts:
     - youtube.com

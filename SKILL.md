@@ -34,6 +34,7 @@ Find one real video clip for a shot of a visual plan. If no clip passes, find on
 ### Video lane
 
 1. `search.py --lane video`. It lists new candidates in reading order and names `unresponsive_engines`. When the titles already show that some candidates cannot serve the shot (a modern explainer where period footage is asked, another subject), dismiss them without downloading anything: `shot.py shortlist --lane video --keep v03,v08 --reject-rest OFF_INTENT` keeps the named ones in that reading order and rejects every other unread one.
+   When the `youtube` engine gave nothing in this round, the script asks YouTube's own search through SerpApi by itself and says so in `youtube_backup`: `used: true` means candidates of the engine `serpapi` stand in for it, read them like any other. `used: false` names in `reason` why nothing stood in (`no_key`, `quota`, `bad_key`, `unreachable`); there is nothing for you to do about it, go on with the candidates you have and report the `reason` with the result.
 2. For the next unread candidate, `video_meta.py --cand vNN`. Read title, uploader, date, description and chapters. Decide the source kind:
    - `original`: the footage itself (period film, newsreel, advert, home movie, the uploader's own camera).
    - `compilation`: a recent explainer, documentary or nostalgia video narrated over pictures taken from elsewhere.
@@ -130,6 +131,7 @@ In `--obs` write what is actually visible: subjects, readable text, brands and m
 - `media.file` is the clip or picture in `~/workspace/shotfinder-out/<shot_id>/`. `alternates` lists the other candidates that passed; those within the wanted number have their file there too (`clip_2.mp4`, `image_3.jpg`). `lanes` gives each lane's own outcome.
 - `media.fallback` is set when the clip is smaller than the source could give: the download at full height failed and a lower height, or a cut from the fine section, was used. `media.fallback_reason` says what failed. Report both.
 - `unread` holds the first 10 candidates nobody judged; `unread_total` is how many there were.
+- `search.video.youtube_backup` is there when the `youtube` engine gave nothing in a round: whether SerpApi stood in (`used`), why it was needed (`why`), how many searches it cost (`searches`) and how many candidates it gave (`kept`).
 - A shot that ended on `time_limit` or `blocked` keeps its cache. `shot.py begin --force` starts it again and reuses downloaded metadata and search answers.
 
 ## A whole plan
@@ -145,6 +147,6 @@ In `--obs` write what is actually visible: subjects, readable text, brands and m
 ## Where things are
 
 - This folder: `SKILL.md`, `skill.yaml`, `config/` (engine groups, blocklist, thresholds and time limits), `scripts/`, `install/`, `tests/`.
-- State: `~/workspace/shotfinder-state/` (shot states, caches, `installed_commit`, optional `proxies.txt`, `cookies.txt`, `config.local.yml`).
+- State: `~/workspace/shotfinder-state/` (shot states, caches, `installed_commit`, optional `proxies.txt`, `cookies.txt`, `serpapi_key.txt`, `config.local.yml`). Never print the content of these files.
 - Results: `~/workspace/shotfinder-out/<shot_id>/result.json` and the media file.
 - SearXNG: `~/workspace/searxng-test/`, served at `http://127.0.0.1:8888`.

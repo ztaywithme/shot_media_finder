@@ -9,7 +9,7 @@ Muse đọc hình và chấm điểm. Script lo phần còn lại: tìm qua Sear
 | Thư mục / file | Nội dung |
 |---|---|
 | `SKILL.md`, `skill.yaml` | Quy trình và metadata theo định dạng của Muse (SKILL.md không có frontmatter) |
-| `config/engines.yml` | Địa chỉ SearXNG, danh sách engine bật/tắt, nhóm engine theo lượt, số kết quả mỗi engine |
+| `config/engines.yml` | Địa chỉ SearXNG, danh sách engine bật/tắt, nhóm engine theo lượt, số kết quả mỗi engine, dự phòng cho engine `youtube` |
 | `config/blocklist.yml` | Domain, kênh YouTube, từ khóa tiêu đề bị loại. Domain gồm bốn nhóm: kho ảnh có watermark, trang ảnh AI, sàn thương mại và rao vặt, mạng xã hội. Dạng `ten.*` chặn một tên ở mọi đuôi quốc gia (`ebay.*` chặn cả `ebay.co.uk`) |
 | `config/thresholds.yml` | Ngưỡng chấm, ngưỡng độ phân giải, giới hạn thời gian, lệnh gọi ffmpeg và yt-dlp |
 | `scripts/` | Các lệnh Muse chạy (`shot.py`, `search.py`, `video_*.py`, `image_*.py`, `doctor.py`, `update.py`) và thư viện `smflib/` |
@@ -143,6 +143,7 @@ Các file sau nằm trong `~/workspace/shotfinder-state/`, không bao giờ nằ
 | `config.local.yml` | Ghi đè bất kỳ khóa nào của `config/*.yml`, ví dụ giới hạn thời gian, đường dẫn ffmpeg, hoặc `ytdlp.ca_certs` (`system` / `certifi`) khi muốn ép yt-dlp dùng một kho chứng chỉ |
 | `proxies.txt` | Mỗi dòng một proxy (`socks5://user:pass@host:port`). Chỉ dùng cho yt-dlp khi YouTube chặn |
 | `cookies.txt` | Cookie YouTube dạng Netscape. Nên dùng tài khoản phụ |
+| `serpapi_key.txt` | Một dòng: key của serpapi.com. Dùng làm dự phòng khi engine `youtube` của SearXNG không cho kết quả (xem mục bên dưới) |
 
 ## Khi YouTube chặn IP của máy
 
@@ -165,6 +166,35 @@ Nếu không client nào qua, máy đó cần một trong hai file ở bảng tr
 - `cookies.txt` của một tài khoản YouTube. Dùng tài khoản phụ: tài khoản có thể bị khóa, và ai quản lý máy ảo cũng đọc được file này.
 - `proxies.txt` với proxy ngoài. Trên máy chỉ ra mạng được qua proxy riêng của nó (biến `HTTPS_PROXY`), proxy ngoài có thể không kết nối được; chạy lại `doctor.py full` để biết.
 
+## Dự phòng cho engine `youtube`: SerpApi
+
+Khi engine `youtube` của SearXNG không cho kết quả nào ở mọi truy vấn của lượt tìm video (không trả lời, bị tạm ngưng, trả rỗng, hoặc SearXNG không chạy), `search.py` tự gửi các truy vấn đó tới tìm kiếm của chính YouTube qua serpapi.com. Muse không phải làm gì thêm. Engine `youtube` có kết quả thì SerpApi không được gọi, kể cả khi kết quả ít.
+
+Đặt key trên máy (một lần, key lấy ở trang quản lý key của SerpApi):
+
+```bash
+printf '%s\n' 'KEY_CỦA_BẠN' > ~/workspace/shotfinder-state/serpapi_key.txt && chmod 600 ~/workspace/shotfinder-state/serpapi_key.txt
+```
+
+Máy không có file này thì skill chạy như trước. Key không vào repo, không xuất hiện trong báo cáo, file trạng thái hay cache. SerpApi chỉ nhận key qua tham số URL, nên skill không bao giờ đưa URL của nó vào thông báo lỗi. Trên máy Muse, proxy của máy ảo đọc được lưu lượng nên thấy key; nên dùng key của gói miễn phí và đổi key khi cần.
+
+- Mỗi lượt tìm video gửi tối đa 2 truy vấn (`video.youtube_backup.queries`), mỗi truy vấn là một lượt tính tiền; gói miễn phí có 250 lượt mỗi tháng. Kết quả được lưu 24 giờ như các truy vấn khác, kể cả kết quả rỗng, nên tìm lại một shot trong thời gian đó không tốn lượt.
+- Truy vấn gửi kèm bộ lọc "chỉ video" của YouTube (`sp: EgIQAQ==`). Không có bộ lọc này, trang kết quả lẫn playlist, Shorts và kênh, và thứ hạng kém hẳn.
+- Kết quả thành ứng viên của engine `serpapi`, có sẵn thời lượng và tên kênh, đi qua đúng các bộ lọc của mọi engine (blocklist, trùng, quá ngắn, quá dài, tối đa 8 ứng viên mỗi engine).
+- Hết lượt hoặc key bị từ chối thì skill ghi nhận và thôi gọi trong 6 giờ (lỗi mạng: 5 phút); shot chạy tiếp với các engine còn lại.
+- SerpApi chỉ thay phần tìm. Tải video vẫn do yt-dlp: nếu YouTube chặn IP của máy thì phần đó vẫn bị chặn.
+
+Báo cáo:
+
+| Ở đâu | Nội dung |
+|---|---|
+| `search.py`, mục `youtube_backup` | Chỉ có khi engine `youtube` không cho kết quả. `used` (có thay được không), `why` (vì sao cần), `searches` (số lượt đã gửi), `kept` (số ứng viên giữ lại). Khi `used` là `false`: `reason` là `no_key`, `quota`, `bad_key`, `unreachable` hoặc `no_time` |
+| Kết quả của shot, `search.video.youtube_backup` | Các lượt tìm đã cần đến dự phòng |
+| `doctor.py preflight`, `checks.youtube_backup` | `ready`, `no key`, `off`, hoặc đang tạm ngưng và còn bao nhiêu phút |
+| `doctor.py full`, mục `youtube_backup` | Số lượt còn lại của tài khoản (hỏi miễn phí) và một lượt tìm thử thật, tốn 1 lượt mỗi lần chạy. Lượt tìm thử thành công thì bỏ trạng thái tạm ngưng |
+
+Tắt hẳn: đặt `video.youtube_backup.enabled: false` trong `config.local.yml`.
+
 ## Chạy bài thử
 
 ```powershell
@@ -177,7 +207,8 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 33 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 37 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Chưa chạy trên Muse: chưa biết từ máy ảo có gọi được serpapi.com không, `doctor.py full` sẽ báo.
 - Đọc metadata thật của một video YouTube qua code của skill, và chọn đúng storyboard 320×180, 5 giây mỗi ô.
 - Mở shot từ file `vs_sequence_plan.json` thật (201 shot).
 - Phần chẩn đoán TLS của `doctor.py` (trực tiếp và qua một proxy CONNECT dựng tạm), và yt-dlp thật đọc metadata bằng kho chứng chỉ của máy.

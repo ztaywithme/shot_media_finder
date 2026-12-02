@@ -194,5 +194,6 @@ def tail(text, n=300):
 
 
 def scrub(text):
-    """Proxy credentials never leave the machine."""
-    return re.sub(r'://[^/@\s:]+:[^/@\s]+@', '://***@', text or '')
+    """Proxy credentials and API keys never leave the machine."""
+    text = re.sub(r'://[^/@\s:]+:[^/@\s]+@', '://***@', text or '')
+    return re.sub(r'(api_key=)[^&\s"\'<>]+', r'\1***', text)

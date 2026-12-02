@@ -9,6 +9,9 @@
 Each round asks one group of engines (config/engines.yml). Results are filtered by the blocklist, duplicates are removed,
 each engine keeps at most per_engine results. The answer lists `unresponsive_engines`; a suspended engine is simply
 missing from this round, the next round uses other engines.
+
+Video lane: when the `youtube` engine gives no result for any query of its round, the same queries go to YouTube's own
+search through SerpApi (video.youtube_backup, a key in <state>/serpapi_key.txt). The answer says so in `youtube_backup`.
 """
 from __future__ import annotations
 
@@ -23,6 +26,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from smflib import common as C          # noqa: E402
 from smflib import iatext               # noqa: E402
 from smflib import searx                # noqa: E402
+from smflib import serpapi              # noqa: E402
 from smflib import shotstate as SS      # noqa: E402
 from smflib import stills               # noqa: E402
 
@@ -233,6 +237,19 @@ def main():
                 return []
 
         per_query, on_topic, off_query = [], {}, {}
+
+        def take(results, q):
+            """One answer to one query → its rows without the engines that answered another question."""
+            rows, share, off = searx.split_off_query(results, q)
+            for eng, (hits, total) in share.items():
+                have = on_topic.setdefault(eng, [0, 0])
+                have[0], have[1] = have[0] + hits, have[1] + total
+            for eng in off:
+                off_query[eng] = off_query.get(eng, 0) + share[eng][1]
+            return rows
+
+        bc = serpapi.settings(cfg)
+        answered = main_rows = 0             # SearXNG answers of this round; results of the engine the stand-in is for
         gap = float(sx.get('query_gap_s') or 0)
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
             text_futs = [ex.submit(ask_text, q) for q in text_queries]
@@ -247,19 +264,26 @@ def main():
                     errors.append(f'{q[:40]}: {err}')
                     continue
                 cached += 1 if resp.get('_cached') else 0
-                rows, share, off = searx.split_off_query(resp.get('results') or [], q)
-                per_query.append(rows)
-                for eng, (hits, total) in share.items():
-                    have = on_topic.setdefault(eng, [0, 0])
-                    have[0], have[1] = have[0] + hits, have[1] + total
-                for eng in off:
-                    off_query[eng] = off_query.get(eng, 0) + share[eng][1]
+                answered += 1
+                main_rows += sum(1 for r in resp.get('results') or []
+                                 if bc['for_engine'] in (r.get('engines') or [r.get('engine')]))
+                per_query.append(take(resp.get('results') or [], q))
                 for item in resp.get('unresponsive_engines') or []:
                     name, why = (item + [''])[:2] if isinstance(item, list) else (str(item), '')
                     unresponsive[str(name)] = str(why)
             for f in api_futs:
                 per_query.append(f.result())
             per_query = [f.result() for f in text_futs] + per_query      # scanned pages are read first
+
+        # The `youtube` engine gave nothing in this round (it does not answer, it is suspended, its answer is empty,
+        # or SearXNG itself is down): YouTube's own search through SerpApi stands in for it, with the same queries.
+        backup = None
+        if lane == SS.VIDEO and bc['for_engine'] in g['engines'] and not main_rows:
+            eng = bc['for_engine']
+            why = (f"{eng}: {unresponsive[eng] or 'no answer'}" if eng in unresponsive
+                   else 'searxng does not answer' if not answered else f'{eng}: no results')
+            found, backup = serpapi.backup(queries, cfg, lambda: st.left(3), why)
+            per_query += [rows for rows in (take(r, q) for q, r in found) if rows]
 
         if g['engines'] and not per_query and errors:
             st.note = 'searxng unreachable'
@@ -284,12 +308,18 @@ def main():
         if lane == SS.VIDEO:
             L['order'] = list(L.get('order') or []) + ids
         st.note = f'round {rnd}: {len(ids)} new'
+        if backup:
+            if backup.get('used'):
+                backup['kept'] = count.get(serpapi.ENGINE, 0)
+            L.setdefault('backup', []).append({'round': rnd, **{k: backup[k] for k in ('used', 'why', 'reason', 'searches', 'kept')
+                                                               if k in backup}})
 
         if off_query:
             dropped['off_query_engine'] = sum(off_query.values())
         L['off_query'] = sorted(set(L.get('off_query') or []) | set(off_query))
         out = {'ok': True, 'lane': lane, 'round': rnd, 'rounds_total': len(groups), 'group': g['name'],
-               'engines': g['engines'] + g['api'] + ([iatext.ENGINE] if text_queries else []), 'queries': queries,
+               'engines': (g['engines'] + g['api'] + ([iatext.ENGINE] if text_queries else [])
+                           + ([serpapi.ENGINE] if backup and backup.get('used') else [])), 'queries': queries,
                'new_candidates': len(ids),
                'kept_per_engine': count, 'dropped': dropped, 'unresponsive_engines': unresponsive,
                # per engine: [results showing a word of their query, results]; an engine far below its
@@ -304,6 +334,10 @@ def main():
                'volumes': [{k: v for k, v in vol.items() if v not in (None, 0)} for vol in list(volumes.values())[:8]] or None,
                'start_words': starts or None,
                'errors': [C.scrub(e)[:160] for e in errors] or None, 'served_from_cache': cached or None}
+        if backup:
+            # only when the `youtube` engine gave nothing: did YouTube's search through SerpApi stand in for it (`used`),
+            # why it was needed (`why`) and, when it could not help, why not (`reason`)
+            out['youtube_backup'] = backup
         if lane == SS.VIDEO:
             top = s.read_max()
             out['candidates'] = [{'id': cid, 'title': c['title'][:90], 'author': c.get('author'), 'length_s': c.get('length_s'),

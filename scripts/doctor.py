@@ -4,8 +4,9 @@
   doctor.py preflight   fast, run before every shot: tools, Python modules, SearXNG (started when it is down), disk
   doctor.py full        preflight + engine registry against config/engines.yml + one live query per engine group
                         + one real picture download + who signs TLS on this network + a YouTube probe (metadata,
-                        storyboard sheet, 5 s section; when YouTube refuses the IP, a few other player clients).
-                        Writes <state>/measured.json.
+                        storyboard sheet, 5 s section; when YouTube refuses the IP, a few other player clients)
+                        + the SerpApi stand-in for the `youtube` engine when a key is there (what the account has
+                        left, and one live search: one paid search). Writes <state>/measured.json.
   doctor.py video --url URL [--from 5 --to 10]
                         one video in depth: the formats this machine is given, yt-dlp's warnings, what the skill
                         picks at each height, and a real section download at each height. For "why is the clip small?"
@@ -99,6 +100,8 @@ def preflight(cfg):
     checks['youtube_cooldown_s'] = round(left) if left > 0 else 0
     if left > 0:
         checks['youtube_cooldown_why'] = block.get('why') or 'ip'
+    from smflib import serpapi
+    checks['youtube_backup'] = serpapi.state_word(cfg)       # the stand-in for the `youtube` engine; files only
     return checks, problems
 
 
@@ -529,8 +532,20 @@ def main():
         C.emit(report, 0 if report.get('ok') else 1)
     checks, problems = preflight(cfg)
     report = {'ok': not problems, 'checks': checks, 'problems': problems}
+    backup = None
+    if args.mode == 'full':
+        # the stand-in for the `youtube` engine does not need SearXNG: it is probed even when SearXNG is down
+        from smflib import serpapi
+        backup = report['youtube_backup'] = serpapi.doctor(cfg, cfg['doctor']['test_video_query'])
+        checks['youtube_backup'] = serpapi.state_word(cfg)
     if args.mode == 'full' and checks.get('searxng'):
         notes, lanes = [], {'image': True, 'video': True}
+        if backup.get('enabled') and not backup.get('key'):
+            notes.append('no SerpApi key in <state>/serpapi_key.txt: when the `youtube` engine gives nothing, nothing '
+                         'stands in for it')
+        elif backup.get('ok') is False:
+            notes.append(f"the SerpApi stand-in for the `youtube` engine does not work here: {backup.get('error')}"
+                         + (f" ({backup['detail']})" if backup.get('detail') else ''))
         try:
             report['registry'] = registry(cfg)
             if not report['registry']['pass']:

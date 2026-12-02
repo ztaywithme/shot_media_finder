@@ -584,8 +584,10 @@ def cmd_finish(args):
         'alternates': [media_entry(s, c, out_shot if n <= want else None, n)
                        for n, c in enumerate(chosen[1:], 2)][:max(4, want - 1)],
         'lanes': outcomes, 'rejected': rejected, 'unread': unread, 'unread_total': unread_total,
+        # `youtube_backup`: the rounds in which the `youtube` engine gave nothing, and whether SerpApi stood in for it
         'search': {lane: {'rounds_done': L['rounds_done'], 'rounds_total': L['rounds_total'],
-                          'queries': L.get('queries') or [], 'unresponsive_engines': L.get('unresponsive') or []}
+                          'queries': L.get('queries') or [], 'unresponsive_engines': L.get('unresponsive') or [],
+                          **({'youtube_backup': L['backup']} if L.get('backup') else {})}
                    for lane, L in d['lanes'].items()},
         'time': {'limit_s': d['limit_s'], 'used_s': round(s.used(), 1), 'stopped_by': 'time_limit' if timed else None},
         'skill_commit': skill_commit(),
