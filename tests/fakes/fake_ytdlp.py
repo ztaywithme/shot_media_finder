@@ -8,6 +8,8 @@
                 the way yt-dlp does on a network that re-signs TLS (system = --compat-options no-certifi was passed)
   $SMF_FAKE_CLIENT  the only YouTube player client that is answered ("default" = none named); others get the bot check
   a URL containing NOEMBED cannot be read by the web_embedded client (an answer about the video, not a bot check)
+  $SMF_FAKE_BROKEN  a player client that dies inside the extractor, as yt-dlp 2026.11.23 did with web_embedded on a
+                Muse machine ("default" = the call that names no client, "*" = every client)
 Every call is appended to $SMF_FAKE_LOG as a JSON list of its arguments.
 """
 import json
@@ -39,6 +41,12 @@ only_client = os.environ.get('SMF_FAKE_CLIENT')
 client = ([a.split('=', 1)[1] for a in argv if a.startswith('youtube:player_client=')] or [None])[-1]   # the last one wins
 if 'NOEMBED' in url and client == 'web_embedded':
     sys.stderr.write('ERROR: [youtube] x: This video is unavailable\n')
+    sys.exit(1)
+broken = os.environ.get('SMF_FAKE_BROKEN')
+if broken and broken in ('*', client or 'default') and 'youtube' in url:
+    sys.stderr.write("ERROR: [youtube] x: An extractor error has occurred. (caused by KeyError('INNERTUBE_CONTEXT')); "
+                     'please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the '
+                     'appropriate issue template. Confirm you are on the latest version using  yt-dlp -U\n')
     sys.exit(1)
 if 'BLOCKED' in url or (only_client and (client or 'default') != only_client):
     sys.stderr.write("ERROR: [youtube] x: Sign in to confirm you're not a bot. Use --cookies for authentication.\n")

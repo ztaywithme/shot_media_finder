@@ -155,11 +155,16 @@ YouTube có thể đòi đăng nhập để xác nhận không phải bot ("Sign
 
 Client `web_embedded` không đọc được video mà chủ kênh tắt quyền nhúng. Video đó bị loại như một ứng viên lỗi, không tính là YouTube chặn.
 
+Một client cũng có thể bị sập ngay trong yt-dlp ("An extractor error has occurred"). Lỗi đó không nói gì về video, nên skill hỏi tiếp client kế tiếp, như sau một lần bot check. Nếu client kế tiếp trả lời thì máy nhớ client đó. Nếu các client còn lại bị bot check thì coi là YouTube chặn. Nếu mọi client đều sập thì đó là lỗi của yt-dlp, không tính là chặn và không có thời gian chờ.
+
+Trường hợp này xảy ra trên Muse ngày 02/12/2026 với yt-dlp 2026.11.23 (bản mới nhất lúc đó): YouTube trả cho IP của máy ảo một trang nhúng không có phần cấu hình, và `web_embedded` sập với `KeyError('INNERTUBE_CONTEXT')` ở mọi video. Vì `web_embedded` là client máy đó đang nhớ, bản skill trước dừng ngay ở lỗi này và không hỏi client nào khác, nên nhánh video hỏng hoàn toàn.
+
 Mục `youtube` của báo cáo `doctor.py full` cho biết:
 
-- `attempts`: từng lần hỏi và kết quả, ví dụ `direct: bot_check`, `direct web_embedded: ok`.
+- `attempts`: từng lần hỏi và kết quả, ví dụ `direct web_embedded: client_error`, `direct: bot_check`, `direct tv_simply: ok`.
 - `client`: client máy này đang dùng.
-- `other_clients`: chỉ có khi mọi client đã cấu hình đều bị từ chối. Doctor thử thêm vài client khác; nếu một client qua, thêm tên nó vào `ytdlp.fallback_clients`.
+- `other_clients`: chỉ có khi không client đã cấu hình nào đọc được YouTube (bị từ chối hoặc bị sập). Doctor thử thêm tối đa 5 client khác và dừng ở client đầu tiên trả lời.
+- `learned_client`: client doctor vừa tìm được. Máy nhớ nó trong `yt_client.json` và dùng ngay từ đó, không cần sửa cấu hình. Muốn giữ nó sau khi thư mục state bị xóa thì thêm tên vào `ytdlp.fallback_clients` trong `config.local.yml`.
 
 Nếu không client nào qua, máy đó cần một trong hai file ở bảng trên:
 
@@ -207,8 +212,9 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 37 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
-- Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Chưa chạy trên Muse: chưa biết từ máy ảo có gọi được serpapi.com không, `doctor.py full` sẽ báo.
+- 38 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
+- Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Đọc metadata thật của một video YouTube qua code của skill, và chọn đúng storyboard 320×180, 5 giây mỗi ô.
 - Mở shot từ file `vs_sequence_plan.json` thật (201 shot).
 - Phần chẩn đoán TLS của `doctor.py` (trực tiếp và qua một proxy CONNECT dựng tạm), và yt-dlp thật đọc metadata bằng kho chứng chỉ của máy.

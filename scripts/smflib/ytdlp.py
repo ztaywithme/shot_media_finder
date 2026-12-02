@@ -22,6 +22,11 @@ from . import ff
 from . import searx
 
 BLOCK_MARKS = ('sign in to confirm you', 'not a bot', 'http error 429', 'too many requests')
+# yt-dlp's words for "the extractor itself broke": a player client that cannot cope with what YouTube sent this
+# machine. It says nothing about the video, so another client is asked. Seen on a Muse machine with yt-dlp 2026.11.23:
+# YouTube answered that IP's embed page without the page configuration, and web_embedded died on it with
+# "An extractor error has occurred. (caused by KeyError('INNERTUBE_CONTEXT'))".
+CLIENT_MARKS = ('an extractor error has occurred', 'please report this issue on')
 CERT_MARKS = ('certificate_verify_failed', 'certificate verify failed')
 CA_SOURCES = ('system', 'certifi')
 
@@ -38,6 +43,11 @@ def is_block(text):
 def is_cert_error(text):
     low = (text or '').lower()
     return any(m in low for m in CERT_MARKS)
+
+
+def is_client_error(text):
+    low = (text or '').lower()
+    return any(m in low for m in CLIENT_MARKS) and not is_cert_error(text)
 
 
 def err_text(r, n=300):
@@ -82,12 +92,14 @@ def note_client(client):
 
 def client_order(cfg):
     """Player clients to ask, in order. yt-dlp's default set comes first and ytdlp.fallback_clients follow; the one
-    remembered for this machine moves to the front. A later client is asked only after the bot check refused the
-    one before it, never after an answer about the video itself."""
+    remembered for this machine moves to the front (it may be one doctor.py full found outside that list). A later
+    client is asked only after the one before it was refused by the bot check or broke inside yt-dlp, never after an
+    answer about the video itself."""
     names = [None] + [str(c) for c in cfg['ytdlp'].get('fallback_clients') or []]
     got = client_now()
-    if got in names[1:]:
-        names.remove(got)
+    if got and re.fullmatch(r'[a-z][a-z0-9_]{1,30}', str(got)):
+        if got in names:
+            names.remove(got)
         names.insert(0, got)
     return names
 
@@ -165,9 +177,11 @@ def cli(cfg, extra, ca=None):
 
 def call(url, extra, timeout, cfg):
     """Run yt-dlp direct, then through proxies when YouTube blocks. → (run result, blocked: bool)
-    On each route the bot check moves on to the next player client (client_order) before the route counts as
-    refused. blocked also covers a YouTube certificate that neither CA list trusts: the lane must stop asking YouTube.
-    The result's 'attempts' lists every answer, e.g. ['direct: bot_check', 'direct web_embedded: ok']."""
+    On each route the bot check moves on to the next player client (client_order), and so does a client that broke
+    inside yt-dlp (client_error). The route counts as refused when no client could read YouTube and the bot check
+    answered at least one of them; clients that all broke are an error, not a block. blocked also covers a YouTube
+    certificate that neither CA list trusts: the lane must stop asking YouTube.
+    The result's 'attempts' lists every answer, e.g. ['direct web_embedded: client_error', 'direct: ok']."""
     yt = is_youtube(url)
     t_end = time.monotonic() + float(timeout)
     pxs = proxies()[:int(cfg['ytdlp']['proxy_tries'])] if yt else []
@@ -199,7 +213,8 @@ def call(url, extra, timeout, cfg):
         if yt:
             pace(cfg, left)
         via = 'direct' if px is None else f'proxy {pxs.index(px) + 1}'
-        refused = False                              # the bot check answered every client on this route
+        refused = False                              # no client on this route could read YouTube
+        bot_checks = 0                               # … and how many of them the bot check answered
         for n, client in enumerate(clients):
             if n and t_end - time.monotonic() < 6:   # not every client was asked: that is no verdict on the route
                 last, refused = dict(no_time), False
@@ -226,12 +241,16 @@ def call(url, extra, timeout, cfg):
                 return r, False
             if yt and is_block(r['err']):
                 trail.append(f'{label}: bot_check')
+                refused, bot_checks = True, bot_checks + 1
+                continue
+            if yt and len(clients) > 1 and not r['timed_out'] and is_client_error(r['err']):
+                trail.append(f'{label}: client_error')       # this client broke: it says nothing about the video
                 refused = True
                 continue
             trail.append(f"{label}: {'timeout' if r['timed_out'] else 'error'}")
             refused = False                          # an answer about this video, not about this machine
             break
-        if not refused:
+        if not (refused and bot_checks):             # clients that all broke are yt-dlp's trouble, not a refused IP
             break
         blocked = True
         if px is None:

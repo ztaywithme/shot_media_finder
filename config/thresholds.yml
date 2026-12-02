@@ -120,10 +120,14 @@ ytdlp:
   # bundled with the Python package), or auto (system first; switches by itself to the one that works and remembers).
   ca_certs: auto
   # YouTube player clients asked, in this order, after its bot check ("Sign in to confirm you're not a bot") refused
-  # yt-dlp's default ones. The client that answers is remembered per machine and asked first from then on.
+  # yt-dlp's default ones, or after a client broke inside yt-dlp (an extractor error: it says nothing about the
+  # video). The client that answers is remembered per machine and asked first from then on.
   # web_embedded: answered without sign-in, up to 1080p with storyboards, from a Muse machine whose IP the default
   # clients and android_vr were refused on (doctor.py full, 2026-12-01). It cannot read a video whose owner switched
-  # embedding off. When every client here is refused, doctor.py full tries others and names one in `notes`.
+  # embedding off. On 2026-12-02, with yt-dlp 2026.11.23, it broke on that machine for every video
+  # (KeyError('INNERTUBE_CONTEXT'): YouTube sent the embed page without its configuration).
+  # When no client here reads YouTube, doctor.py full tries others; the first that answers is remembered for the
+  # machine (<state>/yt_client.json) and named in `notes`.
   fallback_clients: [web_embedded]
   extra_args: []                   # added to every yt-dlp call
 

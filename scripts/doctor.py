@@ -35,7 +35,8 @@ from smflib import common as C          # noqa: E402
 CA_ENV = ('SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS')
 PROXY_ENV = ('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy')
 # YouTube player clients worth a try when the default ones are refused, most promising first.
-CLIENT_LADDER = ('android_vr', 'web_embedded', 'tv_simply', 'mweb', 'ios', 'android', 'web_music')
+CLIENT_LADDER = ('android_vr', 'web_embedded', 'tv_simply', 'tv', 'web_safari', 'mweb', 'ios', 'android', 'web_music')
+LADDER_TRIES = 5
 
 
 def version(cmd):
@@ -328,14 +329,14 @@ def other_clients(skip=()):
         from yt_dlp.extractor.youtube._video import YoutubeIE
         usable = {n for n, c in INNERTUBE_CLIENTS.items() if not c.get('REQUIRE_AUTH')}
         default = set(getattr(YoutubeIE, '_DEFAULT_CLIENTS', ()))
-        return [n for n in CLIENT_LADDER if n in usable and n not in default and n not in skip][:4]
+        return [n for n in CLIENT_LADDER if n in usable and n not in default and n not in skip][:LADDER_TRIES]
     except Exception:  # noqa: BLE001      (yt-dlp internals moved: try the names as they are)
-        return [n for n in CLIENT_LADDER if n not in skip][:4]
+        return [n for n in CLIENT_LADDER if n not in skip][:LADDER_TRIES]
 
 
 def client_ladder(cfg, url):
-    """YouTube refused the default and the fallback clients: does it answer another one without sign-in?
-    Stops at the first that does."""
+    """No configured client reads YouTube here (the bot check refused them, or they broke inside yt-dlp): is another
+    one answered without sign-in? Stops at the first that is."""
     from smflib import storyboard as SB, ytdlp as Y
     out = []
     for name in other_clients({str(c) for c in cfg['ytdlp'].get('fallback_clients') or []}):
@@ -379,11 +380,25 @@ def youtube_probe(cfg):
                fallback_clients=[str(c) for c in cfg['ytdlp'].get('fallback_clients') or []],
                cookies=(C.state_dir() / 'cookies.txt').exists(), proxies=len(Y.proxies()),
                attempts=r.get('attempts') or [])
-    if r['rc'] != 0 or r['timed_out']:
+    failed = r['rc'] != 0 or r['timed_out']
+    if failed:
         out.update(metadata=False, blocked=blocked, detail=Y.err_text(r, 500))
-        if blocked and not out['detail'].startswith('tls_untrusted'):
+        broke = any(str(a).endswith('client_error') for a in out['attempts'])
+        if (blocked or broke) and not out['detail'].startswith('tls_untrusted'):
+            # no configured client reads YouTube here (refused by the bot check, or broken inside yt-dlp): is another
+            # one answered? The first that is gets remembered for this machine, and the probe goes on with it.
             out['other_clients'] = client_ladder(cfg, url)
-        return out, timing
+            works = next((c['client'] for c in out['other_clients'] if c.get('ok')), None)
+            if works:
+                Y.note_client(works)
+                (C.state_dir() / 'yt_block.json').unlink(missing_ok=True)
+                r, blocked = Y.call(url, ['-J', '--skip-download'], 60, cfg)
+                out['attempts'] = out['attempts'] + (r.get('attempts') or [])
+                failed = r['rc'] != 0 or r['timed_out']
+                if not failed:
+                    out.update(client=works, learned_client=works, blocked=False, detail=None)
+        if failed:
+            return out, timing
     j = json.loads(r['out'])
     out.update(metadata=True, max_height=Y.max_height(j), subtitles=Y.sub_track(j)[1])
     sb = SB.pick(j.get('formats'), cfg['video']['coarse_max_step_s']) or SB.pick(j.get('formats'), None)
@@ -496,6 +511,20 @@ def video_debug(cfg, url, a, b):
     return out
 
 
+def broken_clients(attempts):
+    """The player clients that broke inside yt-dlp, read from a call's `attempts`
+    ('direct web_embedded: client_error', 'proxy 1: client_error'). 'default' = the call that named no client."""
+    out = set()
+    for a in attempts or []:
+        label, _sep, verdict = str(a).rpartition(': ')
+        if verdict != 'client_error':
+            continue
+        words = label.split()
+        rest = words[2:] if words[:1] == ['proxy'] else words[1:]
+        out.add(rest[0] if rest else 'default')
+    return sorted(out)
+
+
 def youtube_problem(y):
     """One sentence when the video lane cannot use YouTube from this machine, else None."""
     if not y.get('metadata'):
@@ -503,8 +532,14 @@ def youtube_problem(y):
         if detail.startswith('tls_untrusted'):
             return ('YouTube: no CA list on this machine trusts the certificate this network presents (see tls.hosts '
                     'for who signed it); yt-dlp cannot read YouTube')
+        broke = [a for a in y.get('attempts') or [] if str(a).endswith('client_error')]
         if y.get('blocked'):
-            return 'YouTube refuses this IP (bot check / HTTP 429); yt-dlp cannot read YouTube from here right now'
+            return ('YouTube refuses this IP (bot check / HTTP 429); yt-dlp cannot read YouTube from here right now'
+                    + ('. A player client also broke inside yt-dlp instead of answering (youtube.attempts)' if broke else ''))
+        if broke:
+            return ('every YouTube player client asked broke inside yt-dlp on what YouTube sends this machine (an '
+                    f'extractor error, not a bot check): {detail[:160]}. Update yt-dlp (pip install -U "yt-dlp[default]") '
+                    'and run doctor.py full again')
         return f'YouTube metadata failed: {detail[:200]}'
     if not y.get('section') and not y.get('whole_video'):
         return (f"YouTube metadata works but no download does. Section: {str(y.get('section_detail') or '')[:160]} | "
@@ -602,7 +637,15 @@ def main():
                     lanes['video'] = False
                     problems.append(why)
                 works = next((c['client'] for c in report['youtube'].get('other_clients') or [] if c.get('ok')), None)
-                if works:
+                broken = broken_clients(report['youtube'].get('attempts'))
+                if broken:
+                    notes.append(f"the YouTube player client(s) {', '.join(broken)} break inside yt-dlp on what YouTube "
+                                 'sends this machine (an extractor error, not a bot check); another client is asked instead')
+                if works and report['youtube'].get('learned_client') == works:
+                    notes.append(f'YouTube answers the player client "{works}" without sign-in: this machine uses it from '
+                                 'now on (<state>/yt_client.json). Add it to ytdlp.fallback_clients in config.local.yml to '
+                                 'keep it when the state folder is emptied')
+                elif works:
                     notes.append(f'YouTube answers the player client "{works}" without sign-in: add it to '
                                  'ytdlp.fallback_clients and run doctor.py full again')
                 elif report['youtube'].get('other_clients'):

@@ -1592,6 +1592,93 @@ def test_ytdlp_client_fallback():
         block.unlink(missing_ok=True)
 
 
+def test_ytdlp_client_that_breaks():
+    """A player client that dies inside yt-dlp says nothing about the video: the next client is asked. It is a block
+    only when the bot check answered another client. doctor then finds a client that works and the machine keeps it.
+    (A Muse machine, 2026-12-02: the remembered web_embedded died with KeyError('INNERTUBE_CONTEXT') on every video.)"""
+    try:
+        from PIL import Image  # noqa: F401
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    import copy
+    import doctor as D
+    from smflib import ytdlp as Y
+    fakes = ROOT / 'tests' / 'fakes'
+    glob = C.config()
+    keep_tools = {k: list(glob['tools'][k]) for k in ('ffmpeg', 'ffprobe')}
+    glob['tools'].update(ffmpeg=[sys.executable, str(fakes / 'fake_ff.py'), 'ffmpeg'],
+                         ffprobe=[sys.executable, str(fakes / 'fake_ff.py'), 'ffprobe'])
+    cfg = copy.deepcopy(glob)
+    cfg['tools']['ytdlp'] = [sys.executable, str(fakes / 'fake_ytdlp.py')]
+    cfg['ytdlp'].update(pace_s=0, ca_certs='system', fallback_clients=['web_embedded'])
+    url, meta = 'https://www.youtube.com/watch?v=GOODVIDEO01', ['-J', '--skip-download']
+    remembered, block = C.state_dir() / 'yt_client.json', C.state_dir() / 'yt_block.json'
+    names = ('SMF_FAKE_CLIENT', 'SMF_FAKE_BROKEN', 'SMF_FAKE_BASE', 'SMF_FAKE_LOG')
+    keep = {k: os.environ.get(k) for k in names}
+    for k in names:
+        os.environ.pop(k, None)
+    os.environ['SMF_FAKE_BASE'] = 'http://127.0.0.1:9'
+    real_others = D.other_clients
+    try:
+        block.unlink(missing_ok=True)
+        # the remembered client breaks, the default clients answer: one extra call, then the default ones come first again
+        Y.note_client('web_embedded')
+        os.environ['SMF_FAKE_BROKEN'] = 'web_embedded'
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] == 0 and not blocked and r['attempts'] == ['direct web_embedded: client_error', 'direct: ok'], r['attempts']
+        assert Y.client_now() is None and not block.exists()
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['attempts'] == ['direct: ok'], r['attempts']
+
+        # the same while the bot check refuses the default clients: nothing reads YouTube here, and that is a block
+        Y.note_client('web_embedded')
+        os.environ['SMF_FAKE_CLIENT'] = 'tv_simply'
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] != 0 and blocked and Y.block_why() == 'ip', r
+        assert r['attempts'] == ['direct web_embedded: client_error', 'direct: bot_check'], r['attempts']
+        assert 'also broke inside yt-dlp' in D.youtube_problem({'metadata': False, 'blocked': True, 'attempts': r['attempts']})
+
+        # doctor on that machine: another client is answered. It is remembered, and the probe goes on with it
+        D.other_clients = lambda skip=(): ['android_vr', 'tv_simply', 'tv']
+        block.unlink()
+        y, _timing = D.youtube_probe(cfg)
+        assert y['metadata'] and y['client'] == 'tv_simply' and y['learned_client'] == 'tv_simply' and not y['blocked'], y
+        assert [c['client'] for c in y['other_clients']] == ['android_vr', 'tv_simply'], y['other_clients']
+        assert y['attempts'] == ['direct web_embedded: client_error', 'direct: bot_check', 'direct tv_simply: ok'], y['attempts']
+        assert y['section'] and Y.client_now() == 'tv_simply' and Y.client_order(cfg) == ['tv_simply', None, 'web_embedded']
+        assert not block.exists(), 'the client that answers ends the cooldown'
+        Y.note_block(cfg)                                    # a cooldown from before the doctor run does not stop it
+        Y.note_client('web_embedded')
+        y, _timing = D.youtube_probe(cfg)
+        assert y['metadata'] and y['learned_client'] == 'tv_simply' and y['attempts'][0] == 'direct: skipped (cooldown)', y
+
+        # every client breaks: yt-dlp's trouble, not a refused IP. No cooldown, and the error is yt-dlp's own words
+        os.environ.pop('SMF_FAKE_CLIENT')
+        os.environ['SMF_FAKE_BROKEN'] = '*'
+        Y.note_client('web_embedded')
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] != 0 and not blocked and not block.exists(), r
+        assert r['attempts'] == ['direct web_embedded: client_error', 'direct: client_error'], r['attempts']
+        said = Y.err_text(r)
+        assert said == "ERROR: [youtube] x: An extractor error has occurred. (caused by KeyError('INNERTUBE_CONTEXT'))", said
+        why = D.youtube_problem({'metadata': False, 'blocked': False, 'attempts': r['attempts'], 'detail': said})
+        assert 'broke inside yt-dlp' in why and 'Update yt-dlp' in why, why
+        assert D.broken_clients(r['attempts'] + ['proxy 1 tv: client_error', 'proxy 2: client_error', 'direct mweb: ok',
+                                                 'direct ios: bot_check']) == ['default', 'tv', 'web_embedded']
+
+        # an answer about the video still ends the asking at once (its owner switched embedding off)
+        os.environ['SMF_FAKE_BROKEN'] = 'nobody'
+        r, blocked = Y.call('https://www.youtube.com/watch?v=NOEMBED0001', meta, 30, cfg)
+        assert r['rc'] != 0 and not blocked and r['attempts'] == ['direct web_embedded: error'], r['attempts']
+    finally:
+        D.other_clients = real_others
+        glob['tools'].update(keep_tools)
+        for k, v in keep.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        remembered.unlink(missing_ok=True)
+        block.unlink(missing_ok=True)
+
+
 def test_doctor_reading():
     """The parts of doctor.py that turn answers into a verdict."""
     import doctor as D
@@ -1637,7 +1724,7 @@ def test_doctor_reading():
         C.http_get = real
 
     names = D.other_clients()
-    assert 1 <= len(names) <= 4 and set(names) <= set(D.CLIENT_LADDER), names
+    assert 1 <= len(names) <= D.LADDER_TRIES and set(names) <= set(D.CLIENT_LADDER), names
     assert 'web_embedded' not in D.other_clients({'web_embedded'})
 
 
