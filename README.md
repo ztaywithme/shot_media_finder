@@ -199,6 +199,8 @@ Trên Muse (commit `8d406a5`, 02/12/2026) cookie có tác dụng nhưng không �
 
 Ở lần chạy doctor kế tiếp cùng ngày (vẫn commit `8d406a5`), cookie đi trọn đường: đọc được siêu dữ liệu tới 2160p và tải được đoạn 5 giây ở 480p, `lanes.video` là `true`. Tức là kết quả thay đổi theo từng lần chạy.
 
+Lần chạy ở commit `d2333d1` cho thấy thêm một nguyên nhân: yt-dlp không tải được trang xem video, vì proxy của máy ảo ngắt kết nối (trước đó là YouTube trả HTTP 429 cho trang này). Thử trên máy Windows với IP không bị từ chối: khi bỏ qua trang đó, lệnh không đăng nhập bị "Sign in to confirm you're not a bot", còn lệnh có đăng nhập vẫn được trả lời đầy đủ (25 định dạng, tới 2160p). Tức là trên Muse, bot check ở các client không đăng nhập ít nhất một phần là hệ quả của việc không tải được trang này. Vì vậy khi trang không tải được, lệnh mang cookie nay bỏ hẳn trang đó (`player_skip=webpage`) trong 30 phút; lệnh không đăng nhập thì vẫn phải hỏi trang. Trong 30 phút đó lệnh mang cookie cũng được hỏi trước các client không đăng nhập, và `doctor.py full` không thử thêm năm client không đăng nhập khác (`other_clients_not_tried`), vì chúng sẽ bị từ chối như nhau. Số lần yt-dlp tự thử lại một trang hỏng giảm từ 3 xuống 1.
+
 Ba điều chỉnh rút ra từ lần chạy đầu:
 
 - "The page needs to be reloaded" được tính là YouTube từ chối máy, không phải câu trả lời về video. Cookie đang dùng lúc đó nghỉ 30 phút.
@@ -240,6 +242,8 @@ Các bước trong `rows`:
 Trên máy Muse, mọi tên miền đều phân giải ra một địa chỉ giả và mọi kết nối đi ra đều được cổng mạng của máy ảo nhận rồi trả lời thay cho đích. Vì vậy ở đó "nối được" chưa có nghĩa là tới được proxy: phép dò báo `not_socks`, rồi thử tiếp qua proxy của máy. (Bài thử đầu tiên của phần này giả định một tên miền không tồn tại thì không nối được; nó hỏng trên Muse vì lý do đó và làm lệnh cập nhật lùi lại.)
 
 Skill không tự dựng đường hầm qua proxy của máy. Proxy đó là lớp kiểm soát của bên vận hành máy ảo, nên việc này chỉ làm khi họ cho phép.
+
+Trên Muse (commit `d2333d1`, 02/12/2026) phép dò cho `only_through_machine_proxy`: cả 5 dòng được dò đều `not_socks` khi nối thẳng; qua proxy của máy ảo thì 1 dòng đi trọn, 4 dòng quá giờ ở bước mở đường hầm. Vậy yt-dlp trên Muse không dùng được các proxy này, và skill không dựng đường hầm thay.
 
 Đã thử với một proxy SOCKS5 giả và một proxy máy giả; client SOCKS5 của skill cho cùng kết quả với client của yt-dlp trên proxy giả đó.
 
@@ -286,7 +290,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 43 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 44 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.

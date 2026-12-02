@@ -19,6 +19,8 @@
                 BOTCHECKED (refused all the same), RELOADPAGE ("The page needs to be reloaded"), NOFORMATS (no
                 formats with a login), anything else: answered.
                 A cookie file it is given is rewritten, as the real yt-dlp does.
+  $SMF_FAKE_PAGE=dropped  the watch page cannot be fetched: every call that does not skip it (player_skip=webpage)
+                warns about it first, as yt-dlp did on a Muse machine
   $SMF_FAKE_PROXY  what a call that carries --proxy meets: ok (answered whatever the machine's own address gets),
                 refused (the bot check there too), conn (the proxy lets the call down)
 Every call is appended to $SMF_FAKE_LOG as a JSON list of its arguments.
@@ -56,7 +58,16 @@ if proxied == 'conn':
                      "ProxyError('Unable to connect to proxy'))\n")
     sys.exit(1)
 only_client = os.environ.get('SMF_FAKE_CLIENT')
-client = ([a.split('=', 1)[1] for a in argv if a.startswith('youtube:player_client=')] or [None])[-1]   # the last one wins
+# --extractor-args youtube:player_client=…;player_skip=…  (the last one given wins, as in yt-dlp)
+yt_args = dict(kv.split('=', 1) for kv in ([a[len('youtube:'):] for a in argv if a.startswith('youtube:')] or [''])[-1].split(';')
+               if '=' in kv)
+client = yt_args.get('player_client')
+if os.environ.get('SMF_FAKE_PAGE') == 'dropped' and 'webpage' not in yt_args.get('player_skip', '') and 'youtube' in argv[-1]:
+    # the watch page cannot be fetched from this machine; yt-dlp warns and goes on to the player requests
+    sys.stderr.write("WARNING: [youtube] ('Unable to connect to proxy', RemoteDisconnected('Remote end closed connection "
+                     "without response')). Retrying (1/1)...\n"
+                     "WARNING: [youtube] x: Unable to download webpage: ('Unable to connect to proxy', "
+                     "RemoteDisconnected('Remote end closed connection without response'))\n")
 if 'NOEMBED' in url and client == 'web_embedded':
     sys.stderr.write('ERROR: [youtube] x: This video is unavailable\n')
     sys.exit(1)

@@ -76,6 +76,13 @@ def close_active():
     (C.state_dir() / 'active.json').unlink(missing_ok=True)
 
 
+def forget_youtube():
+    """What earlier calls taught this state folder about YouTube (the client that answers, a cooldown, cookies and
+    proxies that rest, a watch page that could not be fetched): gone, so that every test starts from nothing."""
+    for n in ('yt_client.json', 'yt_block.json', 'yt_cookies.json', 'yt_page.json', 'yt_proxies.json'):
+        (C.state_dir() / n).unlink(missing_ok=True)
+
+
 # ------------------------------------------------------------------ pure logic
 def test_config_lists():
     cfg = C.config(reload=True)
@@ -2293,6 +2300,95 @@ def test_proxies_probed_rested_and_taken_in_turn():
             f.unlink(missing_ok=True)
 
 
+def test_login_call_leaves_out_a_watch_page_that_cannot_be_fetched():
+    """On a Muse machine the watch page could not be fetched (its own proxy dropped it). A call without a login needs
+    that page; a call with a login does not: once the page was seen to fail, the cookie step no longer asks for it.
+    The page is asked for again when a call without a login is answered. Retry lines are kept out of `warnings`."""
+    import copy
+    import shutil as sh
+    from smflib import ytcookies as YC, ytdlp as Y
+    cfg = copy.deepcopy(C.config())
+    cfg['tools']['ytdlp'] = [sys.executable, str(ROOT / 'tests' / 'fakes' / 'fake_ytdlp.py')]
+    cfg['ytdlp'].update(pace_s=0, ca_certs='system', fallback_clients=['web_embedded'])
+    url, meta = 'https://www.youtube.com/watch?v=GOODVIDEO01', ['-J', '--skip-download']
+    st = C.state_dir()
+    pool, log = st / 'youtube_cookies', TMP / 'fake_page.log'
+    state_files = [st / n for n in ('yt_client.json', 'yt_block.json', 'yt_cookies.json', 'yt_page.json')]
+    names = ('SMF_FAKE_CLIENT', 'SMF_FAKE_BROKEN', 'SMF_FAKE_NEEDS_LOGIN', 'SMF_FAKE_PAGE', 'SMF_FAKE_PROXY', 'SMF_FAKE_BASE', 'SMF_FAKE_LOG')
+    keep = {k: os.environ.get(k) for k in names}
+    for k in names:
+        os.environ.pop(k, None)
+    os.environ.update(SMF_FAKE_BASE='http://127.0.0.1:9', SMF_FAKE_LOG=str(log))
+    exp = int(time.time() + 86400 * 300)
+
+    def yt_arg(call):
+        return next((a for a in call if a.startswith('youtube:')), None)
+
+    def calls():
+        return [json.loads(ln) for ln in log.read_text(encoding='utf-8').splitlines()] if log.exists() else []
+
+    try:
+        for f in state_files:
+            f.unlink(missing_ok=True)
+        sh.rmtree(pool, ignore_errors=True)
+        pool.mkdir()
+        (pool / 'a.txt').write_text(f'# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t{exp}\tLOGIN_INFO\tx\n'
+                                    f'.youtube.com\tTRUE\t/\tTRUE\t{exp}\t__Secure-3PAPISID\tx\n', encoding='utf-8')
+        assert Y.youtube_args() == [] and Y.youtube_args(None, True) == ['--extractor-args', 'youtube:player_skip=webpage']
+        assert Y.youtube_args('tv', True) == ['--extractor-args', 'youtube:player_client=tv;player_skip=webpage']
+        made = Y.cli(cfg, [])
+        assert made[made.index('--extractor-retries') + 1] == '1'
+
+        # the page cannot be fetched: the calls without a login say so and are refused; the call with a login leaves it out
+        os.environ.update(SMF_FAKE_PAGE='dropped', SMF_FAKE_NEEDS_LOGIN='1')
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] == 0 and r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 1: ok'], r['attempts']
+        seen = calls()
+        assert [yt_arg(c) for c in seen] == [None, 'youtube:player_client=web_embedded',
+                                             'youtube:player_client=default,-web_embedded;player_skip=webpage'], [yt_arg(c) for c in seen]
+        page_warning = ("WARNING: [youtube] x: Unable to download webpage: ('Unable to connect to proxy', "
+                        "RemoteDisconnected('Remote end closed connection without response'))")
+        assert r['errors'][0]['warnings'] == [page_warning], r['errors'][0]
+        assert Y.page_fails_now()
+
+        # remembered: with cookies asked first, the next call does not ask for the page either
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['attempts'] == ['direct cookie 1: ok'] and yt_arg(calls()[-1]).endswith(';player_skip=webpage'), r['attempts']
+
+        # while the page cannot be fetched the step with a login comes first even when no cookie was answered lately:
+        # a call without a login is refused then. doctor does not try five more clients without a login either
+        YC.forget()
+        before = len(calls())
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['attempts'] == ['direct cookie 1: ok'] and len(calls()) == before + 1, r['attempts']
+        import doctor as D
+        (pool / 'a.txt').write_text((pool / 'a.txt').read_text(encoding='utf-8').replace('LOGIN_INFO\tx', 'LOGIN_INFO\tBOTCHECKED'), encoding='utf-8')
+        y, _timing = D.youtube_probe(cfg)
+        assert not y['metadata'] and y['blocked'] and 'other_clients' not in y and y['other_clients_not_tried'], y
+        assert y['attempts'] == ['direct cookie 1: bot_check', 'direct: bot_check', 'direct web_embedded: bot_check'], y['attempts']
+        (st / 'yt_block.json').unlink()
+        (st / 'yt_cookies.json').unlink()
+        (pool / 'a.txt').write_text((pool / 'a.txt').read_text(encoding='utf-8').replace('BOTCHECKED', 'x'), encoding='utf-8')
+        YC.note_works(cfg)
+
+        # after page_rest_s the calls without a login are asked first again; the page comes, and all is as before
+        os.environ.pop('SMF_FAKE_PAGE')
+        os.environ.pop('SMF_FAKE_NEEDS_LOGIN')
+        YC.forget()
+        C.write_json(st / 'yt_page.json', {'fails_until': time.time() - 1})
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['attempts'] == ['direct: ok'] and not Y.page_fails_now(), r['attempts']
+        os.environ['SMF_FAKE_NEEDS_LOGIN'] = '1'
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['attempts'][-1] == 'direct cookie 1: ok' and yt_arg(calls()[-1]) == 'youtube:player_client=default,-web_embedded', calls()[-1]
+    finally:
+        for k, v in keep.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        sh.rmtree(pool, ignore_errors=True)
+        for f in state_files:
+            f.unlink(missing_ok=True)
+
+
 def test_doctor_reading():
     """The parts of doctor.py that turn answers into a verdict."""
     import doctor as D
@@ -2806,6 +2902,7 @@ def main():
     failed = 0
     for name, fn in tests:
         t0 = time.monotonic()
+        forget_youtube()
         try:
             note = fn()
             print(f'{"SKIP" if note else "PASS"}  {name}  ({time.monotonic() - t0:.1f}s)' + (f'  {note}' if note else ''))

@@ -115,6 +115,11 @@ ytdlp:
   pace_s: 6                        # minimum gap between two YouTube extractions
   block_cooldown_s: 300            # after a bot check / HTTP 429 YouTube is skipped for this long
   socket_timeout_s: 20
+  extractor_retries: 1             # yt-dlp's own retries of a page it could not fetch (its default is 3)
+  # When the watch page cannot be fetched (the machine's proxy drops it, or YouTube answers it with HTTP 429) a call
+  # with a login leaves the page out for this long and is asked first. A call without a login always asks for it: without the page
+  # YouTube answers "Sign in to confirm you're not a bot" even to an address it has nothing against.
+  page_rest_s: 1800
   proxy_tries: 3                   # proxies asked in one call at most, after the machine's own address was refused
   # <state>/proxies.txt, one per line (socks5://user:pass@host:port or http://…). Each proxy is probed before it is
   # used (its handshake and its CONNECT to check_host; nothing is sent to YouTube); see scripts/smflib/ytproxy.py.

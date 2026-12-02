@@ -136,6 +136,31 @@ def client_args(client):
     return ['--extractor-args', f'youtube:player_client={client}'] if client else []
 
 
+def youtube_args(client=None, skip_page=False):
+    """One --extractor-args for YouTube (yt-dlp keeps only the last one it is given): the player client(s), and
+    whether the watch page is left unfetched."""
+    parts = ([f'player_client={client}'] if client else []) + (['player_skip=webpage'] if skip_page else [])
+    return ['--extractor-args', 'youtube:' + ';'.join(parts)] if parts else []
+
+
+PAGE_MARK = 'unable to download webpage'
+
+
+def page_fails_now():
+    """The watch page could not be fetched a short while ago (the machine's proxy dropped it, or YouTube answered it
+    with HTTP 429). Seen on a Muse machine. A call with a login does not need that page; one without a login does:
+    without it YouTube answers "Sign in to confirm you're not a bot" even to an address it has nothing against."""
+    return float((C.read_json(C.state_dir() / 'yt_page.json') or {}).get('fails_until') or 0) > time.time()
+
+
+def note_page(cfg, fails):
+    path = C.state_dir() / 'yt_page.json'
+    if fails:
+        C.write_json(path, {'fails_until': time.time() + float(cfg['ytdlp'].get('page_rest_s') or 1800), 'noted': time.time()})
+    else:
+        path.unlink(missing_ok=True)
+
+
 def proxies():
     """The lines of <state>/proxies.txt as yt-dlp takes them (see ytproxy.py for how they are used)."""
     from . import ytproxy
@@ -186,7 +211,9 @@ def cli(cfg, extra, ca=None, cookies=None):
     y = cfg['ytdlp']
     base = [str(x) for x in (cfg.get('tools') or {}).get('ytdlp') or []] or [sys.executable, '-m', 'yt_dlp']
     # warnings stay on: yt-dlp only warns when YouTube answers a page with HTTP 429, and that is the real answer
-    cmd = base + ['--no-playlist', '--no-progress', '--socket-timeout', str(y['socket_timeout_s']), '--retries', '2']
+    cmd = base + ['--no-playlist', '--no-progress', '--socket-timeout', str(y['socket_timeout_s']), '--retries', '2',
+                  # a page the machine's proxy drops is dropped again: one more try, not three, on a shot's clock
+                  '--extractor-retries', str(int(y.get('extractor_retries', 1)))]
     if y.get('js_runtime') and supports_js_runtimes():
         cmd += ['--js-runtimes', str(y['js_runtime'])]
     if (ca or ca_source(cfg)) == 'system':
@@ -225,10 +252,15 @@ def call(url, extra, timeout, cfg):
     def failed(label, verdict, r):
         trail.append(f'{label}: {verdict}')
         row = {'attempt': label, 'answer': verdict, 'said': err_text(r, 240)}
-        # yt-dlp tries several clients in one call and only warns about those that failed: their words are kept too
-        warned = [ln.strip()[:170] for ln in (r.get('err') or '').splitlines() if ln.strip().lower().startswith('warning')]
+        # yt-dlp tries several clients in one call and only warns about those that failed: their words are kept too.
+        # "Retrying (2/3)" lines say nothing new, and a line said twice is kept once; the last ones are the clients'.
+        warned = []
+        for ln in (r.get('err') or '').splitlines():
+            ln = ln.strip()[:190]
+            if ln.lower().startswith('warning') and 'retrying (' not in ln.lower() and ln not in warned:
+                warned.append(ln)
         if warned:
-            row['warnings'] = warned[:4]
+            row['warnings'] = warned[-5:]
         errors.append(row)
 
     skip_direct = False                              # the machine's own address is in its cooldown
@@ -250,25 +282,37 @@ def call(url, extra, timeout, cfg):
     ca = ca_source(cfg)
     clients = client_order(cfg) if yt else [None]
     remembered = client_now() if yt else None
+    page = {'fails': page_fails_now() if yt else False}       # the watch page cannot be fetched from this machine now
     steps = [('client', c) for c in clients]
     if yt and YC.settings(cfg).get('enabled', True) and YC.pool():
-        steps = ([('cookie', None)] + steps) if YC.preferred() else (steps + [('cookie', None)])
+        # The step with a login comes first when a cookie was answered a short while ago, and also while the watch
+        # page cannot be fetched: a call without a login is refused then, so asking it first only costs time and
+        # requests.
+        steps = ([('cookie', None)] + steps) if YC.preferred() or page['fails'] else (steps + [('cookie', None)])
     no_time = {'rc': 1, 'out': '', 'err': 'no time left for yt-dlp', 'timed_out': True, 'dur': 0.0}
     last, blocked = None, False
 
-    def once(px, ca_now, client, cookie=None):
-        args = (['--proxy', px] if px else []) + client_args(client) + list(extra) + [url]
+    def once(px, ca_now, client, cookie=None, skip_page=False):
+        args = (['--proxy', px] if px else []) + youtube_args(client, skip_page) + list(extra) + [url]
         r = C.run(cli(cfg, args, ca_now, cookie), max(3.0, t_end - time.monotonic()))
         r['err'] = C.scrub(r['err'])
+        if yt and px is None and not skip_page:      # what this machine's own address gets for the watch page
+            if PAGE_MARK in r['err'].lower():
+                page['fails'] = True
+                note_page(cfg, True)
+            elif page['fails'] and r['rc'] == 0 and not r['timed_out']:
+                page['fails'] = False
+                note_page(cfg, False)
         return r
 
-    def ask(px, client, cookie=None):
+    def ask(px, client, cookie=None, skip_page=False):
         """One answer; the other CA list is tried when the first is not trusted. → (result, nothing is trusted)"""
         nonlocal ca
-        r = once(px, ca, client, cookie)
+        r = once(px, ca, client, cookie, skip_page)
         if r['rc'] != 0 and is_cert_error(r['err']):
             other = CA_SOURCES[1 - CA_SOURCES.index(ca)]
-            r2 = once(px, other, client, cookie) if ca_setting(cfg) == 'auto' and t_end - time.monotonic() > 6 else None
+            r2 = (once(px, other, client, cookie, skip_page)
+                  if ca_setting(cfg) == 'auto' and t_end - time.monotonic() > 6 else None)
             if r2 is not None and not r2['timed_out'] and not is_cert_error(r2['err']):
                 ca, r = other, r2                    # the other list is the one this network is trusted by
                 note_ca(other)
@@ -290,7 +334,9 @@ def call(url, extra, timeout, cfg):
             label = f'{via} cookie {place}'
             tmp = YC.lease(ck)
             try:
-                r, tls = ask(px, str(YC.settings(cfg).get('player_client') or '') or None, tmp)
+                # with a login the watch page is not needed: when it cannot be fetched here it is not asked for at all
+                r, tls = ask(px, str(YC.settings(cfg).get('player_client') or '') or None, tmp,
+                             skip_page=page['fails'] and px is None)
             finally:
                 YC.release(tmp)
             bad = None if tls else YC.broken(r['err'])

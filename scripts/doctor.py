@@ -395,7 +395,11 @@ def youtube_probe(cfg):
     if failed:
         out.update(metadata=False, blocked=blocked, detail=Y.err_text(r, 500), errors=r.get('errors') or None)
         broke = any(str(a).endswith('client_error') for a in out['attempts'])
-        if (blocked or broke) and not out['detail'].startswith('tls_untrusted'):
+        if Y.page_fails_now():
+            # a client without a login needs the watch page; while that page cannot be fetched here none of them is
+            # answered, whatever its name: trying five more would only add refused requests
+            out['other_clients_not_tried'] = 'the watch page cannot be fetched from this machine'
+        elif (blocked or broke) and not out['detail'].startswith('tls_untrusted'):
             # no configured client reads YouTube here (refused by the bot check, or broken inside yt-dlp): is another
             # one answered? The first that is gets remembered for this machine, and the probe goes on with it.
             out['other_clients'] = client_ladder(cfg, url, cfg['video']['fine_height'])
@@ -757,6 +761,11 @@ def main():
                 elif report['youtube'].get('other_clients'):
                     notes.append('no other YouTube player client is answered without sign-in from this IP: the video '
                                  'lane needs account cookies in <state>/youtube_cookies/ or <state>/proxies.txt here')
+                from smflib import ytdlp as _Y
+                if report['youtube'].get('other_clients_not_tried') or _Y.page_fails_now():
+                    notes.append('yt-dlp cannot fetch the watch page from this machine (youtube.errors[].warnings). A call '
+                                 'without a login is refused then; a call with an account cookie leaves the page out and '
+                                 'is asked first')
                 if report['youtube'].get('metadata') and report['youtube']['client'] != 'default':
                     notes.append(f"YouTube refuses yt-dlp's default clients from this IP; the client "
                                  f"\"{report['youtube']['client']}\" is answered and is used here")
