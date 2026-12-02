@@ -9,7 +9,10 @@
                         left, and one live search: one paid search). Writes <state>/measured.json.
   doctor.py video --url URL [--from 5 --to 10]
                         one video in depth: the formats this machine is given, yt-dlp's warnings, what the skill
-                        picks at each height, and a real section download at each height. For "why is the clip small?"
+                        picks at each height, and a real section download at each height with every client asked and
+                        what it said. When a download fails, `routes` tries each way on its own: the section from
+                        HTTPS formats, from HLS formats, and the smallest whole file. For "why is the clip small?"
+                        and "why does no download work?". It ignores and clears the YouTube cooldown.
 
 Exit code 0 when `problems` is empty, 1 otherwise. `preflight` lists what stops any shot; `full` adds what breaks a
 lane (see `lanes`), and for YouTube says which layer fails: the certificate, the IP, or the download.
@@ -414,6 +417,10 @@ def youtube_probe(cfg):
     path, err, blocked = Y.section(url, 20, 25, cfg['video']['fine_height'], tmp / 'probe.mp4', 90, cfg)
     timing['section_5s'] = round(time.monotonic() - t0, 1)
     out.update(section=bool(path), section_blocked=blocked or None, section_detail=None if path else C.scrub(err or '')[:300])
+    if not path:
+        # every client asked for the download and what it said: metadata can work while a download is refused
+        did = Y.last_call()
+        out.update(section_attempts=did.get('attempts'), section_errors=did.get('errors') or None)
     if path:
         out['section_probe'] = ff.probe(path)
         t0 = time.monotonic()
@@ -458,9 +465,55 @@ def ffmpeg_steps(cfg, path):
     return out
 
 
+ROUTE_SAID = ('error', 'http error', 'forbidden', 'too many requests', 'sign in', 'unable to', 'warning')
+
+
+def download_routes(cfg, url, a, b, height):
+    """Which way of downloading works for this video on this machine? Three direct yt-dlp runs with the client the
+    machine uses now, no cooldown and no other client in between: the section [a, b] from formats served over plain
+    HTTPS, the same from HLS formats (both cut by ffmpeg), and the smallest whole file with yt-dlp's own downloader.
+    Each row: did a file come, how long it took, which format yt-dlp took, and what was said when it failed."""
+    from smflib import ytdlp as Y
+    tmp = C.cache_dir('doctor')
+    h = int(height)
+    cut = ['--download-sections', f'*{float(a):.2f}-{float(b):.2f}', '--force-keyframes-at-cuts']
+    enc = str(cfg['video'].get('section_encode') or '').strip()
+    if enc:
+        cut += ['--downloader-args', f'ffmpeg_o:{enc}']
+    def pick(proto):                                 # H.264 first, as the skill's own selector for frames to read
+        return f'bv*[height<={h}][vcodec^=avc1][protocol^={proto}]/bv*[height<={h}][protocol^={proto}]'
+
+    ways = [('section, https formats', ['-f', pick('http'), *cut]),
+            ('section, hls formats', ['-f', pick('m3u8'), *cut]),
+            ('whole file, smallest, yt-dlp downloader', ['-f', 'wv*[protocol^=http]/wv*'])]
+    rows = []
+    for n, (name, args) in enumerate(ways):
+        stem = tmp / f'debug_route{n}'
+        Y.pace(cfg, 60)
+        t0 = time.monotonic()
+        r = C.run(Y.cli(cfg, [*Y.client_args(Y.client_now()), *args, '--merge-output-format', 'mp4', '--no-simulate',
+                              '--print', '%(format_id)s | %(protocol)s | %(vcodec)s | %(width)sx%(height)s',
+                              '-o', str(stem) + '.%(ext)s', url]), 80)
+        got = next((p for p in sorted(tmp.glob(stem.name + '.*')) if p.stat().st_size > 1000), None)
+        row = {'way': name, 'ok': bool(got), 'seconds': round(time.monotonic() - t0, 1),
+               'format': ((r['out'] or '').strip().splitlines() or [None])[-1]}
+        if got:
+            row['bytes'] = got.stat().st_size
+        else:
+            lines = [C.scrub(ln.strip())[:220] for ln in (r['err'] or '').splitlines() if ln.strip()]
+            row['error'] = 'timeout' if r['timed_out'] else Y.err_text(r, 240)
+            row['said'] = [ln for ln in lines if any(w in ln.lower() for w in ROUTE_SAID)][-6:] or lines[-3:]
+            row['answer'] = 'bot_check' if Y.is_block(r['err']) else 'client_error' if Y.is_client_error(r['err']) else 'error'
+        for p in tmp.glob(stem.name + '.*'):
+            p.unlink(missing_ok=True)
+        rows.append(row)
+    return rows
+
+
 def video_debug(cfg, url, a, b):
     """Why does one video download the way it does on this machine? The formats as this machine is given them,
-    yt-dlp's warnings, what the skill's selector takes at each height, and a real section download [a, b] at each."""
+    yt-dlp's warnings, what the skill's selector takes at each height, a real section download [a, b] at each (with
+    every client asked and what it said), and which way of downloading works at all (`routes`)."""
     import copy
     from smflib import ff, ytdlp as Y
     cfg = copy.deepcopy(cfg)
@@ -469,9 +522,11 @@ def video_debug(cfg, url, a, b):
     tmp = C.cache_dir('doctor')
     for p in tmp.glob('debug_*'):
         p.unlink(missing_ok=True)
+    cooldown = C.state_dir() / 'yt_block.json'
+    cooldown.unlink(missing_ok=True)                 # this is a look at what happens now, not at what happened before
     out = {'url': url, 'section_encode': v.get('section_encode')}
     r, blocked = Y.call(url, ['-J', '--skip-download'], 90, cfg)
-    out.update(client=Y.client_now() or 'default', attempts=r.get('attempts') or [],
+    out.update(client=Y.client_now() or 'default', attempts=r.get('attempts') or [], errors=r.get('errors') or None,
                warnings=[ln.strip()[:260] for ln in (r['err'] or '').splitlines() if ln.strip().startswith('WARNING')][:12])
     if r['rc'] != 0 or r['timed_out']:
         out.update(ok=False, blocked=blocked, detail=Y.err_text(r, 500))
@@ -499,15 +554,22 @@ def video_debug(cfg, url, a, b):
         out['picks'][str(h)] = (p['out'].strip().splitlines() or [Y.err_text(p, 200)])[-1][:200]
     out['sections'] = []
     for h in heights:
+        cooldown.unlink(missing_ok=True)             # each height is really asked, whatever the one before it met
         t0 = time.monotonic()
-        path, err, _blocked = Y.section(url, a, b, h, tmp / f'debug_{h}.mp4', 110, cfg, prefer='h264' if h == fine else 'res')
+        path, err, sec_blocked = Y.section(url, a, b, h, tmp / f'debug_{h}.mp4', 110, cfg, prefer='h264' if h == fine else 'res')
         row = {'asked_height': h, 'ok': bool(path), 'seconds': round(time.monotonic() - t0, 1)}
         if path:
             row.update(ff.probe(path), bytes=pathlib.Path(path).stat().st_size)
         else:
-            row['error'] = C.scrub(err or '')[:300]
+            did = Y.last_call()
+            row.update(error=C.scrub(err or '')[:300], blocked=sec_blocked or None, attempts=did.get('attempts'),
+                       errors=did.get('errors') or None)
         out['sections'].append(row)
     out['ok'] = bool(out['sections'] and out['sections'][0]['ok'])
+    if not all(s['ok'] for s in out['sections']):
+        cooldown.unlink(missing_ok=True)
+        out['routes'] = download_routes(cfg, url, a, b, fine)
+        cooldown.unlink(missing_ok=True)
     return out
 
 

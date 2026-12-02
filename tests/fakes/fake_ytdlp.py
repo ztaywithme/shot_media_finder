@@ -10,6 +10,8 @@
   a URL containing NOEMBED cannot be read by the web_embedded client (an answer about the video, not a bot check)
   $SMF_FAKE_BROKEN  a player client that dies inside the extractor, as yt-dlp 2026.11.23 did with web_embedded on a
                 Muse machine ("default" = the call that names no client, "*" = every client)
+  $SMF_FAKE_DL_REFUSED  a player client whose downloads get HTTP 429 while its metadata is answered ("default" as
+                above); $SMF_FAKE_DL_OK_ROUTE: a piece of the -f selector that is downloaded all the same (m3u8)
 Every call is appended to $SMF_FAKE_LOG as a JSON list of its arguments.
 """
 import json
@@ -66,6 +68,13 @@ if '-J' in argv:
         'subtitles': {'en': [{'ext': 'json3', 'url': f'{base}/subs.json'}, {'ext': 'vtt', 'url': f'{base}/subs.vtt'}]},
     }))
     sys.exit(0)
+dl_refused = os.environ.get('SMF_FAKE_DL_REFUSED')
+if dl_refused and dl_refused == (client or 'default') and '-o' in argv:
+    selector = argv[argv.index('-f') + 1] if '-f' in argv else ''
+    spared = os.environ.get('SMF_FAKE_DL_OK_ROUTE')
+    if not (spared and spared in selector):
+        sys.stderr.write('ERROR: unable to download video data: HTTP Error 429: Too Many Requests\n')
+        sys.exit(1)
 top = os.environ.get('SMF_FAKE_MAX_SECTION_H')        # section downloads above this height are refused
 if top is not None and '--download-sections' in argv and '-f' in argv:
     import re

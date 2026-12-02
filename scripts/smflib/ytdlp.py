@@ -181,12 +181,24 @@ def call(url, extra, timeout, cfg):
     inside yt-dlp (client_error). The route counts as refused when no client could read YouTube and the bot check
     answered at least one of them; clients that all broke are an error, not a block. blocked also covers a YouTube
     certificate that neither CA list trusts: the lane must stop asking YouTube.
-    The result's 'attempts' lists every answer, e.g. ['direct web_embedded: client_error', 'direct: ok']."""
+    The result's 'attempts' lists every answer, e.g. ['direct web_embedded: client_error', 'direct: ok'], and
+    'errors' what each failed one said. When a route is refused the result is the bot check's answer, not the last
+    client's: that is what stopped the route. last_call() gives both lists for the most recent call."""
     yt = is_youtube(url)
     t_end = time.monotonic() + float(timeout)
     pxs = proxies()[:int(cfg['ytdlp']['proxy_tries'])] if yt else []
     attempts = [None] + pxs
-    trail = []
+    trail, errors = [], []
+
+    def done(r, blocked):
+        r['attempts'], r['errors'] = list(trail), list(errors)
+        _LAST.clear()
+        _LAST.update(attempts=r['attempts'], errors=r['errors'], blocked=bool(blocked))
+        return r, blocked
+
+    def failed(label, verdict, r):
+        trail.append(f'{label}: {verdict}')
+        errors.append({'attempt': label, 'answer': verdict, 'said': err_text(r, 240)})
     if yt and blocked_now():
         tls = block_why() == 'tls'
         attempts = [] if tls else attempts[1:]       # direct would be refused again; a proxy does not change the CA
@@ -194,7 +206,7 @@ def call(url, extra, timeout, cfg):
         if not attempts:
             why = ('tls_untrusted: no CA list on this machine trusts the certificate presented for YouTube (cooldown)'
                    if tls else 'YouTube is blocking this IP (cooldown) and no proxy is configured')
-            return {'rc': 1, 'out': '', 'err': why, 'timed_out': False, 'dur': 0.0, 'attempts': trail}, True
+            return done({'rc': 1, 'out': '', 'err': why, 'timed_out': False, 'dur': 0.0}, True)
     ca = ca_source(cfg)
     clients = client_order(cfg) if yt else [None]
     no_time = {'rc': 1, 'out': '', 'err': 'no time left for yt-dlp', 'timed_out': True, 'dur': 0.0}
@@ -214,7 +226,7 @@ def call(url, extra, timeout, cfg):
             pace(cfg, left)
         via = 'direct' if px is None else f'proxy {pxs.index(px) + 1}'
         refused = False                              # no client on this route could read YouTube
-        bot_checks = 0                               # … and how many of them the bot check answered
+        bot_checks, bot_answer = 0, None             # … how many of them the bot check answered, and its last answer
         for n, client in enumerate(clients):
             if n and t_end - time.monotonic() < 6:   # not every client was asked: that is no verdict on the route
                 last, refused = dict(no_time), False
@@ -229,36 +241,41 @@ def call(url, extra, timeout, cfg):
                     ca, r = other, r2                # the other list is the one this network is trusted by
                     note_ca(other)
                 else:
-                    r['attempts'] = trail + [f'{label}: tls_untrusted']
+                    failed(label, 'tls_untrusted', r)
                     if yt:
                         note_block(cfg, 'tls')
-                    return r, yt
+                    return done(r, yt)
             last = r
             if r['rc'] == 0 and not r['timed_out']:
                 if n:
                     note_client(client)              # asked first from now on
-                r['attempts'] = trail + [f'{label}: ok']
-                return r, False
+                trail.append(f'{label}: ok')
+                return done(r, False)
             if yt and is_block(r['err']):
-                trail.append(f'{label}: bot_check')
-                refused, bot_checks = True, bot_checks + 1
+                failed(label, 'bot_check', r)
+                refused, bot_checks, bot_answer = True, bot_checks + 1, r
                 continue
             if yt and len(clients) > 1 and not r['timed_out'] and is_client_error(r['err']):
-                trail.append(f'{label}: client_error')       # this client broke: it says nothing about the video
+                failed(label, 'client_error', r)     # this client broke: it says nothing about the video
                 refused = True
                 continue
-            trail.append(f"{label}: {'timeout' if r['timed_out'] else 'error'}")
+            failed(label, 'timeout' if r['timed_out'] else 'error', r)
             refused = False                          # an answer about this video, not about this machine
             break
         if not (refused and bot_checks):             # clients that all broke are yt-dlp's trouble, not a refused IP
             break
-        blocked = True
+        blocked, last = True, bot_answer             # what the bot check said, not what a broken client said after it
         if px is None:
             note_block(cfg)
-    if last is None:
-        last = dict(no_time)
-    last['attempts'] = trail
-    return last, blocked
+    return done(last if last is not None else dict(no_time), blocked)
+
+
+_LAST = {}
+
+
+def last_call():
+    """'attempts', 'errors' and 'blocked' of the most recent call(): for a caller that only got (path, error, blocked)."""
+    return dict(_LAST)
 
 
 # ------------------------------------------------------------------ metadata

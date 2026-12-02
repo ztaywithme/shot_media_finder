@@ -165,6 +165,11 @@ Mục `youtube` của báo cáo `doctor.py full` cho biết:
 - `client`: client máy này đang dùng.
 - `other_clients`: chỉ có khi không client đã cấu hình nào đọc được YouTube (bị từ chối hoặc bị sập). Doctor thử thêm tối đa 5 client khác và dừng ở client đầu tiên trả lời.
 - `learned_client`: client doctor vừa tìm được. Máy nhớ nó trong `yt_client.json` và dùng ngay từ đó, không cần sửa cấu hình. Muốn giữ nó sau khi thư mục state bị xóa thì thêm tên vào `ytdlp.fallback_clients` trong `config.local.yml`.
+- `section_attempts` và `section_errors`: chỉ có khi bước tải thử một đoạn 5 giây hỏng. Cho biết từng client đã được hỏi và nguyên văn câu trả lời của nó. Một client có thể đọc được siêu dữ liệu mà vẫn bị từ chối khi tải.
+
+Khi một tuyến bị tính là chặn, lỗi được báo là câu trả lời của lần bot check, không phải lỗi của client hỏi sau cùng.
+
+Khi siêu dữ liệu đọc được mà không tải được gì, chạy `doctor.py video --url URL`. Ngoài danh sách định dạng và lần tải thử ở từng độ phân giải, mục `routes` thử riêng từng cách tải bằng client máy đang dùng: cắt đoạn từ định dạng HTTPS, cắt đoạn từ định dạng HLS, và tải cả file nhỏ nhất bằng bộ tải của yt-dlp. Mỗi dòng cho biết có ra file không, mất bao lâu, yt-dlp chọn định dạng nào, và nguyên văn lỗi. Lệnh này bỏ qua và xóa thời gian chờ của YouTube.
 
 Nếu không client nào qua, máy đó cần một trong hai file ở bảng trên:
 
@@ -212,7 +217,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 38 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 39 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Đọc metadata thật của một video YouTube qua code của skill, và chọn đúng storyboard 320×180, 5 giây mỗi ô.

@@ -1679,6 +1679,79 @@ def test_ytdlp_client_that_breaks():
         block.unlink(missing_ok=True)
 
 
+def test_download_refused_while_metadata_is_answered():
+    """The same client can be answered for metadata and refused for the download. The error then is the refusal's,
+    not what a broken client said after it, and every attempt's words are kept. doctor.py video then tries each way
+    of downloading on its own. (A Muse machine, 2026-12-02: the section failed, and the report showed only the
+    crash of web_embedded.)"""
+    try:
+        from PIL import Image  # noqa: F401
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    import copy
+    import doctor as D
+    from smflib import ytdlp as Y
+    fakes = ROOT / 'tests' / 'fakes'
+    glob = C.config()
+    keep_tools = {k: list(glob['tools'][k]) for k in ('ffmpeg', 'ffprobe', 'ytdlp')}
+    keep_pace = glob['ytdlp']['pace_s']
+    glob['tools'].update(ffmpeg=[sys.executable, str(fakes / 'fake_ff.py'), 'ffmpeg'],
+                         ffprobe=[sys.executable, str(fakes / 'fake_ff.py'), 'ffprobe'],
+                         ytdlp=[sys.executable, str(fakes / 'fake_ytdlp.py')])
+    glob['ytdlp']['pace_s'] = 0
+    cfg = copy.deepcopy(glob)
+    cfg['ytdlp'].update(ca_certs='system', fallback_clients=['web_embedded'])
+    url, meta = 'https://www.youtube.com/watch?v=GOODVIDEO01', ['-J', '--skip-download']
+    remembered, block = C.state_dir() / 'yt_client.json', C.state_dir() / 'yt_block.json'
+    names = ('SMF_FAKE_CLIENT', 'SMF_FAKE_BROKEN', 'SMF_FAKE_DL_REFUSED', 'SMF_FAKE_DL_OK_ROUTE', 'SMF_FAKE_BASE', 'SMF_FAKE_LOG',
+             'SMF_FAKE_MAX_SECTION_H')
+    keep = {k: os.environ.get(k) for k in names}
+    for k in names:
+        os.environ.pop(k, None)
+    os.environ.update(SMF_FAKE_BASE='http://127.0.0.1:9', SMF_FAKE_BROKEN='web_embedded', SMF_FAKE_DL_REFUSED='default')
+    refusal = 'ERROR: unable to download video data: HTTP Error 429: Too Many Requests'
+    crash = "ERROR: [youtube] x: An extractor error has occurred. (caused by KeyError('INNERTUBE_CONTEXT'))"
+    try:
+        remembered.unlink(missing_ok=True)
+        block.unlink(missing_ok=True)
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] == 0 and r['attempts'] == ['direct: ok'] and r['errors'] == [], r['attempts']
+
+        path, err, blocked = Y.section(url, 20, 25, 480, TMP / 'refused_a.mp4', 60, cfg)
+        assert path is None and blocked and err == refusal, err
+        did = Y.last_call()
+        assert did['attempts'] == ['direct: bot_check', 'direct web_embedded: client_error'] and did['blocked'], did
+        assert did['errors'] == [{'attempt': 'direct', 'answer': 'bot_check', 'said': refusal},
+                                 {'attempt': 'direct web_embedded', 'answer': 'client_error', 'said': crash}], did['errors']
+        r, blocked = Y.call(url, meta, 30, cfg)                # the cooldown: nothing is asked, and that is said too
+        assert blocked and r['attempts'] == ['direct: skipped (cooldown)'] and r['errors'] == [], r
+
+        block.unlink()
+        y, _timing = D.youtube_probe(cfg)                      # doctor.py full shows who was asked and what each said
+        assert y['metadata'] and y['section'] is False and y['section_blocked'] and y['section_detail'] == refusal, y
+        assert y['section_attempts'] == ['direct: bot_check', 'direct web_embedded: client_error'], y
+        assert [e['said'] for e in y['section_errors']] == [refusal, crash], y['section_errors']
+        assert 'no download does' in D.youtube_problem(y) and '429' in D.youtube_problem(y)
+
+        os.environ['SMF_FAKE_DL_OK_ROUTE'] = 'm3u8'            # doctor.py video: only the HLS formats download
+        rep = D.video_debug(cfg, url, 5.0, 10.0)
+        assert not rep['ok'] and all(not s['ok'] and s['blocked'] and s['error'] == refusal for s in rep['sections']), rep['sections']
+        assert rep['sections'][0]['attempts'] == ['direct: bot_check', 'direct web_embedded: client_error'], rep['sections'][0]
+        ways = {w['way']: w for w in rep['routes']}
+        assert [w['ok'] for w in rep['routes']] == [False, True, False], rep['routes']
+        https = ways['section, https formats']
+        assert https['error'] == refusal and https['answer'] == 'bot_check' and https['said'] == [refusal], https
+        assert ways['section, hls formats']['bytes'] == 20000 and 'error' not in ways['section, hls formats']
+        assert not block.exists(), 'a look at the machine leaves no cooldown behind'
+    finally:
+        glob['tools'].update(keep_tools)
+        glob['ytdlp']['pace_s'] = keep_pace
+        for k, v in keep.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        remembered.unlink(missing_ok=True)
+        block.unlink(missing_ok=True)
+
+
 def test_doctor_reading():
     """The parts of doctor.py that turn answers into a verdict."""
     import doctor as D
