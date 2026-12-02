@@ -1885,7 +1885,7 @@ def test_account_cookies_in_turn():
         assert r['rc'] == 0 and not blocked, r
         assert r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 1: ok'], r['attempts']
         last = with_cookies()[-1]
-        assert not any('player_client' in a for a in last), 'with a login yt-dlp chooses its own clients'
+        assert 'youtube:player_client=default,-web_embedded' in last, 'with a login: yt-dlp\'s own clients, without web_embedded'
         assert pathlib.Path(last[last.index('--cookies') + 1]).parent.name == 'yt_cookies_tmp' and not list(C.cache_dir('yt_cookies_tmp').glob('*'))
         assert (pool / 'a.txt').read_text(encoding='utf-8') == jar() and not (st / 'yt_block.json').exists()
         assert YC.preferred() and Y.client_now() is None
@@ -1893,6 +1893,25 @@ def test_account_cookies_in_turn():
         # cookies are asked first for a while, in turn
         r, blocked = Y.call(url, meta, 30, cfg)
         assert r['attempts'] == ['direct cookie 2: ok'], r['attempts']
+
+        # A Muse machine, 2026-12-02: web_embedded breaks there (its embed page cannot be fetched). With a login yt-dlp
+        # adds that client by itself and the whole call broke with it; the call with a login now leaves it out.
+        os.environ['SMF_FAKE_BROKEN'] = 'web_embedded'
+        YC.forget()
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] == 0 and r['attempts'] == ['direct: bot_check', 'direct web_embedded: client_error', 'direct cookie 1: ok'], r['attempts']
+        old = copy.deepcopy(cfg)
+        old['ytdlp']['cookies'] = {'player_client': ''}             # yt-dlp's own choice, as before: the call breaks
+        YC.forget()
+        r, blocked = Y.call(url, meta, 30, old)
+        assert blocked and r['attempts'] == ['direct: bot_check', 'direct web_embedded: client_error', 'direct cookie 2: client_error'], r['attempts']
+        assert not any('player_client' in a for a in with_cookies()[-1])
+        os.environ.pop('SMF_FAKE_BROKEN')
+        (st / 'yt_block.json').unlink()
+        (st / 'yt_cookies.json').unlink()                           # back to where the test stood: cookie 1 is next, cookies first
+        YC.pick(cfg)
+        YC.pick(cfg)
+        YC.note_works(cfg)
 
         # yt-dlp says a cookie is no longer valid: the file is renamed -error, the reason logged, the next cookie asked
         (pool / 'a.txt').write_text(jar('INVALIDLOGIN'), encoding='utf-8')

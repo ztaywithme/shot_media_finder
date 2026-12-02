@@ -50,7 +50,10 @@ if 'NOEMBED' in url and client == 'web_embedded':
     sys.stderr.write('ERROR: [youtube] x: This video is unavailable\n')
     sys.exit(1)
 broken = os.environ.get('SMF_FAKE_BROKEN')
-if broken and broken in ('*', client or 'default') and 'youtube' in url:
+# with a login yt-dlp adds web_embedded to its own clients, unless the call takes it out (default,-web_embedded)
+asked = (client or 'default').split(',')
+with_embedded = '--cookies' in argv and 'default' in asked and '-web_embedded' not in asked
+if broken and (broken in ('*', client or 'default') or (broken == 'web_embedded' and with_embedded)) and 'youtube' in url:
     if os.environ.get('SMF_FAKE_BROKEN_WHY') == '429':    # what yt-dlp printed before it broke, on that Muse machine
         sys.stderr.write('WARNING: [youtube] x: Unable to download webpage: HTTP Error 429: Too Many Requests (caused by '
                          '<HTTPError 429: Too Many Requests>)\n'

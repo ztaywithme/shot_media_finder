@@ -138,6 +138,9 @@ ytdlp:
     tries: 3                       # cookies asked in one call when the one before it proved broken
     rest_s: 1800                   # after the bot check answered while a cookie was used: the IP's doing, not the account's
     prefer_s: 1800                 # after a cookie was answered, cookies are asked first for this long
+    # yt-dlp's own clients for a call with a login, without web_embedded: that client needs the video's embed page,
+    # and when the page cannot be fetched yt-dlp 2026.11.23 breaks on it and takes the whole call down.
+    player_client: "default,-web_embedded"
   extra_args: []                   # added to every yt-dlp call
 
 doctor:

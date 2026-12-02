@@ -275,7 +275,7 @@ def call(url, extra, timeout, cfg):
             label = f'{via} cookie {place}'
             tmp = YC.lease(ck)
             try:
-                r, tls = ask(px, None, tmp)
+                r, tls = ask(px, str(YC.settings(cfg).get('player_client') or '') or None, tmp)
             finally:
                 YC.release(tmp)
             bad = None if tls else YC.broken(r['err'])

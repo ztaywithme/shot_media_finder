@@ -186,6 +186,7 @@ Khi siêu dữ liệu đọc được mà không tải được gì, chạy `doc
 - **Cookie hỏng:** file không đúng định dạng, không có đăng nhập YouTube, đã hết hạn, hoặc yt-dlp báo cookie hết hiệu lực hay tài khoản bị khóa. File được đổi tên thêm `-error`, lý do ghi vào `youtube_cookies/_errors.log`, và lệnh đó hỏi tiếp cookie kế (tối đa 3). Thay file mới vào là skill tự nhận.
 - **Bị bot check khi đang dùng cookie:** đó là do IP, không phải do tài khoản. Cookie nghỉ 30 phút (`ytdlp.cookies.rest_s`), không bị đổi tên, và lệnh đó không thử tài khoản khác.
 - **Có đăng nhập mà không có định dạng nào:** không tính là lỗi của cookie; cookie không được hỏi trước nữa.
+- **Client khi có đăng nhập:** lệnh mang cookie dùng bộ client của chính yt-dlp, trừ `web_embedded` (`ytdlp.cookies.player_client: "default,-web_embedded"`). Khi có đăng nhập, yt-dlp tự thêm `web_embedded`; client đó cần tải trang nhúng của video, và trên máy không tải được trang đó thì yt-dlp 2026.11.23 sập, kéo cả lệnh sập theo.
 - Giá trị cookie không bao giờ được ghi ra log hay báo cáo. Tắt hẳn: `ytdlp.cookies.enabled: false` trong `config.local.yml`.
 
 Lưu ý khi tạo cookie:
@@ -194,7 +195,9 @@ Lưu ý khi tạo cookie:
 - Xuất cookie từ một cửa sổ ẩn danh rồi đóng cửa sổ đó mà không đăng xuất. Nếu tiếp tục dùng phiên đó trong trình duyệt, YouTube sẽ đổi cookie và file đã xuất mất hiệu lực.
 - Ai quản lý máy ảo cũng đọc được các file này.
 
-Chưa kiểm chứng trên Muse: chưa biết cookie có vượt được việc YouTube từ chối IP của máy ảo hay không. `doctor.py full` sẽ cho biết qua `attempts`.
+Trên Muse (commit `b323ac4`, 02/12/2026) bước cookie chưa được thử thật: lệnh mang cookie sập vì `web_embedded` như mô tả ở trên, trước khi YouTube kịp trả lời cho tài khoản. Vì vậy vẫn chưa biết cookie có vượt được việc YouTube từ chối IP của máy ảo hay không; `doctor.py full` sẽ cho biết qua `attempts`.
+
+File cookie phải được xuất khi đang ở một trang của `youtube.com`. File xuất từ một trang của `google.com` không có đăng nhập YouTube; skill sẽ đổi tên nó thêm `-error` ngay lần đầu định dùng.
 
 ### Proxy
 
