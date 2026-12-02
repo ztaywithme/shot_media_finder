@@ -23,6 +23,9 @@
                 warns about it first, as yt-dlp did on a Muse machine
   $SMF_FAKE_PROXY  what a call that carries --proxy meets: ok (answered whatever the machine's own address gets),
                 refused (the bot check there too), conn (the proxy lets the call down)
+  $SMF_FAKE_NO_PLAYER  yt-dlp cannot learn YouTube's player script by itself: a call that would be answered and names
+                no player (player_js_version) breaks the way yt-dlp 2026.11.23 did on a Muse machine
+  $SMF_FAKE_PLAYER  the only player YouTube accepts: a call that names another one gets "The page needs to be reloaded"
 Every call is appended to $SMF_FAKE_LOG as a JSON list of its arguments.
 """
 import json
@@ -115,6 +118,17 @@ if proxied == 'ok':
 if 'BLOCKED' in url or (not logged_in and only_client and (client or 'default') not in only_client.split(',')):
     sys.stderr.write(BOT)
     sys.exit(1)
+named_player = yt_args.get('player_js_version')
+if 'youtube' in url:
+    accepted = os.environ.get('SMF_FAKE_PLAYER')
+    if named_player and accepted and named_player != accepted:       # an outdated signature timestamp
+        sys.stderr.write('ERROR: [youtube] x: The page needs to be reloaded.\n')
+        sys.exit(1)
+    if not named_player and os.environ.get('SMF_FAKE_NO_PLAYER'):    # no page told yt-dlp where the player script is
+        sys.stderr.write('WARNING: [youtube] x: n challenge solving failed: Some formats may be missing. Ensure you have '
+                         'a supported JavaScript runtime and challenge solver script distribution installed.\n'
+                         "ERROR: expected string or bytes-like object, got 'NoneType'\n")
+        sys.exit(1)
 if '-J' in argv:
     base = os.environ['SMF_FAKE_BASE']
     print(json.dumps({

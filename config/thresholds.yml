@@ -120,7 +120,18 @@ ytdlp:
   # with a login leaves the page out for this long and is asked first. A call without a login always asks for it: without the page
   # YouTube answers "Sign in to confirm you're not a bot" even to an address it has nothing against.
   page_rest_s: 1800
-  proxy_tries: 3                   # proxies asked in one call at most, after the machine's own address was refused
+  # YouTube's player script, named to yt-dlp up front (player_js_version) while the watch page cannot be fetched:
+  # yt-dlp then has no page to learn it from, and without it a call with a login ends in "expected string or
+  # bytes-like object, got 'NoneType'" or "The page needs to be reloaded" (scripts/smflib/ytplayer.py).
+  # pin = signature timestamp @ player id, read from youtube.com/iframe_api and the script it names on pin_date.
+  # A machine that can fetch those two itself keeps a newer one in <state>/yt_player.json (doctor.py full asks, and
+  # so does a call whose named player YouTube no longer accepts). YouTube drops old players after a while.
+  player:
+    pin: "20786@e7620c75"
+    pin_date: "2026-12-02"
+    timeout_s: 15
+    retry_s: 900                   # between two refreshes that a call asked for
+  proxy_tries: 3                  # proxies asked in one call at most, after the machine's own address was refused
   # <state>/proxies.txt, one per line (socks5://user:pass@host:port or http://…). Each proxy is probed before it is
   # used (its handshake and its CONNECT to check_host; nothing is sent to YouTube); see scripts/smflib/ytproxy.py.
   proxy:

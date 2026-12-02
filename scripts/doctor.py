@@ -376,8 +376,29 @@ def clear_dir(folder):
             p.unlink(missing_ok=True)
 
 
+def youtube_pages(cfg):
+    """Which YouTube pages this machine can fetch at all: plain HTTP, no login, one request each.
+    watch_page: a call without a login needs it. iframe_api: names the player script YouTube uses now.
+    player_script: every call that reads formats downloads it. What the last two say becomes this machine's pin for
+    the player (smflib/ytplayer.py), so the YouTube probe that follows already uses it."""
+    from smflib import ytplayer
+    s = ytplayer.settings(cfg)
+    watch = str(cfg['doctor']['test_video_url']).replace('https://www.youtube.com', str(s['base_url']).rstrip('/'), 1)
+    _text, row = ytplayer._fetch(watch, float(s['timeout_s']), 8_000_000)
+    if not row['ok']:                                # a connection this machine's proxy drops may come the next time
+        _text, again = ytplayer._fetch(watch, float(s['timeout_s']), 8_000_000)
+        row = {**again, 'tries': 2}
+    got = ytplayer.refresh(cfg, force=True, script_always=True)
+    tries = 1
+    if not got.get('ok'):
+        got, tries = ytplayer.refresh(cfg, force=True, script_always=True), 2
+    return {'watch_page': row, 'iframe_api': got.get('iframe_api'),
+            'player_script': got.get('player_script') or {'ok': None, 'skipped': 'iframe_api named no player'},
+            'player_tries': tries, 'player': ytplayer.summary(cfg)}
+
+
 def youtube_probe(cfg):
-    from smflib import ff, storyboard as SB, ytcookies, ytdlp as Y, ytproxy
+    from smflib import ff, storyboard as SB, ytcookies, ytdlp as Y, ytplayer, ytproxy
     url = cfg['doctor']['test_video_url']
     out, timing = {'url': url}, {}
     tmp = C.cache_dir('doctor')
@@ -389,7 +410,7 @@ def youtube_probe(cfg):
     timing['video_meta'] = round(time.monotonic() - t0, 1)
     out.update(ca_certs=Y.ca_source(cfg), client=Y.client_now() or 'default',
                fallback_clients=[str(c) for c in cfg['ytdlp'].get('fallback_clients') or []],
-               cookies=ytcookies.summary(cfg), proxies=ytproxy.summary(cfg),
+               cookies=ytcookies.summary(cfg), proxies=ytproxy.summary(cfg), player=ytplayer.summary(cfg),
                attempts=r.get('attempts') or [])
     failed = r['rc'] != 0 or r['timed_out']
     if failed:
@@ -620,10 +641,16 @@ def youtube_problem(y):
             return ('YouTube: no CA list on this machine trusts the certificate this network presents (see tls.hosts '
                     'for who signed it); yt-dlp cannot read YouTube')
         broke = [a for a in y.get('attempts') or [] if str(a).endswith('client_error')]
+        no_player = [a for a in y.get('attempts') or [] if str(a).endswith(('no_player', 'reload_page'))]
         if y.get('blocked'):
             return ('YouTube refuses this IP (bot check / HTTP 429); yt-dlp cannot read YouTube from here right now'
                     + (f'. It said: {detail[:150]}' if detail else '')
-                    + ('. A player client also broke inside yt-dlp instead of answering (youtube.attempts)' if broke else ''))
+                    + ('. A player client also broke inside yt-dlp instead of answering (youtube.attempts)' if broke else '')
+                    + ('. A call also ended for want of YouTube\'s player script (no_player / reload_page in '
+                       'youtube.attempts; youtube_pages says which pages this machine can fetch)' if no_player else ''))
+        if no_player:
+            return ('yt-dlp could not get YouTube\'s player script on this machine, or YouTube no longer accepts the one '
+                    f'named to it (youtube.player, youtube_pages): {detail[:160]}')
         if broke:
             return ('every YouTube player client asked broke inside yt-dlp on what YouTube sends this machine (an '
                     f'extractor error, not a bot check): {detail[:160]}. Update yt-dlp (pip install -U "yt-dlp[default]") '
@@ -726,6 +753,19 @@ def main():
             notes.append(f'TLS report failed: {type(e).__name__}: {e}'[:160])
         if checks.get('yt_dlp') and checks.get('ffmpeg'):
             try:
+                pages = report['youtube_pages'] = youtube_pages(cfg)
+                if (pages.get('player_script') or {}).get('ok') is False:
+                    notes.append("YouTube's player script cannot be downloaded from this machine "
+                                 '(youtube_pages.player_script). yt-dlp downloads it for every video it reads formats '
+                                 'of: while that lasts no call can, with a login or without')
+                elif not (pages.get('iframe_api') or {}).get('ok'):
+                    notes.append('this machine cannot ask YouTube which player script is current '
+                                 '(youtube_pages.iframe_api): the one named to yt-dlp is the pin shipped with the skill '
+                                 '(youtube_pages.player). YouTube drops old players after a while; an update of the '
+                                 'skill brings a newer pin')
+            except Exception as e:  # noqa: BLE001
+                notes.append(f'YouTube page check failed: {type(e).__name__}: {e}'[:160])
+            try:
                 report['youtube'], timing = youtube_probe(cfg)
                 report['youtube_timing_s'] = timing
                 if report['youtube'].get('metadata'):
@@ -765,7 +805,8 @@ def main():
                 if report['youtube'].get('other_clients_not_tried') or _Y.page_fails_now():
                     notes.append('yt-dlp cannot fetch the watch page from this machine (youtube.errors[].warnings). A call '
                                  'without a login is refused then; a call with an account cookie leaves the page out and '
-                                 'is asked first')
+                                 'is asked first. yt-dlp has no page to learn the player script from then: every call '
+                                 'names it up front (youtube.player)')
                 if report['youtube'].get('metadata') and report['youtube']['client'] != 'default':
                     notes.append(f"YouTube refuses yt-dlp's default clients from this IP; the client "
                                  f"\"{report['youtube']['client']}\" is answered and is used here")

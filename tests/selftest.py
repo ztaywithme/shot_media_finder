@@ -33,8 +33,10 @@ from smflib import ff, scoring, searx, storyboard as SB, vtt     # noqa: E402
 # SearXNG and SerpApi must never be reached from a test: point them at a closed port, and drop a key of this machine.
 # One media per shot unless a test asks for more: the shipped default (three) has a test of its own.
 os.environ.pop('SERPAPI_API_KEY', None)
+# Nor is YouTube asked which player script is current (smflib/ytplayer.py): that address is a closed port too.
 (C.state_dir() / 'config.local.yml').write_text('searxng:\n  url: "http://127.0.0.1:9"\nresult:\n  min_media: 1\n'
-                                                'video:\n  youtube_backup:\n    url: "http://127.0.0.1:9"\n',
+                                                'video:\n  youtube_backup:\n    url: "http://127.0.0.1:9"\n'
+                                                'ytdlp:\n  player:\n    base_url: "http://127.0.0.1:9"\n',
                                                 encoding='utf-8')
 
 SHOT = {
@@ -79,7 +81,7 @@ def close_active():
 def forget_youtube():
     """What earlier calls taught this state folder about YouTube (the client that answers, a cooldown, cookies and
     proxies that rest, a watch page that could not be fetched): gone, so that every test starts from nothing."""
-    for n in ('yt_client.json', 'yt_block.json', 'yt_cookies.json', 'yt_page.json', 'yt_proxies.json'):
+    for n in ('yt_client.json', 'yt_block.json', 'yt_cookies.json', 'yt_page.json', 'yt_proxies.json', 'yt_player.json'):
         (C.state_dir() / n).unlink(missing_ok=True)
 
 
@@ -1992,9 +1994,10 @@ def test_account_cookies_in_turn():
 
 
 def test_reload_page_stale_memory_and_small_client():
-    """Three things a Muse machine showed on 2026-12-02. "The page needs to be reloaded" is a refusal of the machine, a
-    cookie used then rests, and what yt-dlp warned about its other clients is kept. A remembered client that the bot
-    check refuses is no longer asked first. doctor passes over a client that only offers pictures too small to read."""
+    """Three things a Muse machine showed on 2026-12-02. "The page needs to be reloaded" stops the route like a refusal
+    but is named reload_page: the cookie used does not rest, it is asked once more with the player script named, and
+    what yt-dlp warned about its other clients is kept. A remembered client that the bot check refuses is no longer
+    asked first. doctor passes over a client that only offers pictures too small to read."""
     try:
         from PIL import Image  # noqa: F401
     except ImportError as e:
@@ -2029,7 +2032,8 @@ def test_reload_page_stale_memory_and_small_client():
         sh.rmtree(pool, ignore_errors=True)
         assert Y.is_block(reload_page) and Y.block_line(reload_page) == reload_page
 
-        # with a login: the cookie rests, no other account is asked, and the warning about the other client is kept
+        # with a login: the same cookie is asked once more with the player named, no other account is asked, the
+        # cookie does not rest, and the warning about the other client is kept
         pool.mkdir()
         for name in ('a.txt', 'b.txt'):
             (pool / name).write_text('# Netscape HTTP Cookie File\n'
@@ -2037,10 +2041,12 @@ def test_reload_page_stale_memory_and_small_client():
                                      f'.youtube.com\tTRUE\t/\tTRUE\t{exp}\t__Secure-3PAPISID\tx\n', encoding='utf-8')
         os.environ['SMF_FAKE_NEEDS_LOGIN'] = '1'
         r, blocked = Y.call(url, meta, 30, cfg)
-        assert blocked and r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 1: bot_check'], r['attempts']
+        assert blocked and r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 1: reload_page',
+                                             'direct cookie 1, player named: reload_page'], r['attempts']
         last = r['errors'][-1]
         assert last['said'] == reload_page and last['warnings'] == ['WARNING: [youtube] x: tv_samsung client: sign in to confirm'], last
-        assert 'warnings' not in r['errors'][0] and YC.summary(cfg)['resting'] == 1 and Y.err_text(r) == reload_page
+        assert 'warnings' not in r['errors'][0] and YC.summary(cfg)['resting'] == 0 and Y.err_text(r) == reload_page
+        assert Y.player_trouble(reload_page) == 'reload_page' and Y.player_trouble('WARNING: ' + reload_page) is None
         sh.rmtree(pool)
         for f in state_files:
             f.unlink(missing_ok=True)
@@ -2344,8 +2350,10 @@ def test_login_call_leaves_out_a_watch_page_that_cannot_be_fetched():
         r, blocked = Y.call(url, meta, 30, cfg)
         assert r['rc'] == 0 and r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 1: ok'], r['attempts']
         seen = calls()
-        assert [yt_arg(c) for c in seen] == [None, 'youtube:player_client=web_embedded',
-                                             'youtube:player_client=default,-web_embedded;player_skip=webpage'], [yt_arg(c) for c in seen]
+        # once the page was seen to fail, yt-dlp is also told which player script to use: it has no page to learn it from
+        pin = ';player_js_version=' + cfg['ytdlp']['player']['pin']
+        assert [yt_arg(c) for c in seen] == [None, 'youtube:player_client=web_embedded' + pin,
+                                             'youtube:player_client=default,-web_embedded;player_skip=webpage' + pin], [yt_arg(c) for c in seen]
         page_warning = ("WARNING: [youtube] x: Unable to download webpage: ('Unable to connect to proxy', "
                         "RemoteDisconnected('Remote end closed connection without response'))")
         assert r['errors'][0]['warnings'] == [page_warning], r['errors'][0]
@@ -2353,7 +2361,7 @@ def test_login_call_leaves_out_a_watch_page_that_cannot_be_fetched():
 
         # remembered: with cookies asked first, the next call does not ask for the page either
         r, blocked = Y.call(url, meta, 30, cfg)
-        assert r['attempts'] == ['direct cookie 1: ok'] and yt_arg(calls()[-1]).endswith(';player_skip=webpage'), r['attempts']
+        assert r['attempts'] == ['direct cookie 1: ok'] and yt_arg(calls()[-1]).endswith(';player_skip=webpage' + pin), r['attempts']
 
         # while the page cannot be fetched the step with a login comes first even when no cookie was answered lately:
         # a call without a login is refused then. doctor does not try five more clients without a login either
@@ -2382,6 +2390,163 @@ def test_login_call_leaves_out_a_watch_page_that_cannot_be_fetched():
         r, blocked = Y.call(url, meta, 30, cfg)
         assert r['attempts'][-1] == 'direct cookie 1: ok' and yt_arg(calls()[-1]) == 'youtube:player_client=default,-web_embedded', calls()[-1]
     finally:
+        for k, v in keep.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        sh.rmtree(pool, ignore_errors=True)
+        for f in state_files:
+            f.unlink(missing_ok=True)
+
+
+def test_player_script_named_when_no_page_tells_it():
+    """On a Muse machine yt-dlp could fetch no page that names YouTube's player script. A call with a login then broke
+    ("expected string or bytes-like object, got 'NoneType'") or got "The page needs to be reloaded". The skill names
+    the script up front (the pin of the config, or what the machine learned itself): at once while the watch page
+    cannot be fetched, else in a second ask with the same cookie. A pin YouTube no longer accepts is replaced by what
+    iframe_api and the script say; no cookie rests over it. doctor reports which pages the machine can fetch."""
+    import copy
+    import http.server
+    import shutil as sh
+    import threading
+    import doctor as D
+    from smflib import ytcookies as YC, ytdlp as Y, ytplayer as YPL
+    old, new = '20000@aaaaaaaa', '21000@bbbbbbbb'
+    script_path = '/s/player/bbbbbbbb/tv-player-ias.vflset/tv-player-ias.js'
+    served = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            path = self.path.split('?')[0]
+            served.append(path)
+            if path == '/iframe_api':                # slashes escaped, as YouTube sends them
+                body = "var scriptUrl = 'https:\\/\\/www.youtube.com\\/s\\/player\\/BBBBBBBB\\/www-widgetapi.vflset\\/www-widgetapi.js';"
+            elif path == script_path:
+                body = 'var a={signatureTimestamp:21000,b:1};' + 'x' * 2000
+            elif path == '/watch':
+                body = '<html>watch</html>'
+            else:
+                self.send_error(404)
+                return
+            body = body.encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/javascript')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cfg = copy.deepcopy(C.config())
+    cfg['tools']['ytdlp'] = [sys.executable, str(ROOT / 'tests' / 'fakes' / 'fake_ytdlp.py')]
+    cfg['ytdlp'].update(pace_s=0, ca_certs='system', fallback_clients=['web_embedded'])
+    cfg['ytdlp']['player'] = dict(cfg['ytdlp']['player'], pin=old, pin_date='2026-12-01',
+                                  base_url=f'http://127.0.0.1:{srv.server_address[1]}')
+    cfg['doctor']['test_video_url'] = 'https://www.youtube.com/watch?v=GOODVIDEO01'
+    offline = copy.deepcopy(cfg)                     # the same machine when YouTube's pages cannot be fetched
+    offline['ytdlp']['player']['base_url'] = 'http://127.0.0.1:9'
+    url, meta = 'https://www.youtube.com/watch?v=GOODVIDEO01', ['-J', '--skip-download']
+    st = C.state_dir()
+    pool, log = st / 'youtube_cookies', TMP / 'fake_player.log'
+    state_files = [st / n for n in ('yt_client.json', 'yt_block.json', 'yt_cookies.json', 'yt_page.json', 'yt_player.json')]
+    names = ('SMF_FAKE_CLIENT', 'SMF_FAKE_BROKEN', 'SMF_FAKE_NEEDS_LOGIN', 'SMF_FAKE_PAGE', 'SMF_FAKE_NO_PLAYER', 'SMF_FAKE_PLAYER',
+             'SMF_FAKE_PROXY', 'SMF_FAKE_BASE', 'SMF_FAKE_LOG')
+    keep = {k: os.environ.get(k) for k in names}
+    for k in names:
+        os.environ.pop(k, None)
+    os.environ.update(SMF_FAKE_BASE='http://127.0.0.1:9', SMF_FAKE_LOG=str(log))
+    exp = int(time.time() + 86400 * 300)
+    broke = "ERROR: expected string or bytes-like object, got 'NoneType'"
+
+    def yt_arg(call):
+        return next((a for a in call if a.startswith('youtube:')), None)
+
+    def calls():
+        return [json.loads(ln) for ln in log.read_text(encoding='utf-8').splitlines()] if log.exists() else []
+
+    def fresh(*keep_files):
+        for f in state_files:
+            if f.name not in keep_files:
+                f.unlink(missing_ok=True)
+        log.unlink(missing_ok=True)
+        served.clear()
+
+    try:
+        fresh()
+        sh.rmtree(pool, ignore_errors=True)
+        pool.mkdir()
+        for name in ('a.txt', 'b.txt'):
+            (pool / name).write_text(f'# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t{exp}\tLOGIN_INFO\tx\n'
+                                     f'.youtube.com\tTRUE\t/\tTRUE\t{exp}\t__Secure-3PAPISID\tx\n', encoding='utf-8')
+        assert Y.youtube_args('tv', True, old) == ['--extractor-args', f'youtube:player_client=tv;player_skip=webpage;player_js_version={old}']
+        assert Y.player_trouble(broke) == 'no_player' and Y.player_trouble('ERROR: [youtube] x: Video unavailable') is None
+        assert YPL.current(cfg)['source'] == 'shipped' and YPL.pin(cfg) == old
+        assert YPL.pin({'ytdlp': {'player': {'pin': 'nonsense'}}}) is None
+        shipped = C.config()['ytdlp']['player']      # what the skill ships: a pin yt-dlp accepts, and its day
+        assert YPL._PIN.fullmatch(shipped['pin']) and YPL._day(shipped['pin_date']) > 0, shipped
+
+        # the page comes, yet yt-dlp does not learn the player: the same cookie is asked once more with it named
+        os.environ.update(SMF_FAKE_NEEDS_LOGIN='1', SMF_FAKE_NO_PLAYER='1', SMF_FAKE_PLAYER=old)
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] == 0 and not blocked and r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 1: no_player',
+                                                                  'direct cookie 1, player named: ok'], r['attempts']
+        seen = calls()
+        assert yt_arg(seen[-2]) == 'youtube:player_client=default,-web_embedded', seen[-2]
+        assert yt_arg(seen[-1]) == f'youtube:player_client=default,-web_embedded;player_js_version={old}', seen[-1]
+        assert seen[-1][seen[-1].index('--cookies') + 1] == seen[-2][seen[-2].index('--cookies') + 1]       # no other account
+        assert r['errors'][-1]['attempt'] == 'direct cookie 1' and r['errors'][-1]['answer'] == 'no_player' and r['errors'][-1]['said'] == broke
+        assert served == [] and not (st / 'yt_player.json').exists()        # the pin was there: YouTube was not asked
+
+        # the watch page cannot be fetched: from then on every call on this address names the player at once
+        fresh()
+        os.environ['SMF_FAKE_PAGE'] = 'dropped'
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] == 0 and r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 1: ok'], r['attempts']
+        assert [yt_arg(c) for c in calls()] == [None, f'youtube:player_client=web_embedded;player_js_version={old}',
+                                                f'youtube:player_client=default,-web_embedded;player_skip=webpage;player_js_version={old}']
+
+        # YouTube no longer accepts the pin: which player is current is asked of YouTube, and the same cookie goes again
+        fresh('yt_page.json')
+        os.environ['SMF_FAKE_PLAYER'] = new
+        r, blocked = Y.call(url, meta, 40, cfg)
+        assert r['rc'] == 0 and r['attempts'] == ['direct cookie 1: reload_page', 'direct cookie 1, player named: ok'], r['attempts']
+        assert served == ['/iframe_api', script_path], served
+        assert YPL.pin(cfg) == new and YPL.summary(cfg)['source'] == 'learned' and YC.summary(cfg)['resting'] == 0
+        assert yt_arg(calls()[-1]).endswith(f';player_skip=webpage;player_js_version={new}'), calls()[-1]
+        r, blocked = Y.call(url, meta, 30, cfg)      # the next call names the learned one from the start
+        assert r['attempts'] == ['direct cookie 2: ok'] and yt_arg(calls()[-1]).endswith(new) and len(served) == 2, r['attempts']
+        learned = C.read_json(st / 'yt_player.json')
+        C.write_json(st / 'yt_player.json', dict(learned, at=1.0))          # a pin shipped later than the learned one wins
+        assert YPL.current(cfg)['source'] == 'shipped'
+
+        # the pin is refused and YouTube cannot be asked: no second ask, the cookie does not rest, and the next
+        # call does not ask YouTube's pages again right away
+        fresh('yt_page.json')
+        r, blocked = Y.call(url, meta, 30, offline)
+        assert blocked and r['attempts'] == ['direct cookie 1: reload_page', 'direct: bot_check', 'direct web_embedded: bot_check'], r['attempts']
+        assert YC.summary(offline)['resting'] == 0 and served == [] and YPL.pin(offline) == old
+        assert YPL.refresh(offline).get('skipped') and not YPL.refresh(offline, force=True)['ok']
+        why = D.youtube_problem({'metadata': False, 'blocked': True, 'detail': 'x', 'attempts': r['attempts']})
+        assert 'reload_page' in why and 'youtube_pages' in why, why
+        why = D.youtube_problem({'metadata': False, 'blocked': False, 'detail': broke, 'attempts': ['direct cookie 1: no_player']})
+        assert why.startswith("yt-dlp could not get YouTube's player script"), why
+
+        # doctor: which pages can be fetched; what iframe_api and the script say becomes the machine's pin
+        fresh()
+        pg = D.youtube_pages(cfg)
+        assert served == ['/watch', '/iframe_api', script_path], served
+        assert pg['watch_page']['ok'] and pg['iframe_api']['player'] == 'bbbbbbbb' and pg['player_script']['sts'] == '21000', pg
+        assert pg['player_tries'] == 1 and pg['player'] == {'pin': new, 'source': 'learned', 'age_days': 0.0}, pg
+        D.youtube_pages(cfg)                         # the script is fetched again although the player is known
+        assert served.count(script_path) == 2
+        pg = D.youtube_pages(offline)
+        assert not pg['watch_page']['ok'] and pg['watch_page']['tries'] == 2 and pg['watch_page']['error'], pg
+        assert not pg['iframe_api']['ok'] and pg['player_script'] == {'ok': None, 'skipped': 'iframe_api named no player'}, pg
+        assert pg['player_tries'] == 2 and pg['player']['pin'] == new       # what was learned stays
+    finally:
+        srv.shutdown()
+        srv.server_close()
         for k, v in keep.items():
             os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
         sh.rmtree(pool, ignore_errors=True)

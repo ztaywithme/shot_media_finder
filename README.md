@@ -167,6 +167,7 @@ Khi YouTube giới hạn IP như vậy, skill không sửa được gì: nó coi
 Mục `youtube` của báo cáo `doctor.py full` cho biết:
 
 - `attempts`: từng lần hỏi và kết quả, ví dụ `direct web_embedded: client_error`, `direct: bot_check`, `direct cookie 2: ok`. Cookie được gọi theo số thứ tự trong bộ, không bao giờ theo tên file.
+- `player`: phiên bản player đang được nói trước cho yt-dlp (xem "Phiên bản player").
 - `cookies`: số cookie đang có (`files`), dùng được (`usable`), đang nghỉ (`resting`), đã bị loại (`retired`), và cookie có đang được hỏi trước không (`asked_first`).
 - `client`: client máy này đang dùng.
 - `other_clients`: chỉ có khi không client đã cấu hình nào đọc được YouTube (bị từ chối hoặc bị sập). Doctor thử thêm tối đa 5 client khác và dừng ở client đầu tiên trả lời.
@@ -203,11 +204,34 @@ Lần chạy ở commit `d2333d1` cho thấy thêm một nguyên nhân: yt-dlp k
 
 Ba điều chỉnh rút ra từ lần chạy đầu:
 
-- "The page needs to be reloaded" được tính là YouTube từ chối máy, không phải câu trả lời về video. Cookie đang dùng lúc đó nghỉ 30 phút.
+- "The page needs to be reloaded" không phải câu trả lời về video: tuyến đó vẫn bị tính là không đọc được YouTube. Lúc đầu cookie đang dùng bị cho nghỉ 30 phút; nay không còn, vì nguyên nhân không nằm ở tài khoản (xem "Phiên bản player" bên dưới).
 - Client được nhớ vì từng được trả lời, nếu nay bị bot check thì không còn được hỏi trước.
 - Doctor bỏ qua client chỉ đưa hình nhỏ hơn mức skill đọc frame (`video.fine_height`), và mục `errors` giữ thêm các cảnh báo của yt-dlp về những client khác trong cùng lệnh.
 
 File cookie phải được xuất khi đang ở một trang của `youtube.com`. File xuất từ một trang của `google.com` không có đăng nhập YouTube; skill sẽ đổi tên nó thêm `-error` ngay lần đầu định dùng.
+
+### Phiên bản player
+
+Lần chạy ở commit `9554f78` trên Muse cho thấy gốc của hai lỗi lặp lại ở lệnh có cookie (`expected string or bytes-like object, got 'NoneType'` và "The page needs to be reloaded").
+
+yt-dlp cần file player JS của YouTube cho hai việc: gửi "signature timestamp" trong mỗi yêu cầu, và giải mã địa chỉ các định dạng. Nó biết file nào đang dùng nhờ đọc trang xem video, hoặc trang `youtube.com/iframe_api`. Trên Muse cả hai trang đều không tải được, trong khi API của player vẫn trả lời. Khi đó:
+
+- yt-dlp 2026.11.23 không có địa chỉ file player, và sập khi xử lý định dạng (lỗi `NoneType` ở trên);
+- hoặc yêu cầu đi mà không có signature timestamp, và YouTube trả "The page needs to be reloaded".
+
+Đã tái hiện trên máy Windows với IP không bị từ chối, bằng cách chặn riêng các trang đó trong yt-dlp: kết quả trùng với báo cáo của Muse ở cả ba lần hỏi (`direct: bot_check` kèm đúng hai cảnh báo, `direct web_embedded: client_error`, `direct cookie 1: reload_page`). Tức là các triệu chứng trên Muse không cần đến việc YouTube từ chối IP; chỉ cần các trang HTML của YouTube không tải được là đủ.
+
+Cách xử lý: skill tự nói cho yt-dlp biết phiên bản player (tham số `player_js_version=STS@ID` của yt-dlp), để nó khỏi phải hỏi trang nào.
+
+- **Lấy từ đâu:** `ytdlp.player.pin` trong `config/thresholds.yml` (đi kèm skill, đọc từ YouTube ngày ghi ở `pin_date`), hoặc bản máy tự học được và lưu ở `yt_player.json` trong thư mục state. Bản nào mới hơn thì dùng.
+- **Khi nào dùng:** khi trang xem video không tải được, mọi lệnh trên IP của máy đều kèm phiên bản player. Khi trang tải được thì để yt-dlp tự lo. Nếu một lệnh có cookie vẫn hỏng vì thiếu player, nó được hỏi lại một lần bằng chính cookie đó, có kèm phiên bản player.
+- **Khi phiên bản bị cũ:** YouTube bỏ player cũ sau một thời gian (không công bố bao lâu; một player 16 tháng tuổi bị trả "The page needs to be reloaded"). Gặp câu đó ở lệnh đã kèm phiên bản, skill hỏi YouTube phiên bản hiện hành (hai yêu cầu không đăng nhập: `iframe_api` và file player) rồi hỏi lại một lần. Nếu máy không hỏi được thì cần cập nhật skill để có `pin` mới.
+- **Trong báo cáo:** `attempts` có thêm hai kết quả `no_player` (yt-dlp sập vì thiếu player) và `reload_page`; lần hỏi lại ghi là `direct cookie 1, player named`. Cookie không bị cho nghỉ vì hai kết quả này.
+- **Giới hạn:** yt-dlp vẫn phải tải chính file player (khoảng 2,6 MB) ở mỗi lệnh. Nếu máy không tải được file đó thì không lệnh nào đọc được định dạng.
+
+`doctor.py full` có thêm mục `youtube_pages`: thử tải bằng HTTP thường, không đăng nhập, ba thứ là trang xem video (`watch_page`), `iframe_api` và file player (`player_script`), mỗi thứ kèm kết quả, số byte và thời gian. Mục `player` cho biết phiên bản đang dùng, nguồn (`shipped` là bản đi kèm skill, `learned` là bản máy tự học) và tuổi tính bằng ngày.
+
+Chưa kiểm chứng được trọn đường có đăng nhập trên máy Windows: với các trang bị chặn giả lập và có kèm phiên bản player, yt-dlp đã qua được bước player, nhưng YouTube trả "Sign in to confirm you're not a bot" cho client `tv_samsung` của cookie thử, và client `web` chỉ nhận định dạng SABR mà yt-dlp không tải được. Cùng cookie đó, cùng dạng lệnh, buổi sáng cùng ngày được trả lời đầy đủ. Phần không đăng nhập thì đã kiểm chứng: kèm phiên bản player, client `tv_samsung` trả 25 định dạng tới 2160p.
 
 ### Proxy
 
@@ -290,7 +314,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 44 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 45 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.

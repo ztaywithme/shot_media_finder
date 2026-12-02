@@ -22,12 +22,16 @@ from . import common as C
 from . import ff
 from . import searx
 
-# "The page needs to be reloaded": what YouTube's web clients answer a session it does not trust. On a Muse machine
-# web_safari and mweb said it for a public video while the other clients got the bot check: a refusal of the
-# machine, not an answer about the video.
-BLOCK_MARKS = ('sign in to confirm you', 'not a bot', 'http error 429', 'too many requests',
-               'the page needs to be reloaded')
+# "The page needs to be reloaded": YouTube's answer to a player request that carries no signature timestamp, or an
+# outdated one (reproduced with a player 16 months old, without a login, from an address it does not refuse). On a
+# Muse machine web_safari, mweb and calls with a login got it for a public video: yt-dlp could not fetch the page
+# that names the player script, so it sent no timestamp (ytplayer.py). Nothing about the video: the route counts
+# as refused, the trail says reload_page, and a cookie used then does not rest (the account is not at fault).
+RELOAD_MARK = 'the page needs to be reloaded'
+BLOCK_MARKS = ('sign in to confirm you', 'not a bot', 'http error 429', 'too many requests', RELOAD_MARK)
 RATE_MARKS = ('http error 429', 'too many requests')
+# yt-dlp 2026.11.23 broke like this when it had no address for the player script: a regular expression run over None
+PLAYER_MARKS = ("expected string or bytes-like object, got 'nonetype'", 'cannot identify player')
 # yt-dlp's words for "the extractor itself broke": a player client that cannot cope with what it got. It says nothing
 # about the video, so another client is asked. Seen on a Muse machine with yt-dlp 2026.11.23: YouTube answered the
 # watch page with HTTP 429, the machine's proxy then closed the connection on the embed page, and web_embedded died
@@ -73,6 +77,16 @@ def is_cert_error(text):
 def is_client_error(text):
     low = '\n'.join(_said(text, False)).lower()      # a warning may ask to "report this issue" about something else
     return any(m in low for m in CLIENT_MARKS) and not is_cert_error(text)
+
+
+def player_trouble(text):
+    """The call ended for want of YouTube's player script (ytplayer.py) → 'reload_page' (YouTube refused a request
+    without a valid signature timestamp) | 'no_player' (yt-dlp broke on the address it never got) | None.
+    Read from yt-dlp's errors; its warnings are left out."""
+    low = '\n'.join(_said(text, False)).lower()
+    if RELOAD_MARK in low:
+        return 'reload_page'
+    return 'no_player' if any(m in low for m in PLAYER_MARKS) else None
 
 
 def err_text(r, n=300):
@@ -136,10 +150,11 @@ def client_args(client):
     return ['--extractor-args', f'youtube:player_client={client}'] if client else []
 
 
-def youtube_args(client=None, skip_page=False):
-    """One --extractor-args for YouTube (yt-dlp keeps only the last one it is given): the player client(s), and
-    whether the watch page is left unfetched."""
-    parts = ([f'player_client={client}'] if client else []) + (['player_skip=webpage'] if skip_page else [])
+def youtube_args(client=None, skip_page=False, player=None):
+    """One --extractor-args for YouTube (yt-dlp keeps only the last one it is given): the player client(s), whether
+    the watch page is left unfetched, and the player script named up front (STS@ID, see ytplayer.py)."""
+    parts = (([f'player_client={client}'] if client else []) + (['player_skip=webpage'] if skip_page else [])
+             + ([f'player_js_version={player}'] if player else []))
     return ['--extractor-args', 'youtube:' + ';'.join(parts)] if parts else []
 
 
@@ -234,10 +249,15 @@ def call(url, extra, timeout, cfg):
     After the machine's own address was refused (or while it is in its cooldown) the same steps are taken through
     the proxies of <state>/proxies.txt, one after the other (ytproxy: each is probed before use; one that fails or is
     refused rests). Steps with a login stay on the machine's own address unless ytdlp.cookies.through_proxy is set.
+    While the watch page cannot be fetched from the machine, yt-dlp has no page to learn YouTube's player script
+    from: every call on the machine's own address then names the script up front (ytplayer.py). A call with a login
+    that still ended for want of the script (no_player, reload_page) is asked once more with the same cookie and
+    the player named, after asking YouTube which one is current when the one named was not accepted.
     The result's 'attempts' lists every answer, e.g. ['direct: bot_check', 'proxy 2: ok'], and 'errors' what each
     failed one said. When a route is refused the result is the bot check's answer, not the last step's: that is
     what stopped the route. last_call() gives both lists for the most recent call."""
     from . import ytcookies as YC
+    from . import ytplayer as YPL
     from . import ytproxy as YP
     yt = is_youtube(url)
     t_end = time.monotonic() + float(timeout)
@@ -292,8 +312,13 @@ def call(url, extra, timeout, cfg):
     no_time = {'rc': 1, 'out': '', 'err': 'no time left for yt-dlp', 'timed_out': True, 'dur': 0.0}
     last, blocked = None, False
 
-    def once(px, ca_now, client, cookie=None, skip_page=False):
-        args = (['--proxy', px] if px else []) + youtube_args(client, skip_page) + list(extra) + [url]
+    def named_player(px):
+        """The player script named to yt-dlp up front: on the machine's own address, while the watch page cannot be
+        fetched there. A call that gets its page is left to yt-dlp."""
+        return YPL.pin(cfg) if yt and px is None and page['fails'] else None
+
+    def once(px, ca_now, client, cookie=None, skip_page=False, player=None):
+        args = (['--proxy', px] if px else []) + youtube_args(client, skip_page, player) + list(extra) + [url]
         r = C.run(cli(cfg, args, ca_now, cookie), max(3.0, t_end - time.monotonic()))
         r['err'] = C.scrub(r['err'])
         if yt and px is None and not skip_page:      # what this machine's own address gets for the watch page
@@ -305,13 +330,13 @@ def call(url, extra, timeout, cfg):
                 note_page(cfg, False)
         return r
 
-    def ask(px, client, cookie=None, skip_page=False):
+    def ask(px, client, cookie=None, skip_page=False, player=None):
         """One answer; the other CA list is tried when the first is not trusted. → (result, nothing is trusted)"""
         nonlocal ca
-        r = once(px, ca, client, cookie, skip_page)
+        r = once(px, ca, client, cookie, skip_page, player)
         if r['rc'] != 0 and is_cert_error(r['err']):
             other = CA_SOURCES[1 - CA_SOURCES.index(ca)]
-            r2 = (once(px, other, client, cookie, skip_page)
+            r2 = (once(px, other, client, cookie, skip_page, player)
                   if ca_setting(cfg) == 'auto' and t_end - time.monotonic() > 6 else None)
             if r2 is not None and not r2['timed_out'] and not is_cert_error(r2['err']):
                 ca, r = other, r2                    # the other list is the one this network is trusted by
@@ -335,8 +360,25 @@ def call(url, extra, timeout, cfg):
             tmp = YC.lease(ck)
             try:
                 # with a login the watch page is not needed: when it cannot be fetched here it is not asked for at all
-                r, tls = ask(px, str(YC.settings(cfg).get('player_client') or '') or None, tmp,
-                             skip_page=page['fails'] and px is None)
+                asked = str(YC.settings(cfg).get('player_client') or '') or None
+                named = named_player(px)
+                r, tls = ask(px, asked, tmp, skip_page=page['fails'] and px is None, player=named)
+                trouble = None if tls or r['timed_out'] or r['rc'] == 0 else player_trouble(r['err'])
+                if trouble and t_end - time.monotonic() >= 12:
+                    # The call ended for want of YouTube's player script. Asked once more with the same cookie (no
+                    # other account is spent on it) and another player named: the pin when none was named; the
+                    # player YouTube uses now when the one named got "The page needs to be reloaded".
+                    other = None
+                    if not named:
+                        other = YPL.pin(cfg)
+                    elif trouble == 'reload_page':
+                        got = YPL.refresh(cfg, min(20.0, t_end - time.monotonic() - 8))
+                        other = got.get('pin') if got.get('ok') and got.get('pin') != named else None
+                    if other:
+                        failed(label, trouble, r)
+                        pace(cfg, t_end - time.monotonic())
+                        label = f'{label}, player named'
+                        r, tls = ask(px, asked, tmp, skip_page=page['fails'] and px is None, player=other)
             finally:
                 YC.release(tmp)
             bad = None if tls else YC.broken(r['err'])
@@ -371,7 +413,7 @@ def call(url, extra, timeout, cfg):
                     continue                         # no cookie could be used: the other steps decide
             else:
                 label = via if client is None else f'{via} {client}'
-                r, tls = ask(px, client)
+                r, tls = ask(px, client, player=named_player(px))
             if tls:
                 failed(label, 'tls_untrusted', r)
                 if yt:
@@ -391,8 +433,12 @@ def call(url, extra, timeout, cfg):
                 return done(r, False)
             if yt and is_block(r['err']):
                 r['said'] = block_line(r['err'])     # the refusal itself, not an error that only followed from it
-                failed(label, 'bot_check', r)
-                if ck is not None:
+                # "The page needs to be reloaded" is no bot check: the request carried no valid signature timestamp
+                reload_page = RELOAD_MARK in r['said'].lower()
+                failed(label, 'reload_page' if reload_page else 'bot_check', r)
+                if kind == 'cookie' and reload_page:
+                    YC.forget()                      # the account is not at fault and does not rest
+                elif ck is not None:
                     YC.rest(ck, cfg)                 # the IP's doing, not the account's: no other account is spent
                 elif kind == 'client' and client and client == remembered and px is None:
                     note_client(None)                # it came first because it was answered once; it no longer is
@@ -400,6 +446,10 @@ def call(url, extra, timeout, cfg):
                 continue
             if kind == 'cookie':
                 YC.forget()                          # a login did not help: the clients come first again
+            if yt and not r['timed_out'] and player_trouble(r['err']) == 'no_player':
+                failed(label, 'no_player', r)        # yt-dlp broke for want of the player script: no word on the video
+                refused = True
+                continue
             if px is not None and (r['timed_out'] or YP.is_conn_error(r['err'])):
                 failed(label, 'proxy_error', r)      # the proxy let the call down: no word about YouTube or the video
                 outcome = 'proxy_failed'
