@@ -348,7 +348,8 @@ def client_ladder(cfg, url, min_height=0):
     out = []
     for name in other_clients({str(c) for c in cfg['ytdlp'].get('fallback_clients') or []}):
         Y.pace(cfg, 60)
-        r = C.run(Y.cli(cfg, ['--extractor-args', f'youtube:player_client={name}', '-J', '--skip-download', url]), 40)
+        r = C.run(Y.cli(cfg, Y.agent_args(cfg) + ['--extractor-args', f'youtube:player_client={name}', '-J',
+                                                  '--skip-download', url]), 40)
         r['err'] = C.scrub(r['err'])
         if r['rc'] == 0 and not r['timed_out']:
             row = {'client': name, 'ok': True}
@@ -380,13 +381,6 @@ def clear_dir(folder):
 
 PAGE_HEADERS = {'sec_fetch_mode': 'Sec-Fetch-Mode: navigate', 'accept_language': 'Accept-Language',
                 'accept': "yt-dlp's Accept for HTML in place of */*", 'user_agent': "yt-dlp's User-Agent"}
-
-
-def plain_headers_spec():
-    """What smflib/ytdlp_run.py changes so that yt-dlp's requests carry the two headers of the skill's own fetches and
-    nothing else of yt-dlp's defaults: the form the watch page came with every time on a Muse machine, while yt-dlp's
-    own came once in a while."""
-    return {'drop': ['Sec-Fetch-Mode', 'Accept-Language'], 'set': {'Accept': '*/*', 'User-Agent': C.UA}}
 
 
 def ytdlp_page_forms(cfg, url):
@@ -463,20 +457,17 @@ def first_hop_reading(t):
             f'headers the first answer is {theirs}, with two plain headers {plain}')
 
 
-def without_login(cfg, url, spec, run=None):
-    """One yt-dlp call without a login and without anything the skill has learned (no client, no player named): is a
-    call that gets its watch page answered from this address? spec: what ytdlp_run.py changes in yt-dlp's default
-    headers (plain_headers_spec), None = yt-dlp as it is.
-    → {'changed': spec, 'answer': ok | bot_check | reload_page | no_player | client_error | tls_untrusted | timeout |
-       error, 'page': what yt-dlp said when the page did not come (ytdlp.page_said), 's'} + formats, max_height when
-       answered, said and warnings when not; or {'skipped': why}."""
+def without_login(cfg, url, run=None):
+    """One yt-dlp call without a login, as a shot's first call for a video the machine knows nothing about: the
+    User-Agent of ytdlp.user_agent, no client and no player named. Is such a call answered from this address?
+    → {'user_agent': what was sent (None = yt-dlp's own), 'answer': ok | bot_check | reload_page | no_player |
+       client_error | tls_untrusted | timeout | error, 'page': what yt-dlp said when the watch page did not come
+       (ytdlp.page_said), 's'} + formats, max_height when answered, said and warnings when not."""
     from smflib import ytdlp as Y
-    if spec and not Y.launcher(cfg, spec):
-        return {'skipped': 'yt-dlp is not started as a module of this Python here (tools.ytdlp): its default headers '
-                           'cannot be edited from outside'}
-    r = (run or C.run)(Y.cli(cfg, ['-J', '--skip-download', url], headers=spec), 60)
+    r = (run or C.run)(Y.cli(cfg, Y.agent_args(cfg) + ['-J', '--skip-download', url]), 60)
     err = C.scrub(r.get('err') or '')
-    out = {'changed': spec, 'answer': 'error', 'page': Y.page_said(err) or None, 's': round(float(r.get('dur') or 0), 1)}
+    out = {'user_agent': Y.user_agent(cfg), 'answer': 'error', 'page': Y.page_said(err) or None,
+           's': round(float(r.get('dur') or 0), 1)}
     if r.get('timed_out'):
         out['answer'] = 'timeout'
     elif r.get('rc') == 0:
@@ -508,18 +499,19 @@ def without_login_reading(w):
     """The note for youtube_pages.without_login; None when the call was not made."""
     if not (w or {}).get('answer'):
         return None
-    how = ('started with its default headers changed (youtube_pages.without_login.changed)' if w.get('changed')
-           else 'as it is')
-    start = f'a YouTube call without a login, yt-dlp {how}, '
+    start = ('a YouTube call without a login, with ' + ('the User-Agent of ytdlp.user_agent' if w.get('user_agent')
+                                                         else "yt-dlp's own User-Agent") + ', ')
     if w['answer'] == 'ok':
-        return (start + f"was answered on this machine: {w.get('formats')} formats up to {w.get('max_height')}p. Shots do "
-                'not use this yet: they still take the step with a login first')
+        return (start + f"was answered on this machine: {w.get('formats')} formats up to {w.get('max_height')}p. Shots ask "
+                'this way first; a step with a login follows only when it fails'
+                + ('. What this machine remembered about a page that fails and a login to ask first was cleared, so '
+                   'the YouTube probe below started as a shot does' if w.get('memory_cleared') else ''))
     if w.get('page'):
-        return (start + f"did not get the watch page ({', '.join(w['page'])}) and ended with {w['answer']}: nothing is "
-                'learned about a call that has its page')
+        return (start + f"did not get the watch page ({', '.join(w['page'])}) and ended with {w['answer']}: shots fall "
+                'back on the step with a login')
     if w['answer'] == 'bot_check':
         return (start + 'got its watch page and was still refused by the bot check: this address needs a login, '
-                'whatever the headers')
+                'whatever the User-Agent')
     return start + f"got its watch page and ended with {w['answer']}: {w.get('said')}"
 
 
@@ -563,10 +555,11 @@ def youtube_pages(cfg):
     watch_page: a call without a login needs it. iframe_api: names the player script YouTube uses now.
     player_script: every call that reads formats downloads it. What the last two say becomes this machine's pin for
     the player (smflib/ytplayer.py), so the YouTube probe that follows already uses it.
-    without_login: when plain HTTP gets the watch page, one yt-dlp call without a login that carries the same two
-    plain headers (plain_headers_spec): whether a call that has its page is answered from this address at all. It
-    comes right after the page, before anything else asks YouTube: on a Muse machine yt-dlp's call with its own
-    headers lost the page every time, also seconds after the same request had been answered on its own.
+    without_login: when plain HTTP gets the watch page, one yt-dlp call without a login, asked the way a shot asks
+    (the User-Agent of ytdlp.user_agent): is it answered from this address? It comes right after the page, before
+    anything else asks YouTube. When it is answered, what the machine remembered from the time such calls failed
+    (a page that cannot be fetched, a login to ask first, a refused address) is cleared: the YouTube probe that
+    follows then starts as a shot does from now on.
     through_ytdlp: the same page asked the way yt-dlp asks it, then with one of yt-dlp's headers changed at a time
     (ytdlp_page_forms), and its first answer when no redirect is followed."""
     from smflib import ytplayer
@@ -580,7 +573,13 @@ def youtube_pages(cfg):
     if row['ok']:
         row['watch_page'] = 'ytInitialPlayerResponse' in (text or '')      # the page itself, not a consent page
         time.sleep(min(1.0, float(cfg['ytdlp'].get('pace_s') or 0)))
-        alone = without_login(cfg, watch, plain_headers_spec())
+        alone = without_login(cfg, watch)
+        if alone.get('answer') == 'ok':
+            from smflib import ytcookies, ytdlp as Y
+            Y.note_page(cfg, False)
+            ytcookies.forget()
+            (C.state_dir() / 'yt_block.json').unlink(missing_ok=True)
+            alone['memory_cleared'] = True
     got = ytplayer.refresh(cfg, force=True, script_always=True)
     tries = 1
     if not got.get('ok'):
@@ -649,10 +648,10 @@ def youtube_probe(cfg):
     path, err, blocked = Y.section(url, 20, 25, cfg['video']['fine_height'], tmp / 'probe.mp4', 90, cfg)
     timing['section_5s'] = round(time.monotonic() - t0, 1)
     out.update(section=bool(path), section_blocked=blocked or None, section_detail=None if path else C.scrub(err or '')[:300])
-    if not path:
-        # every client asked for the download and what it said: metadata can work while a download is refused
-        did = Y.last_call()
-        out.update(section_attempts=did.get('attempts'), section_errors=did.get('errors') or None)
+    # every step asked for the download and what it said: metadata can work while a download is refused, and a
+    # download that fails without a login is asked once with one
+    did = Y.last_call()
+    out.update(section_attempts=did.get('attempts'), section_errors=did.get('errors') or None)
     if path:
         out['section_probe'] = ff.probe(path)
         t0 = time.monotonic()
@@ -728,7 +727,8 @@ def download_routes(cfg, url, a, b, height):
         lease = ytcookies.lease(got_ck[0]) if got_ck else None
         t0 = time.monotonic()
         try:
-            r = C.run(Y.cli(cfg, [*([] if lease else Y.client_args(Y.client_now())), *args, '--merge-output-format', 'mp4',
+            r = C.run(Y.cli(cfg, [*([] if lease else Y.agent_args(cfg) + Y.client_args(Y.client_now())), *args,
+                                  '--merge-output-format', 'mp4',
                                   '--no-simulate', '--print', '%(format_id)s | %(protocol)s | %(vcodec)s | %(width)sx%(height)s',
                                   '-o', str(stem) + '.%(ext)s', url], cookies=lease), 80)
         finally:

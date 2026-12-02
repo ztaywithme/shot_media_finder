@@ -260,21 +260,44 @@ Sau 12 dạng là mục `first_hop`: cùng yêu cầu đó, một lần với b�
 
 `http_handler` cho biết yt-dlp trên máy đó đi qua bộ nào (`Requests` trên Muse; `Urllib` khi máy không có `requests` đủ mới). Bước này chỉ chạy khi HTTP thường tải được trang.
 
-#### Lần gọi không đăng nhập
+#### Kết quả: chỉ `User-Agent` gây ra
 
-Tìm ra header chưa đủ để biết Muse có chạy được YouTube mà không cần cookie hay không: còn phải biết một lần gọi có được trang thì YouTube có trả lời không. Vì vậy `youtube_pages` có `without_login`: đúng một lệnh yt-dlp đọc siêu dữ liệu, không cookie, không nêu client hay phiên bản player.
+Lần chạy trên Muse ở commit `3fd3f36` (03/12/2026) tách được nguyên nhân. Mười bốn yêu cầu trang xem video chia đúng theo `User-Agent`, không lệch lần nào:
 
-- Lệnh luôn mang hai header thường thay cho bộ mặc định của yt-dlp (`changed` ghi đã bỏ và đã thay gì). Đó là dạng được trả lời trong mọi lần thử trên Muse.
-- Lệnh chạy ngay sau khi HTTP thường tải được trang, trước mọi yêu cầu khác tới YouTube trong bước này.
+| `User-Agent` | Kết quả |
+|---|---|
+| Của yt-dlp (lần đó là Chrome/155 trên Windows) | 7 trên 7 bị ngắt kết nối, kể cả `first_hop` |
+| Của skill (Chrome/126 trên Linux) | 7 trên 7 được trả lời |
+
+Ba header kia (`Sec-Fetch-Mode`, `Accept-Language`, `Accept`) không ảnh hưởng. `first_hop` cho thấy kết nối bị ngắt ngay ở yêu cầu đầu, không có chuyển hướng nào, nên giả thuyết về trang "sorry" ở trên là sai.
+
+yt-dlp chọn ngẫu nhiên một phiên bản Chrome từ 151 đến 157 cho `User-Agent` mỗi lần chạy. Ở lần chạy trước nó chọn 151 và được trả lời; lần này chọn 155 và bị ngắt cả 7 lần. Nhiều khả năng đó là lý do các lần trước trông ngẫu nhiên, nhưng mới có một quan sát cho mỗi phiên bản. Chưa biết proxy của máy ảo hay YouTube là bên ngắt kết nối.
+
+Cũng trong lần chạy đó, một lệnh yt-dlp không đăng nhập mang `User-Agent` của skill được trả lời: 60 định dạng, tới 2160p.
+
+#### Lệnh không đăng nhập mang `User-Agent` của skill
+
+Từ đó cách hỏi YouTube đổi như sau:
+
+- **`ytdlp.user_agent`** trong `config/thresholds.yml`: `skill` (mặc định) là `User-Agent` mà skill dùng cho mọi yêu cầu của chính nó; để trống là dùng của yt-dlp; giá trị khác được gửi nguyên văn. Skill truyền nó bằng tùy chọn có sẵn `--add-headers` của yt-dlp.
+- **Chỉ lệnh không đăng nhập mang `User-Agent` này.** Lệnh có cookie giữ nguyên như trước, vì nó đang chạy ổn và chưa được thử với `User-Agent` khác.
+- **Thứ tự:** hỏi không đăng nhập trước; cookie chỉ được hỏi khi lần đó hỏng. Sau một lần cookie được trả lời, cookie vẫn được hỏi trước trong 30 phút như cũ.
+- **Tải video:** nếu một lệnh tải hỏng khi không đăng nhập, vì lý do không phải bot check hay client sập, nó được hỏi lại một lần bằng cookie trước khi lỗi đó được coi là câu trả lời về video. Trước đây lỗi tải kết thúc luôn lệnh gọi, nên cookie không bao giờ đến lượt. Nếu máy không có cookie thì vẫn như cũ.
+
+File `scripts/smflib/ytdlp_run.py` của bản trước (sửa bảng header mặc định của yt-dlp để bỏ hẳn một header) đã bị gỡ: chỉ cần thay `User-Agent`, và dòng lệnh của yt-dlp làm được việc đó.
+
+#### Lần gọi không đăng nhập trong doctor
+
+`youtube_pages.without_login` là đúng một lệnh yt-dlp đọc siêu dữ liệu, hỏi theo cách shot hỏi lần đầu: không cookie, `User-Agent` theo `ytdlp.user_agent`, không nêu client hay phiên bản player. Lệnh chạy ngay sau khi HTTP thường tải được trang, trước mọi yêu cầu khác tới YouTube trong bước này.
+
+- `user_agent` là giá trị đã gửi (`null` là của yt-dlp).
 - `answer` là `ok` (kèm số định dạng và độ cao lớn nhất), `bot_check`, `reload_page`, `no_player`, `client_error`, `timeout` hoặc `error`. `page` cho biết trong lệnh đó yt-dlp có lấy được trang không.
+- Khi `answer` là `ok`, doctor xóa những gì máy còn nhớ từ lúc các lệnh như vậy hỏng (trang không tải được, hỏi cookie trước, IP đang bị nghỉ) và ghi `memory_cleared: true`. Nhờ vậy bước thử YouTube ngay sau đó bắt đầu như một shot: không đăng nhập trước.
+- `youtube.section_attempts` nay luôn có, để thấy đoạn 5 giây được tải bằng đường nào (ví dụ `direct: ok`, hoặc `direct: error` rồi `direct cookie 2: ok`).
 
-Bản đầu (commit `272a01e`) chọn header theo kết quả các dạng thử, và chạy yt-dlp nguyên trạng khi `as_ytdlp` được trả lời. Lần chạy trên Muse ở bản đó rơi đúng trường hợp ấy: `as_ytdlp` được trả lời, vài giây sau lệnh yt-dlp nguyên trạng lại mất trang, nên không rút ra được gì. Gộp các lần chạy trên Muse: lệnh yt-dlp thật với bộ header của nó chưa lần nào lấy được trang, kể cả ngay sau khi cùng yêu cầu đó vừa được trả lời riêng. Vì vậy lần gọi này không còn phụ thuộc vào các dạng thử.
+Lịch sử của bước này: bản `272a01e` chọn header theo kết quả các dạng thử và chạy yt-dlp nguyên trạng khi `as_ytdlp` được trả lời; lần chạy trên Muse rơi đúng trường hợp đó và lệnh lại mất trang. Bản `3fd3f36` cho lệnh luôn mang hai header thường qua `ytdlp_run.py`, và được trả lời.
 
-Dòng lệnh của yt-dlp thay được giá trị một header mặc định (`--add-headers`) nhưng không bỏ được header đó. Vì vậy lệnh này khởi động yt-dlp qua `scripts/smflib/ytdlp_run.py`: file này sửa bảng header mặc định của yt-dlp rồi chạy đúng dòng lệnh của yt-dlp; yt-dlp không bị sửa. Nếu `tools.ytdlp` trỏ tới một chương trình riêng thay cho module Python thì không sửa được, và mục này ghi `skipped`.
-
-Shot thật chưa dùng cách này: vẫn hỏi bằng cookie như trước. `without_login` chỉ trả lời câu hỏi có nên đổi hay không.
-
-Trên máy Windows, với yt-dlp 2026.11.23 và bộ `requests` như trên Muse, cả 12 dạng đều được YouTube trả lời (trang đầy đủ, khoảng 1,4 MB mỗi lần), và `first_hop` là HTTP 200 với cả hai bộ header. Lệnh không đăng nhập với hai header thường trả 61 định dạng, tới 2160p, giống hệt yt-dlp nguyên trạng. Vậy bớt header không làm yt-dlp đọc sai YouTube; dạng nào hỏng trên Muse là do mạng của máy đó.
+Trên máy Windows, với yt-dlp 2026.11.23 và bộ `requests` như trên Muse: cả 12 dạng đều được YouTube trả lời, `first_hop` là HTTP 200 với cả hai bộ header. Lệnh không đăng nhập với `--add-headers User-Agent:…` trả 61 định dạng tới 2160p, và tải thử phần đầu một định dạng 480p thành công. Tải đoạn không đăng nhập trên Muse thì chưa được kiểm chứng ở thời điểm viết.
 
 Mục `youtube.errors` nay có cả khi lần hỏi cuối thành công, để xem được các lần hỏi trước đó đã nói gì.
 
@@ -366,7 +389,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 46 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 47 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.

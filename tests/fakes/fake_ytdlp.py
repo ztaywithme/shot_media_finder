@@ -21,6 +21,10 @@
                 A cookie file it is given is rewritten, as the real yt-dlp does.
   $SMF_FAKE_PAGE=dropped  the watch page cannot be fetched: every call that does not skip it (player_skip=webpage)
                 warns about it first, as yt-dlp did on a Muse machine
+  $SMF_FAKE_PAGE=agent  the watch page is cut off for yt-dlp's own User-Agent only, as on that machine: a call that
+                names one of its own (--add-headers User-Agent:…) gets the page; another one warns as above, and
+                without a login it is then refused by the bot check
+  $SMF_FAKE_DL_NEEDS_LOGIN  a download without --cookies gets HTTP 403 for the video data; metadata is answered
   $SMF_FAKE_PROXY  what a call that carries --proxy meets: ok (answered whatever the machine's own address gets),
                 refused (the bot check there too), conn (the proxy lets the call down)
   $SMF_FAKE_NO_PLAYER  yt-dlp cannot learn YouTube's player script by itself: a call that would be answered and names
@@ -65,7 +69,11 @@ only_client = os.environ.get('SMF_FAKE_CLIENT')
 yt_args = dict(kv.split('=', 1) for kv in ([a[len('youtube:'):] for a in argv if a.startswith('youtube:')] or [''])[-1].split(';')
                if '=' in kv)
 client = yt_args.get('player_client')
-if os.environ.get('SMF_FAKE_PAGE') == 'dropped' and 'webpage' not in yt_args.get('player_skip', '') and 'youtube' in argv[-1]:
+page_mode = os.environ.get('SMF_FAKE_PAGE')
+own_agent = any(a.lower().startswith('user-agent:') for a in argv)
+page_lost = ('webpage' not in yt_args.get('player_skip', '') and 'youtube' in argv[-1]
+             and (page_mode == 'dropped' or (page_mode == 'agent' and not own_agent)))
+if page_lost:
     # the watch page cannot be fetched from this machine; yt-dlp warns and goes on to the player requests
     sys.stderr.write("WARNING: [youtube] ('Unable to connect to proxy', RemoteDisconnected('Remote end closed connection "
                      "without response')). Retrying (1/1)...\n"
@@ -115,6 +123,9 @@ if os.environ.get('SMF_FAKE_NEEDS_LOGIN') and 'youtube' in url and proxied != 'o
     logged_in = True
 if proxied == 'ok':
     logged_in = True
+if page_mode == 'agent' and page_lost and not cookie_file:    # without its page a call without a login is refused
+    sys.stderr.write(BOT)
+    sys.exit(1)
 if 'BLOCKED' in url or (not logged_in and only_client and (client or 'default') not in only_client.split(',')):
     sys.stderr.write(BOT)
     sys.exit(1)
@@ -152,6 +163,9 @@ if dl_refused and dl_refused == (client or 'default') and '-o' in argv:
     if not (spared and spared in selector):
         sys.stderr.write('ERROR: unable to download video data: HTTP Error 429: Too Many Requests\n')
         sys.exit(1)
+if os.environ.get('SMF_FAKE_DL_NEEDS_LOGIN') and '-o' in argv and not cookie_file and 'youtube' in url:
+    sys.stderr.write('ERROR: unable to download video data: HTTP Error 403: Forbidden\n')
+    sys.exit(1)
 top = os.environ.get('SMF_FAKE_MAX_SECTION_H')        # section downloads above this height are refused
 if top is not None and '--download-sections' in argv and '-f' in argv:
     import re

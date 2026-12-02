@@ -251,23 +251,26 @@ def supports_js_runtimes():
     return v is None or v >= (2025, 11, 12)
 
 
-LAUNCHER = pathlib.Path(__file__).resolve().parent / 'ytdlp_run.py'
+def user_agent(cfg):
+    """The User-Agent of YouTube calls without a login (ytdlp.user_agent): 'skill' = that of the skill's own fetches,
+    empty = yt-dlp's own, anything else is sent as it is.
+    yt-dlp's own is a Chrome one whose version it draws anew in every run. On a Muse machine (2026-12-03) the watch
+    page was cut off with it and answered with the skill's, 7 requests of 7 each way; no other header made a
+    difference. A call without a login that carried the skill's was answered there (60 formats up to 2160p), where
+    every call with yt-dlp's own had lost its page and got "Sign in to confirm you're not a bot"."""
+    want = str(cfg['ytdlp'].get('user_agent') or '').strip()
+    return C.UA if want.lower() == 'skill' else (want or None)
 
 
-def launcher(cfg, headers):
-    """The command that starts yt-dlp with its default request headers edited (ytdlp_run.py; headers: {'drop': [names],
-    'set': {name: value}}). None when yt-dlp is not started as a module of a Python here (tools.ytdlp names a program
-    of its own): its defaults cannot be edited from outside then."""
-    base = [str(x) for x in (cfg.get('tools') or {}).get('ytdlp') or []] or [sys.executable, '-m', 'yt_dlp']
-    if not headers or base[-2:] != ['-m', 'yt_dlp']:
-        return None
-    return base[:-2] + [str(LAUNCHER), '--smf-headers', json.dumps(headers, sort_keys=True)]
+def agent_args(cfg):
+    """yt-dlp's own option for it. A call with a login does not get these: it is left as it was answered so far."""
+    ua = user_agent(cfg)
+    return ['--add-headers', f'User-Agent:{ua}'] if ua else []
 
 
-def cli(cfg, extra, ca=None, cookies=None, headers=None):
+def cli(cfg, extra, ca=None, cookies=None):
     y = cfg['ytdlp']
-    base = (launcher(cfg, headers) or [str(x) for x in (cfg.get('tools') or {}).get('ytdlp') or []]
-            or [sys.executable, '-m', 'yt_dlp'])
+    base = [str(x) for x in (cfg.get('tools') or {}).get('ytdlp') or []] or [sys.executable, '-m', 'yt_dlp']
     # warnings stay on: yt-dlp only warns when YouTube answers a page with HTTP 429, and that is the real answer
     cmd = base + ['--no-playlist', '--no-progress', '--socket-timeout', str(y['socket_timeout_s']), '--retries', '2',
                   # a page the machine's proxy drops is dropped again: one more try, not three, on a shot's clock
@@ -285,7 +288,10 @@ def call(url, extra, timeout, cfg):
     """Run yt-dlp direct, then through proxies when YouTube blocks. → (run result, blocked: bool)
     On each route the bot check moves on to the next player client (client_order), and so does a client that broke
     inside yt-dlp (client_error). When no client was answered, an account cookie is asked (ytcookies): the step with
-    a login comes last, unless a cookie was answered a short while ago, then it comes first. The route counts as
+    a login comes last, unless a cookie was answered a short while ago, then it comes first. A call without a login
+    carries the User-Agent of ytdlp.user_agent (user_agent()). A download that fails without a login, for a reason
+    that is neither the bot check nor a broken client, is asked once with a login before the failure counts as an
+    answer about the video: the address may be what was refused. The route counts as
     refused when nothing could read YouTube and the bot check answered at least once; clients that all broke are an
     error, not a block. blocked also covers a YouTube certificate that neither CA list trusts: the lane must stop
     asking YouTube.
@@ -364,7 +370,8 @@ def call(url, extra, timeout, cfg):
         return YPL.pin(cfg) if yt and px is None and page['fails'] else None
 
     def once(px, ca_now, client, cookie=None, skip_page=False, player=None):
-        args = (['--proxy', px] if px else []) + youtube_args(client, skip_page, player) + list(extra) + [url]
+        args = ((['--proxy', px] if px else []) + (agent_args(cfg) if yt and not cookie else [])
+                + youtube_args(client, skip_page, player) + list(extra) + [url])
         r = C.run(cli(cfg, args, ca_now, cookie), max(3.0, t_end - time.monotonic()))
         r['err'] = C.scrub(r['err'])
         if yt and px is None and not skip_page:      # what this machine's own address gets for the watch page
@@ -437,6 +444,7 @@ def call(url, extra, timeout, cfg):
         return None, None, False, None
 
     blocked = skip_direct                            # nothing answered yet, and direct is not asked at all
+    downloading = '-o' in [str(x) for x in extra]    # a file is to be written, not only metadata read
     for px, via in routes():
         left = t_end - time.monotonic()
         if left < 4:
@@ -447,7 +455,12 @@ def call(url, extra, timeout, cfg):
         refused = False                              # nothing on this route could read YouTube
         bot_checks, bot_answer = 0, None             # … how often the bot check answered, and its last answer
         outcome = 'answer'                           # answer (about the video) | proxy_failed | no_time
+        to_login = False                             # a download failed without a login: only the login step is left
         for n, (kind, client) in enumerate(on_route):
+            if to_login and kind != 'cookie':
+                continue
+            if to_login and t_end - time.monotonic() < 6:
+                break                                # no time to ask with a login: the failed download stays the answer
             if n and t_end - time.monotonic() < 6:   # not every step was taken: that is no verdict on the route
                 last, refused, outcome = dict(no_time), False, 'no_time'
                 trail.append(f'{via}: no time for another client')
@@ -510,6 +523,10 @@ def call(url, extra, timeout, cfg):
                 continue
             failed(label, 'timeout' if r['timed_out'] else 'error', r)
             refused = False                          # an answer about this video, not about this machine
+            if (yt and kind == 'client' and downloading and not r['timed_out']
+                    and any(k == 'cookie' for k, _c in on_route[n + 1:])):
+                to_login = True                      # … unless a login gets what this call could not download
+                continue
             break
         if outcome == 'proxy_failed':
             YP.rest(cfg, px, 'connection')

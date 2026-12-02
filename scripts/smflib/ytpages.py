@@ -169,7 +169,7 @@ def run(args):
     forms = {'as_ytdlp': ask(first, args.url, ADDED)}
     out = {'ok': True, 'yt_dlp': version, 'handlers': have,
            'http_handler': 'Requests' if have and 'Requests' in have else 'Urllib',
-           # where the page's User-Agent comes from: yt-dlp's defaults (ytdlp_run.py can change it), or the extractor
+           # where the page's User-Agent comes from: yt-dlp's defaults (--add-headers replaces it), or the extractor
            'agent_from': 'extractor' if page_agent() else 'defaults',
            'headers': {'ytdlp': named(theirs), 'plain': named(plain)}, 'forms': forms}
     if forms['as_ytdlp']['ok'] and not args.all:
