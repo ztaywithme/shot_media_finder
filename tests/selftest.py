@@ -248,12 +248,30 @@ def test_scoring():
     assert not scoring.verdict(evi, img, _j(fi=0.84, ua='evidence'), cfg)['accepted']
     assert scoring.verdict(evi, img, _j(fi=0.85, nf=0.7, ua='evidence'), cfg)['accepted']
     assert not scoring.verdict(evi, img, _j(fi=0.95, nf=0.9, ua='representative'), cfg)['accepted'], 'usable_as below the need'
-    assert scoring.verdict(ill, img, _j(nf=0.6, fi=0.1, ua='illustrative'), cfg)['accepted']
+    assert scoring.verdict(ill, img, _j(nf=0.6, fi=0.65, ua='illustrative'), cfg)['accepted'], 'no fi floor for illustrative'
     h = scoring.verdict(rep, img, _j(nf=1, fi=1, eq=1, tf=1, hard='wrong era'), cfg)
     assert not h['accepted'] and h['hard_violations'] == ['WRONG_ERA'], h
     base = scoring.verdict(rep, img, _j(), cfg)['score']
     wm = scoring.verdict(rep, img, _j(soft='WATERMARK, burned_in_text'), cfg)
-    assert abs(base - wm['score'] - 0.20) < 1.1e-3 and wm['accepted']
+    assert abs(base - wm['score'] - 0.20) < 1.1e-3
+    # The total has a floor of its own (scoring.min_total), for every truth_class: the per-score floors look at one
+    # score each and the soft codes only move the total. (A car clip with two channel mascots across the frame was
+    # accepted at a total of 0.556, nf 0.65 standing exactly on its floor; a deck clip at 0.731 is not touched.)
+    assert not wm['accepted'] and wm['reject_reason'] == 'total threshold: score 0.58 < 0.65', wm
+    assert scoring.verdict(rep, img, _j(soft='WATERMARK'), cfg)['accepted'], '0.66: one soft code on good scores passes'
+    take = dict(in_s=8, out_s=14, source_kind='original', ai_imagery=False)
+    car = scoring.verdict(rep, {'lane': 'video', 'max_height': 2160},
+                          _j(nf=0.65, fi=0.72, eq=0.45, tf=0.95, soft='WATERMARK', **take), cfg)
+    assert car['score'] == 0.556 and not car['accepted'] and car['reject_reason'].startswith('total threshold'), car
+    deck = scoring.verdict(rep, {'lane': 'video', 'max_height': 1080},
+                           _j(nf=0.68, fi=0.85, eq=0.55, tf=0.85, soft='WEAK_COMPOSITION', **take), cfg)
+    assert deck['score'] == 0.731 and deck['accepted'], deck
+    weak = scoring.verdict(ill, img, _j(nf=0.6, fi=0.1, ua='illustrative'), cfg)
+    assert not weak['accepted'] and weak['reject_reason'].startswith('total threshold'), 'illustrative shots have it too'
+    low_nf = scoring.verdict(rep, img, _j(nf=0.5, fi=0.5, eq=0.5, tf=0.5), cfg)
+    assert low_nf['reject_reason'].startswith('representative threshold'), 'a score under its own floor is named first'
+    no_floor = dict(cfg, scoring=dict(cfg['scoring'], min_total=0))
+    assert scoring.verdict(rep, img, _j(soft='WATERMARK, burned_in_text'), no_floor)['accepted'], '0 turns the floor off'
     assert 'INSUFFICIENT_PROVENANCE' in scoring.verdict(evi, img, _j(fi=0.9, ua='evidence', soft='INSUFFICIENT_PROVENANCE'), cfg)['hard_violations']
     off = scoring.verdict(dict(rep, narrative_function='explanation'), img, _j(soft='OFF_INTENT'), cfg)
     assert not off['accepted'] and 'OFF_INTENT_EXPLANATION' in off['hard_violations']
@@ -265,8 +283,12 @@ def test_scoring():
     comp = scoring.verdict(shot, vid, _j(in_s=100, out_s=106, source_kind='compilation'), cfg)
     assert abs(base - comp['score'] - 0.12) < 1.1e-3 and 'SECONDHAND_COMPILATION' in comp['soft_issues']
     assert not scoring.verdict(shot, vid, _j(in_s=100, out_s=106, ai_imagery=True), cfg)['accepted']
+    high = dict(nf=0.9, fi=0.9, eq=0.8, tf=0.9)
+    ai = scoring.verdict(dict(shot, truth_class='illustrative'), vid,
+                         _j(in_s=100, out_s=106, ai_imagery=True, ua='illustrative', **high), cfg)
+    assert ai['accepted'] and abs(scoring.verdict(rep, img, _j(**high), cfg)['score'] - ai['score'] - 0.20) < 1.1e-3
     ai = scoring.verdict(dict(shot, truth_class='illustrative'), vid, _j(in_s=100, out_s=106, ai_imagery=True, ua='illustrative'), cfg)
-    assert ai['accepted'] and abs(base - ai['score'] - 0.20) < 1.1e-3
+    assert not ai['accepted'] and abs(base - ai['score'] - 0.20) < 1.1e-3, 'the penalty takes ordinary scores under the floor'
     assert 'SHORT_TAKE' in scoring.verdict(shot, vid, _j(in_s=100, out_s=103), cfg)['soft_issues']
     assert not scoring.verdict(shot, vid, _j(in_s=100, out_s=101.5), cfg)['accepted'], 'a 1.5 s take is too short'
     low = scoring.verdict(shot, {'lane': 'video', 'max_height': 480}, _j(in_s=100, out_s=106), cfg)

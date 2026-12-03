@@ -31,7 +31,7 @@ def clamp01(x):
 
 
 def accept(need, hard, usable_as, sc, cfg):
-    """→ (ok, why). need = truth_class of the shot."""
+    """→ (ok, why). need = truth_class of the shot. The floor of the total (scoring.min_total) is verdict()'s."""
     if hard:
         return False, 'hard:' + ','.join(hard)
     need = need if need in NEED_RANK else 'representative'
@@ -106,6 +106,12 @@ def verdict(shot, cand, j, cfg):
     hard = list(dict.fromkeys(hard))
     soft = list(dict.fromkeys(soft))
     ok, why = accept(need, hard, ua, sc, cfg)
+    # The total has a floor of its own, whatever the truth_class. The floors of accept() look at one score each, and
+    # the soft codes only move the total: a car clip with two channel mascots across the frame was accepted at a
+    # total of 0.556, its narrative_fidelity standing exactly on the floor.
+    floor = float(scf.get('min_total') or 0)
+    if ok and round(total, 3) < floor:
+        ok, why = False, f'total threshold: score {round(total, 3)} < {floor}'
     out = {'accepted': ok, 'reject_reason': why, 'score': round(total, 3), 'scores': sc, 'usable_as': ua,
            'hard_violations': hard, 'soft_issues': soft, 'observation': j.get('observation'), 'need': need}
     for k in ('in_s', 'out_s', 'source_kind', 'ai_imagery', 'crop169', 'text_readable'):

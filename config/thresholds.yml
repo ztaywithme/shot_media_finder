@@ -13,6 +13,9 @@ scoring:
     representative: {factual_integrity: 0.70, narrative_fidelity: 0.65}
     illustrative: {narrative_fidelity: 0.60}
     symbolic: {narrative_fidelity: 0.60}
+  # Floor for the total (the weighted scores minus the penalties below), for every truth_class: a take or a picture
+  # under it is rejected even when each score clears its own floor above. 0 turns it off.
+  min_total: 0.65
   soft_penalty:
     WATERMARK: 0.12
     BURNED_IN_TEXT: 0.08

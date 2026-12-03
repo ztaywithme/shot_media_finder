@@ -503,6 +503,26 @@ Hai điều được sửa từ loạt này:
 
 Ghi nhận, chưa sửa: 17 ứng viên từ archive.org hiện trong ba shot trượt đều lạc đề; `brave.videos` và `google videos` không trả lời ở cả bảy shot; không shot nào chạy bước phụ đề.
 
+### Ngưỡng điểm tổng
+
+Shot 181 và 187 kết thúc không có clip ở `e18751f`: Muse loại ngay ở bước xem sơ bộ những đoạn đủ mọi ràng buộc cứng nhưng lệch ý tưởng shot ở một chi tiết. Commit `6d68c77` thử bảo Muse chấm điểm các đoạn đó thay vì loại. Cả hai shot có clip, nhưng khớp lỏng hơn mong muốn:
+
+- **Shot 181:** cửa hộc thứ hai của một deck hai hộc đóng lại trên khoang trống, điểm 0,754.
+- **Shot 187:** một xe mui trần đời cũ, hai linh vật của kênh chiếm khoảng một phần năm chiều rộng khung hình, hình chồng mờ gần hết đoạn; được nhận ở điểm tổng 0,57 khi mới dùng 75 trên 420 giây.
+
+Hướng dẫn đó được rút lại ở `f9edc64` (nội dung trùng `e18751f`). Ba lần tìm lại sau đó vẫn nhận đúng hai clip ấy, kể cả sau khi Muse xoá các ghi chú về skill trong bộ nhớ dài hạn của nó. Hai điều rút ra:
+
+- **Bản `e18751f` chưa bao giờ buộc loại các đoạn như vậy.** SKILL.md chỉ hỏi hình có phục vụ ý tưởng shot không, và ghi rằng thiếu một điều mong muốn thì trừ điểm `eq`. Hai lần chạy đầu loại chúng là do Muse tự đọc chặt; rút một câu hướng dẫn không đưa được cách đọc đó trở lại.
+- **Việc nhận clip chỉ xét từng điểm thành phần** (shot `representative`: `narrative_fidelity` từ 0,65 và `factual_integrity` từ 0,70). Mã lỗi mềm chỉ trừ vào điểm tổng, và điểm tổng không chặn gì. Ở shot 187, qua ba lần chấm, một trong hai điểm đó luôn nằm đúng trên ngưỡng.
+
+Nay điểm tổng có ngưỡng riêng: `scoring.min_total` (0,65) trong `config/thresholds.yml`, áp cho mọi `truth_class`, cả clip lẫn ảnh. Media dưới ngưỡng bị loại với lý do `total threshold: score 0.556 < 0.65`, dù từng điểm thành phần đều qua. Đặt 0 để tắt.
+
+- **Với các clip đã có:** ngưỡng loại clip của shot 187 (0,556 đến 0,57) và clip cũ của shot 88 (0,598); các clip khác từ 0,706 trở lên nên không đổi. Clip của shot 181 (0,731 đến 0,754) vẫn qua: nó thiếu một chi tiết của ý tưởng shot chứ không yếu về hình, và plan xếp chi tiết đó là mong muốn. Chi tiết nào là bắt buộc thì cần nằm trong `must_show` hoặc ràng buộc cứng của plan.
+- **Hệ quả phụ:** shot `illustrative` không có ngưỡng riêng cho `factual_integrity`, nhưng điểm đó vẫn góp 30% vào điểm tổng; và mức trừ 0,20 cho hình AI ở shot `illustrative` nay kéo các mức điểm thông thường xuống dưới ngưỡng.
+- **Giới hạn:** ngưỡng dựa trên điểm Muse tự cho. Nó chặn được trường hợp điểm thành phần đứng đúng ngưỡng; nó không chặn được một người chấm nâng cả bốn điểm.
+
+Chưa chạy trên Muse.
+
 ## Chạy bài thử
 
 ```powershell

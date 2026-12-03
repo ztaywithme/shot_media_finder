@@ -115,6 +115,8 @@ Hard codes (`--hard A,B`), each one rejects: `WRONG_SUBJECT`, `WRONG_MODEL`, `WR
 
 Soft codes (`--soft A,B`), each one lowers the score: `WATERMARK`, `BURNED_IN_TEXT`, `LOW_RESOLUTION`, `LITERAL_KEYWORD` (the picture is only the noun that is spoken, while the line means something else), `OFF_INTENT`, `WEAK_COMPOSITION`, `INSUFFICIENT_PROVENANCE`.
 
+The scripts weigh the four scores into one total, take off the penalty of every soft code, and decide. A take or a picture is rejected when a hard code applies, when a score is under its floor for the shot's `truth_class`, or when the total is under `scoring.min_total` (0.65), however the single scores stand. `reject_reason` in the verdict says which (`total threshold: score 0.556 < 0.65`). A clip that weak is not returned: go on to the next window or the next candidate.
+
 For videos also pass `--source-kind` and `--ai-imagery yes|no`. A video with AI imagery is rejected for evidence and representative shots.
 
 In `--obs` write what is actually visible: subjects, readable text, brands and models, era cues.
