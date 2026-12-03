@@ -121,7 +121,9 @@ ytdlp:
   # random in every run, Accept for HTML, Accept-Language, Sec-Fetch-Mode: navigate). On a Muse machine the watch
   # page came with the plain two every time (13 requests in 6 runs) and a call without a login that carried them was
   # answered; with yt-dlp's own it was cut off or got HTTP 429 nearly every time, and a call that only replaced the
-  # User-Agent got 429 (2026-12-03). Calls with a login keep yt-dlp's own. See scripts/smflib/ytdlp_run.py.
+  # User-Agent got 429 (2026-12-03). See scripts/smflib/ytdlp_run.py.
+  # Calls with a login keep yt-dlp's own headers; with "plain" they leave the watch page out and name the player
+  # (ytdlp.player) from their first try, since that page seldom comes with yt-dlp's headers on such a machine.
   headers: plain
   # When the watch page cannot be fetched (the machine's proxy drops it, or YouTube answers it with HTTP 429) a call
   # with a login leaves the page out for this long and is asked first. A call without a login always asks for it: without the page

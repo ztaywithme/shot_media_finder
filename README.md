@@ -278,7 +278,7 @@ Lệnh yt-dlp thật cũng theo đúng điều đó: mang hai header thường t
 
 - **`ytdlp.headers`** trong `config/thresholds.yml`: `plain` (mặc định) là lệnh YouTube không đăng nhập gửi đúng hai header thường và bỏ hẳn phần còn lại của bộ mặc định; `ytdlp` là giữ bộ của yt-dlp.
 - **Cách làm:** dòng lệnh của yt-dlp thay được giá trị một header (`--add-headers`) nhưng không bỏ được header. Vì vậy lệnh không đăng nhập khởi động yt-dlp qua `scripts/smflib/ytdlp_run.py`: file này sửa bảng header mặc định của yt-dlp rồi chạy đúng dòng lệnh của yt-dlp; yt-dlp không bị sửa. Nếu `tools.ytdlp` trỏ tới một chương trình riêng thay cho module Python, skill chỉ thay được `User-Agent` và `Accept`; báo cáo ghi trường hợp đó là `replaced`.
-- **Lệnh có cookie giữ nguyên** bộ header của yt-dlp, vì nó đang chạy ổn và chưa được thử với bộ khác.
+- **Lệnh có cookie giữ nguyên** bộ header của yt-dlp, vì nó đang chạy ổn và chưa được thử với bộ khác. Vì với bộ đó trang xem video hiếm khi về, lệnh có cookie bỏ qua trang và nêu sẵn phiên bản player ngay từ lần hỏi đầu (xem "Phiên bản player"). Trước đây nó chỉ làm vậy sau khi đã thấy trang hỏng; ở lần hỏi đầu YouTube trả "The page needs to be reloaded" rồi lần hỏi lại mới được trả lời, tức mỗi lần như vậy tài khoản gửi đi một yêu cầu bị từ chối (Muse, commit `d381bcd`). Cách hỏi mới chính là dạng đã được trả lời trên Muse ở mọi lần chạy có dùng nó. Khi `ytdlp.headers` là `ytdlp` thì lệnh có cookie vẫn như cũ.
 - **Thứ tự:** hỏi không đăng nhập trước; cookie chỉ được hỏi khi lần đó hỏng. Sau một lần cookie được trả lời, cookie vẫn được hỏi trước trong 30 phút như cũ.
 - **Tải video:** nếu một lệnh tải hỏng khi không đăng nhập, vì lý do không phải bot check hay client sập, nó được hỏi lại một lần bằng cookie trước khi lỗi đó được coi là câu trả lời về video. Trước đây lỗi tải kết thúc luôn lệnh gọi, nên cookie không bao giờ đến lượt. Nếu máy không có cookie thì vẫn như cũ.
 
@@ -297,7 +297,15 @@ Commit `d381bcd` từng gỡ `ytdlp_run.py` và chỉ thay `User-Agent` bằng `
 
 `youtube.section_attempts` nay luôn có, để thấy đoạn 5 giây được tải bằng đường nào (ví dụ `direct: ok`, hoặc `direct: error` rồi `direct cookie 2: ok`).
 
-Trên máy Windows, với yt-dlp 2026.11.23 và bộ `requests` như trên Muse: cả 12 dạng đều được YouTube trả lời, `first_hop` là HTTP 200 với cả hai bộ header. Lệnh không đăng nhập qua `ytdlp_run.py` gửi đúng hai header thường, trả 61 định dạng tới 2160p, và tải thử phần đầu một định dạng 480p thành công. Tải đoạn không đăng nhập trên Muse thì chưa được kiểm chứng ở thời điểm viết.
+Trên máy Windows, với yt-dlp 2026.11.23 và bộ `requests` như trên Muse: cả 12 dạng đều được YouTube trả lời, `first_hop` là HTTP 200 với cả hai bộ header. Lệnh không đăng nhập qua `ytdlp_run.py` gửi đúng hai header thường, trả 61 định dạng tới 2160p, và tải thử phần đầu một định dạng 480p thành công.
+
+#### Kết quả trên Muse với hai header thường
+
+Commit `ff74145`, 03/12/2026: bước thử YouTube của doctor chạy trọn mà không dùng cookie. Siêu dữ liệu được trả lời ngay lần đầu (`attempts: ["direct: ok"]`, tới 2160p), có storyboard, và đoạn 5 giây ở 854×480 cũng tải được không đăng nhập (`section_attempts: ["direct: ok"]`); `cookies.asked_first` là `false`.
+
+Trong cùng lượt đó, lệnh `without_login` chạy vài giây trước lại bị bot check, dù đã lấy được trang (`page: null`). Hai lệnh giống hệt nhau. Vậy bot check trên IP đó lúc có lúc không, và một lần bị từ chối không nói lên rằng IP cần đăng nhập. Tính đến lúc viết, trong 4 lệnh không đăng nhập mang hai header thường trên Muse có 3 lệnh được trả lời. Khi gặp bot check, skill hỏi client kế tiếp rồi tới cookie như đã mô tả.
+
+Ghi chú của doctor về `without_login` vì thế được viết sau bước thử YouTube, và nói thêm lệnh của bước thử được trả lời bằng đường nào. Cũng ở lượt này, dạng `as_ytdlp` được trả lời với Chrome/155, phiên bản bị ngắt cả 7 lần ở `3fd3f36`: kết quả với bộ header của yt-dlp đổi theo thời điểm chứ không theo phiên bản.
 
 Mục `youtube.errors` nay có cả khi lần hỏi cuối thành công, để xem được các lần hỏi trước đó đã nói gì.
 

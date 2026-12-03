@@ -1896,7 +1896,9 @@ def test_account_cookies_in_turn():
         assert r['rc'] == 0 and not blocked, r
         assert r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 1: ok'], r['attempts']
         last = with_cookies()[-1]
-        assert 'youtube:player_client=default,-web_embedded' in last, 'with a login: yt-dlp\'s own clients, without web_embedded'
+        login_arg = next(a for a in last if a.startswith('youtube:'))
+        assert login_arg.startswith('youtube:player_client=default,-web_embedded;player_skip=webpage;player_js_version='), (
+            "with a login: yt-dlp's own clients without web_embedded, the watch page left out, the player named: " + login_arg)
         assert pathlib.Path(last[last.index('--cookies') + 1]).parent.name == 'yt_cookies_tmp' and not list(C.cache_dir('yt_cookies_tmp').glob('*'))
         assert (pool / 'a.txt').read_text(encoding='utf-8') == jar() and not (st / 'yt_block.json').exists()
         assert YC.preferred() and Y.client_now() is None
@@ -2034,8 +2036,9 @@ def test_reload_page_stale_memory_and_small_client():
         sh.rmtree(pool, ignore_errors=True)
         assert Y.is_block(reload_page) and Y.block_line(reload_page) == reload_page
 
-        # with a login: the same cookie is asked once more with the player named, no other account is asked, the
-        # cookie does not rest, and the warning about the other client is kept
+        # with a login the player is named from the first try; YouTube cannot be asked for a newer one here, so
+        # there is no second try. No other account is asked, the cookie does not rest, and the warning about the
+        # other client is kept
         pool.mkdir()
         for name in ('a.txt', 'b.txt'):
             (pool / name).write_text('# Netscape HTTP Cookie File\n'
@@ -2043,8 +2046,7 @@ def test_reload_page_stale_memory_and_small_client():
                                      f'.youtube.com\tTRUE\t/\tTRUE\t{exp}\t__Secure-3PAPISID\tx\n', encoding='utf-8')
         os.environ['SMF_FAKE_NEEDS_LOGIN'] = '1'
         r, blocked = Y.call(url, meta, 30, cfg)
-        assert blocked and r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 1: reload_page',
-                                             'direct cookie 1, player named: reload_page'], r['attempts']
+        assert blocked and r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 1: reload_page'], r['attempts']
         last = r['errors'][-1]
         assert last['said'] == reload_page and last['warnings'] == ['WARNING: [youtube] x: tv_samsung client: sign in to confirm'], last
         assert 'warnings' not in r['errors'][0] and YC.summary(cfg)['resting'] == 0 and Y.err_text(r) == reload_page
@@ -2311,13 +2313,15 @@ def test_proxies_probed_rested_and_taken_in_turn():
 def test_login_call_leaves_out_a_watch_page_that_cannot_be_fetched():
     """On a Muse machine the watch page could not be fetched (its own proxy dropped it). A call without a login needs
     that page; a call with a login does not: once the page was seen to fail, the cookie step no longer asks for it.
-    The page is asked for again when a call without a login is answered. Retry lines are kept out of `warnings`."""
+    The page is asked for again when a call without a login is answered. Retry lines are kept out of `warnings`.
+    This is the machine that sends yt-dlp's own headers (ytdlp.headers: ytdlp); with plain headers a call with a
+    login never asks for the page (test_calls_without_a_login_carry_plain_headers)."""
     import copy
     import shutil as sh
     from smflib import ytcookies as YC, ytdlp as Y
     cfg = copy.deepcopy(C.config())
     cfg['tools']['ytdlp'] = [sys.executable, str(ROOT / 'tests' / 'fakes' / 'fake_ytdlp.py')]
-    cfg['ytdlp'].update(pace_s=0, ca_certs='system', fallback_clients=['web_embedded'])
+    cfg['ytdlp'].update(pace_s=0, ca_certs='system', fallback_clients=['web_embedded'], headers='ytdlp')
     url, meta = 'https://www.youtube.com/watch?v=GOODVIDEO01', ['-J', '--skip-download']
     st = C.state_dir()
     pool, log = st / 'youtube_cookies', TMP / 'fake_page.log'
@@ -2493,9 +2497,12 @@ def test_player_script_named_when_no_page_tells_it():
         shipped = C.config()['ytdlp']['player']      # what the skill ships: a pin yt-dlp accepts, and its day
         assert YPL._PIN.fullmatch(shipped['pin']) and YPL._day(shipped['pin_date']) > 0, shipped
 
-        # the page comes, yet yt-dlp does not learn the player: the same cookie is asked once more with it named
+        # with yt-dlp's own headers a call with a login asks for the page. The page comes, yet yt-dlp does not learn
+        # the player: the same cookie is asked once more with it named
+        own = copy.deepcopy(cfg)
+        own['ytdlp']['headers'] = 'ytdlp'
         os.environ.update(SMF_FAKE_NEEDS_LOGIN='1', SMF_FAKE_NO_PLAYER='1', SMF_FAKE_PLAYER=old)
-        r, blocked = Y.call(url, meta, 30, cfg)
+        r, blocked = Y.call(url, meta, 30, own)
         assert r['rc'] == 0 and not blocked and r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 1: no_player',
                                                                   'direct cookie 1, player named: ok'], r['attempts']
         seen = calls()
@@ -2504,6 +2511,12 @@ def test_player_script_named_when_no_page_tells_it():
         assert seen[-1][seen[-1].index('--cookies') + 1] == seen[-2][seen[-2].index('--cookies') + 1]       # no other account
         assert r['errors'][-1]['attempt'] == 'direct cookie 1' and r['errors'][-1]['answer'] == 'no_player' and r['errors'][-1]['said'] == broke
         assert served == [] and not (st / 'yt_player.json').exists()        # the pin was there: YouTube was not asked
+        # with plain headers the call with a login names the player and leaves the page out from its first try
+        fresh()
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] == 0 and r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 1: ok'], r['attempts']
+        assert yt_arg(calls()[-1]) == f'youtube:player_client=default,-web_embedded;player_skip=webpage;player_js_version={old}', calls()[-1]
+        assert not Y.page_fails_now()
 
         # the watch page cannot be fetched: from then on every call on this address names the player at once
         fresh()
@@ -2653,6 +2666,25 @@ def test_calls_without_a_login_carry_plain_headers():
         os.environ.pop('SMF_FAKE_PAGE')
         os.environ.pop('SMF_FAKE_NEEDS_LOGIN')
 
+        # the page comes and the bot check refuses the call all the same, as it does now and then on that machine:
+        # the call with a login leaves the page out and names the player from its first try, so nothing is
+        # remembered about a page that fails and the next call starts without a login again once the login's turn
+        # as the first step is over
+        fresh()
+        os.environ.update(SMF_FAKE_PAGE='agent', SMF_FAKE_NEEDS_LOGIN='1')
+        pin = cfg['ytdlp']['player']['pin']
+        r, blocked = Y.call(url, meta, 30, cfg)
+        assert r['rc'] == 0 and r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 1: ok'], r['attempts']
+        login_arg = next(a for a in calls()[-1] if a.startswith('youtube:'))
+        assert login_arg == f'youtube:player_client=default,-web_embedded;player_skip=webpage;player_js_version={pin}', login_arg
+        assert 'page' not in r['errors'][0] and not Y.page_fails_now() and YC.preferred(), r['errors']
+        # the same machine with yt-dlp's own headers: the call without a login loses the page, and the machine remembers
+        fresh()
+        r, blocked = Y.call(url, meta, 30, own)
+        assert r['attempts'][-1] == 'direct cookie 1: ok' and Y.page_fails_now(), r['attempts']
+        os.environ.pop('SMF_FAKE_PAGE')
+        os.environ.pop('SMF_FAKE_NEEDS_LOGIN')
+
         # metadata is answered without a login, the download is not: it is asked once with a login, past the other
         # clients, and the login is then asked first for a while
         fresh()
@@ -2768,7 +2800,15 @@ def test_watch_page_asked_the_way_ytdlp_asks():
     assert ran[-1][:3] == [sys.executable, '-m', 'yt_dlp'] and w['headers'] == 'ytdlp' and w['answer'] == 'bot_check' and w['page'] is None, w
     assert w['said'].startswith('ERROR: [youtube] x: Sign in to confirm') and 'warnings' not in w, w
     said = D.without_login_reading(w)
-    assert said.startswith("a YouTube call without a login, with yt-dlp's own headers, got its watch page and was still refused"), said
+    assert said == "a YouTube call without a login, with yt-dlp's own headers, got its watch page and was refused by the bot check", said
+    # one refusal is no verdict on the address: what the probe that followed got is read with it
+    said = D.without_login_reading(w, {'metadata': True, 'attempts': ['direct: ok']})
+    assert said.endswith('yet the same call was answered moments later in the YouTube probe (youtube.attempts): the bot check '
+                         'comes and goes on this address. A call that meets it goes on to the next client, then to a step '
+                         'with a login'), said
+    said = D.without_login_reading(w, {'metadata': True, 'attempts': ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 2: ok']})
+    assert said.endswith('refused by the bot check; the YouTube probe that followed was answered with a login (youtube.attempts)'), said
+    assert D.without_login_reading(w, {'metadata': False, 'attempts': ['direct: bot_check']}).endswith('refused by the bot check')
     lost = ('WARNING: [youtube] x: Unable to download webpage: HTTP Error 429: Too Many Requests (caused by <HTTPError 429: '
             'Too Many Requests>)\n' + bot)
     w = D.without_login(plain_cfg, watch, canned(1, '', lost))

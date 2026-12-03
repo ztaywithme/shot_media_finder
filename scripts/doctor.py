@@ -448,8 +448,10 @@ def without_login(cfg, url, run=None):
     return out
 
 
-def without_login_reading(w):
-    """The note for youtube_pages.without_login; None when the call was not made."""
+def without_login_reading(w, y=None):
+    """The note for youtube_pages.without_login; None when the call was not made. y: what the YouTube probe that
+    followed reports. On a Muse machine the bot check refused this call and, seconds later, the same call of the
+    probe was answered: one refusal is not a verdict on the address."""
     if not (w or {}).get('answer'):
         return None
     how = {'plain': 'with the two plain headers of ytdlp.headers',
@@ -465,8 +467,15 @@ def without_login_reading(w):
         return (start + f"did not get the watch page ({', '.join(w['page'])}) and ended with {w['answer']}: shots fall "
                 'back on the step with a login')
     if w['answer'] == 'bot_check':
-        return (start + 'got its watch page and was still refused by the bot check: this address needs a login, '
-                'whatever the headers')
+        text = start + 'got its watch page and was refused by the bot check'
+        last = str(((y or {}).get('attempts') or [''])[-1])
+        if not (y or {}).get('metadata') or not last.endswith(': ok'):
+            return text
+        if 'cookie' in last:
+            return text + '; the YouTube probe that followed was answered with a login (youtube.attempts)'
+        return (text + ', yet the same call was answered moments later in the YouTube probe (youtube.attempts): the bot '
+                'check comes and goes on this address. A call that meets it goes on to the next client, then to a '
+                'step with a login')
     return start + f"got its watch page and ended with {w['answer']}: {w.get('said')}"
 
 
@@ -916,10 +925,9 @@ def main():
                                  '(youtube_pages.iframe_api): the one named to yt-dlp is the pin shipped with the skill '
                                  '(youtube_pages.player). YouTube drops old players after a while; an update of the '
                                  'skill brings a newer pin')
-                for reading in (without_login_reading(pages.get('without_login')),
-                                page_forms_reading(pages.get('through_ytdlp'))):
-                    if reading:
-                        notes.append(reading)
+                reading = page_forms_reading(pages.get('through_ytdlp'))
+                if reading:
+                    notes.append(reading)
             except Exception as e:  # noqa: BLE001
                 notes.append(f'YouTube page check failed: {type(e).__name__}: {e}'[:160])
             try:
@@ -967,6 +975,11 @@ def main():
             except Exception as e:  # noqa: BLE001
                 lanes['video'] = False
                 problems.append(f'YouTube probe failed: {type(e).__name__}: {e}'[:160])
+            # read after the probe: whether the probe's own call without a login was answered says how much the
+            # one call before it is worth
+            reading = without_login_reading((report.get('youtube_pages') or {}).get('without_login'), report.get('youtube'))
+            if reading:
+                notes.append(reading)
         else:
             lanes['video'] = False
         if measured:

@@ -319,7 +319,9 @@ def call(url, extra, timeout, cfg):
     the proxies of <state>/proxies.txt, one after the other (ytproxy: each is probed before use; one that fails or is
     refused rests). Steps with a login stay on the machine's own address unless ytdlp.cookies.through_proxy is set.
     While the watch page cannot be fetched from the machine, yt-dlp has no page to learn YouTube's player script
-    from: every call on the machine's own address then names the script up front (ytplayer.py). A call with a login
+    from: every call on the machine's own address then names the script up front (ytplayer.py). Where calls without
+    a login carry plain headers, a call with a login does both from its first try, whatever the page does: it keeps
+    yt-dlp's own headers, and with those the page seldom comes on such a machine. A call with a login
     that still ended for want of the script (no_player, reload_page) is asked once more with the same cookie and
     the player named, after asking YouTube which one is current when the one named was not accepted.
     The result's 'attempts' lists every answer, e.g. ['direct: bot_check', 'proxy 2: ok'], and 'errors' what each
@@ -431,10 +433,16 @@ def call(url, extra, timeout, cfg):
             label = f'{via} cookie {place}'
             tmp = YC.lease(ck)
             try:
-                # with a login the watch page is not needed: when it cannot be fetched here it is not asked for at all
+                # With a login the watch page is not needed: when it cannot be fetched here it is not asked for at all.
+                # Where calls without a login carry plain headers (plain_headers), a call with a login leaves the
+                # page out from its first try and names the player: it keeps yt-dlp's own headers, with which the
+                # page seldom comes on such a machine, and YouTube then answered its first request with "The page
+                # needs to be reloaded" before the second try with the player named was answered (a Muse machine).
                 asked = str(YC.settings(cfg).get('player_client') or '') or None
-                named = named_player(px)
-                r, tls = ask(px, asked, tmp, skip_page=page['fails'] and px is None, player=named)
+                pin = YPL.pin(cfg) if px is None else None
+                no_page = px is None and (page['fails'] or bool(pin and plain_headers(cfg)))
+                named = pin if no_page else None
+                r, tls = ask(px, asked, tmp, skip_page=no_page, player=named)
                 trouble = None if tls or r['timed_out'] or r['rc'] == 0 else player_trouble(r['err'])
                 if trouble and t_end - time.monotonic() >= 12:
                     # The call ended for want of YouTube's player script. Asked once more with the same cookie (no
@@ -450,7 +458,7 @@ def call(url, extra, timeout, cfg):
                         failed(label, trouble, r)
                         pace(cfg, t_end - time.monotonic())
                         label = f'{label}, player named'
-                        r, tls = ask(px, asked, tmp, skip_page=page['fails'] and px is None, player=other)
+                        r, tls = ask(px, asked, tmp, skip_page=px is None and (no_page or page['fails']), player=other)
             finally:
                 YC.release(tmp)
             bad = None if tls else YC.broken(r['err'])
