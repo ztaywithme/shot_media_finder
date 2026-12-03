@@ -48,16 +48,19 @@ def plan_shots(plan):
 
 
 def read_input(args):
-    """-> (shot, unit context, excluded media, time limit, number of the shot in its plan or None).
+    """-> (shot, unit context, excluded media, time limit, number of the shot in its plan or None, scope or None).
     A shot of a plan is named by its id or by its number: the shots of a plan count from 1 in the order they stand
-    in the file (beat after beat, unit after unit)."""
+    in the file (beat after beat, unit after unit). `scope` names the shots of the plan and those of the shot's unit:
+    {'plan': [ids], 'unit': [ids]}."""
     if args.plan:
         with open(args.plan, encoding='utf-8') as f:
             plan = json.load(f)
         shots = list(plan_shots(plan))
         for no, (shot, unit) in enumerate(shots, 1):
             if (shot.get('shot_id') == args.shot_id) if args.shot_id else (no == args.shot_no):
-                return shot, unit_context(unit), [], None, no
+                scope = {'plan': [x.get('shot_id') for x, _u in shots if x.get('shot_id')],
+                         'unit': [x.get('shot_id') for x in unit.get('shots') or [] if x.get('shot_id')]}
+                return shot, unit_context(unit), [], None, no, scope
         C.emit({'ok': False, 'error': 'shot_not_in_plan', 'shot_id': args.shot_id, 'shot_no': args.shot_no,
                 'shots_in_plan': len(shots),
                 'hint': f'Give --shot-id ID or --shot-no N. This plan has the shots 1 to {len(shots)}.'}, SS.EXIT_ERROR)
@@ -68,8 +71,35 @@ def read_input(args):
     j = json.loads(raw)
     if isinstance(j.get('shot'), dict):
         args.min_media = args.min_media or j.get('min_media')
-        return j['shot'], j.get('unit_context') or {}, j.get('exclude_media') or [], j.get('time_limit_s'), None
-    return j, {}, [], None, None
+        return j['shot'], j.get('unit_context') or {}, j.get('exclude_media') or [], j.get('time_limit_s'), None, None
+    return j, {}, [], None, None, None
+
+
+def used_by_other_shots(scope, own):
+    """What the other shots of the plan have already chosen on this machine, read from their results in the state
+    folder, so that one stretch of film or one picture does not serve two shots. (Two shots of one unit, ten seconds
+    apart in the film, got clips of the same video that shared 1.2 s.)
+    → [{'shot_id', 'same_unit', 'kind', 'title', 'url', and 'key', 'in_s', 'out_s' (video) or 'dhash' (picture)}]"""
+    out = []
+    for sid in scope['plan']:
+        path = C.state_dir() / 'shots' / C.safe_name(sid) / 'result.json'
+        if sid == own or not path.exists():
+            continue
+        for m in answer(None, C.read_json(path)).get('media') or []:
+            key = str(m.get('key') or '')
+            row = {'shot_id': sid, 'same_unit': sid in scope['unit'], 'kind': m.get('kind'),
+                   'title': (m.get('title') or '')[:70], 'url': m.get('source_url')}
+            if m.get('kind') == SS.VIDEO and '@' in key and m.get('in_s') is not None and m.get('out_s') is not None:
+                row.update(key=key.rsplit('@', 1)[0], in_s=m['in_s'], out_s=m['out_s'])
+            elif m.get('kind') == SS.IMAGE:
+                try:
+                    row['dhash'] = int(key[4:], 16) or None if key.startswith('img:') else None
+                except ValueError:
+                    row['dhash'] = None
+            else:
+                continue
+            out.append(row)
+    return out
 
 
 def answer(no, result):
@@ -150,7 +180,11 @@ def brief(d):
          'unit_must_avoid': ctx.get('must_avoid'), 'unit_must_preserve': ctx.get('must_preserve'),
          'soft_prefs': s.get('soft_prefs'), 'search_hints': s.get('search_hints'), 'evidence_contract': ev or None,
          # a document shot wants a page with printed words on it; doc_quote is what the plan expects to read there
-         'document_shot': stills.is_document(s) or None, 'doc_quote': s.get('doc_quote'), 'doc_query': s.get('doc_query')}
+         'document_shot': stills.is_document(s) or None, 'doc_quote': s.get('doc_quote'), 'doc_query': s.get('doc_query'),
+         # what the other shots of this unit already show (those of the whole plan are checked by the scripts): a
+         # take that overlaps one of these, or the same picture, is refused
+         'used_by_other_shots': [{k: u[k] for k in ('shot_id', 'kind', 'title', 'url', 'in_s', 'out_s') if u.get(k) is not None}
+                                 for u in d.get('used_elsewhere') or [] if u.get('same_unit')][:8]}
     return {k: v for k, v in b.items() if v not in (None, [], {}, '')}
 
 
@@ -169,10 +203,12 @@ def skill_commit():
 # ------------------------------------------------------------------ begin
 def cmd_begin(args):
     cfg = C.config()
-    shot, ctx, exclude, limit_in, shot_no = read_input(args)
+    shot, ctx, exclude, limit_in, shot_no, scope = read_input(args)
     sid = shot.get('shot_id')
     if not sid:
         C.emit({'ok': False, 'error': 'shot_without_id'}, SS.EXIT_ERROR)
+    # a shot of a plan: what the plan's other shots already chose on this machine (not this shot's own earlier result)
+    used = used_by_other_shots(scope, sid) if scope else None
     sdir = SS.shot_dir(sid)
     old = C.read_json(sdir / 'state.json')
     want = wanted_media(args, cfg)
@@ -210,6 +246,8 @@ def cmd_begin(args):
             old['shot_no'] = shot_no
         if args.min_media:
             old['want'] = want
+        if used is not None:
+            old['used_elsewhere'] = used
         s.emit({'ok': True, 'resumed': True, 'reopened': reopened, 'shot_no': old.get('shot_no'),
                 'media_wanted': s.want(), 'media_ready': len(s.ready()), 'brief': brief(old), 'lanes': old['lanes_allowed'],
                 'candidates': summary(s),
@@ -230,12 +268,14 @@ def cmd_begin(args):
         C.emit({'ok': True, 'shot_id': sid, 'shot_no': shot_no, 'result': result, 'answer': answer(shot_no, result)})
     limit, cap = shot_limits(shot, lanes, cfg, want, args.time_limit or limit_in)
     d = SS.new_state(shot, ctx, list(exclude) + list(args.exclude or []), lanes, limit, cap)
-    d.update(shot_no=shot_no, want=want)
+    d.update(shot_no=shot_no, want=want, used_elsewhere=used or [])
     s = SS.Shot(sid, d)
     SS.set_active(sid)
     first = lanes[0]
     s.emit({'ok': True, 'resumed': False, 'shot_no': shot_no, 'media_wanted': want,
             'brief': brief(d), 'lanes': lanes, 'tier': d['tier'],
+            # media the other shots of the plan already have; the scripts keep this shot off them
+            'media_of_other_shots': len(used) if used else None,
             'next': f'search.py --lane {first}'})
 
 
@@ -417,7 +457,11 @@ def cmd_judge(args):
             if b - a >= 1:
                 clean.append([round(a, 2), round(b, 2)])
         c.update(windows=clean, state='windowed', coarse_observation=args.obs)
+        used = s.used_takes(c['key'])
         s.emit({'ok': True, 'cand': c['cand_id'], 'windows': clean,
+                # stretches of this video that are already the clip of another shot of the plan
+                'used_in_other_shots': used or None,
+                'note': 'Keep --in/--out of your take outside the stretches in used_in_other_shots.' if used else None,
                 'next': 'video_fine.py --cand ' + c['cand_id'] + ''.join(f' --window {a}-{b}' for a, b in clean)})
 
     j = judge_input(args)
@@ -443,6 +487,12 @@ def cmd_judge(args):
                         'hint': 'Choose --in/--out inside one continuous take, or add --allow-cut when the cut is intended.'},
                        SS.EXIT_ERROR)
             b = min(b, a + float(cfg['video']['clip_max_s']))
+            clash = s.used_takes(c['key'], a, b)
+            if clash:                                # one stretch of film does not serve two shots of a plan
+                s.emit({'ok': False, 'error': 'take_used_in_another_shot', 'used': clash,
+                        'hint': 'This stretch of the video is already the clip of another shot of the plan. Choose '
+                                '--in/--out outside it (another take of the same video is fine), or go on to another '
+                                'candidate.'}, SS.EXIT_ERROR)
             j.update(in_s=round(a, 2), out_s=round(b, 2))
         v = scoring.verdict(shot, c, j, cfg)
         c.update(verdict=v, state='accepted' if v['accepted'] else 'rejected')
@@ -454,6 +504,11 @@ def cmd_judge(args):
         s.emit({'ok': False, 'error': 'wrong_stage', 'hint': 'full is an image stage; videos use coarse then final.'}, SS.EXIT_ERROR)
     if c.get('state') not in ('full', 'ready', 'rejected') or not c.get('file'):
         s.emit({'ok': False, 'error': 'no_full_image', 'hint': f'Run image_full.py --cand {c["cand_id"]} first.'}, SS.EXIT_ERROR)
+    other = s.used_picture(c.get('dhash'), [c.get('url'), c.get('img_src')], int(cfg['image']['thumb_dup_hamming']))
+    if other:                                        # one picture does not serve two shots of a plan
+        c.update(state='rejected', reject_reason=f'used_in_shot:{other}')
+        s.emit({'ok': False, 'error': 'picture_used_in_another_shot', 'shot_id': other,
+                'hint': 'This picture was already chosen for another shot of the plan. Judge another one.'}, SS.EXIT_ERROR)
     v = scoring.verdict(shot, c, j, cfg)
     c.update(verdict=v, state='ready' if v['accepted'] else 'rejected')
     p = s.progress()

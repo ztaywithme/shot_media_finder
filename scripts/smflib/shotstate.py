@@ -13,6 +13,7 @@ from . import common as C
 
 VIDEO, IMAGE = 'video', 'image'
 EXIT_ERROR, EXIT_NO_SHOT, EXIT_STEP_RUNNING, EXIT_NO_TIME, EXIT_BUSY = 1, 2, 3, 4, 5
+USED_OVERLAP_S = 0.2        # two takes of one video share footage when they overlap by more than this
 
 KEEP_SHOT_KEYS = (
     'shot_id', 'narration', 'line_meaning', 'takeaway', 'subject', 'shot_idea', 'framing', 'composition',
@@ -266,6 +267,32 @@ class Shot:
         """Videos to read before the next search round is asked for: two more for every media wanted beyond the
         first. It does not end a shot: after the last round the unread candidates are read while the clock allows."""
         return int(self.cfg['video']['deep_read_max']) + 2 * (self.want() - 1)
+
+    # ---------------------------------------------------------------- media of the plan's other shots
+    def used_takes(self, key, a=None, b=None):
+        """Takes of this video that are already the clip of another shot of the plan (`used_elsewhere`, written by
+        shot.py begin): all of them, or with a and b only the ones the take a-b overlaps. One stretch of film does
+        not serve two shots; another take of the same video does. → [{'shot_id', 'in_s', 'out_s'}]"""
+        out = []
+        for u in self.d.get('used_elsewhere') or []:
+            if u.get('kind') != VIDEO or u.get('key') != key or u.get('in_s') is None or u.get('out_s') is None:
+                continue
+            if a is None or min(float(b), float(u['out_s'])) - max(float(a), float(u['in_s'])) > USED_OVERLAP_S:
+                out.append({'shot_id': u.get('shot_id'), 'in_s': u['in_s'], 'out_s': u['out_s']})
+        return out
+
+    def used_picture(self, dhash, urls, max_bits):
+        """The other shot of the plan that already has this picture: the same address, or the same picture by its
+        hash (at most max_bits apart). → shot id or None"""
+        urls = {u for u in urls if u}
+        for u in self.d.get('used_elsewhere') or []:
+            if u.get('kind') != IMAGE:
+                continue
+            if u.get('url') in urls:
+                return u.get('shot_id')
+            if dhash is not None and u.get('dhash') is not None and bin(int(dhash) ^ int(u['dhash'])).count('1') <= max_bits:
+                return u.get('shot_id')
+        return None
 
     # ---------------------------------------------------------------- output
     def emit(self, payload, code=0):

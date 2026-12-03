@@ -424,6 +424,7 @@ Cùng plan, mỗi shot 1 media, chỉ lane video, 03/12/2026.
 | 65, tìm lại | `e24754b` | đúng clip cũ: cùng video, cùng đoạn, cùng điểm |
 | 25 (`b001_u06_s05`) | `e24754b` | `not_found` |
 | 25, tìm lại | `bf391d1` | `not_found` |
+| 85 (`b004_u03_s05`) | `804bd42` | clip, điểm 0,727, từ lượt 1; cùng video với shot 82 |
 
 **YouTube không cần đăng nhập trong shot thật.** Mục `youtube` của hai lần chạy ở `e24754b` ghi 14 lần hỏi (10 và 4), tất cả `without_login`, không bot check, không lần nào dùng cookie. Đường lùi sang cookie vì thế vẫn chưa chạy thật lần nào.
 
@@ -443,6 +444,21 @@ Lần tìm lại ở `bf391d1` (có cả bốn thay đổi) vẫn `not_found`, v
 
 Chưa kiểm chứng trên Muse: bản sửa chọn phụ đề, và việc Muse có xem khung hình của video đúng loại trước khi loại hay không (đó là lời hướng dẫn; con số `rejected_by_metadata` và `rejected_by_title` của lần chạy sau sẽ cho biết). Cũng chưa biết shot 25 có clip nào đạt hay không: hai video đã được xem khung hình trên máy Windows đều có đồng hồ dạng vạch chứ không phải kim; hai lần chạy, mỗi lần có một bản demo đầu Akai được chấm tới bước cuối và trượt ở `narrative_fidelity` 0,6 (ngưỡng 0,65).
 
+### Một đoạn phim chỉ dùng cho một shot của plan
+
+Shot 82 và shot 85 cùng một unit, cách nhau khoảng 10 giây trên phim, và cùng nhận clip từ một video: giây 87,5–93,2 và giây 92,0–100,5, trùng nhau 1,2 giây. Khi mở shot từ plan, skill trước đây không biết các shot khác đã chọn gì.
+
+Nay `shot.py begin --plan …` đọc kết quả của các shot khác trong plan đã làm trên máy đó (file `result.json` của từng shot trong thư mục trạng thái) và giữ shot đang mở tránh xa chúng:
+
+- **Video:** đoạn chọn không được chồng lên đoạn đã là clip của shot khác trong cùng video nguồn (quá 0,2 giây là chồng). `shot.py judge --stage final` từ chối với `take_used_in_another_shot` và nêu khoảng đã dùng. Cùng video ở đoạn khác vẫn được: cùng một chiếc máy qua vài shot của một unit là liền mạch.
+- **Ảnh:** ảnh mà shot khác đã có (cùng địa chỉ, hoặc cùng ảnh theo mã băm) không được bày lên tấm thumbnail nữa và bị `judge` từ chối (`picture_used_in_another_shot`).
+- **Báo trước:** `brief.used_by_other_shots` nêu media của các shot cùng unit; `video_meta.py` và `judge --stage coarse` nêu `used_in_other_shots`, các khoảng đã dùng của video đang đọc.
+- "Tìm lại shot x" không tính kết quả cũ của chính shot đó. Media dự phòng nằm ngoài số lượng được yêu cầu không tính là đã dùng.
+
+Giới hạn: quy tắc chỉ thấy các shot đã chạy trên cùng máy Muse, và chỉ áp dụng khi shot được mở từ plan (`--plan`), không áp dụng cho shot giao bằng file riêng. Kết quả đã có không tự đổi: muốn shot 85 hết trùng thì phải "Tìm lại shot 85". Thư mục trạng thái nhận ra shot bằng `shot_id`, nên hai plan khác nhau dùng chung `shot_id` trên một máy sẽ lẫn kết quả của nhau; điều này có từ trước và chưa sửa.
+
+Chưa kiểm chứng trên Muse.
+
 ## Chạy bài thử
 
 ```powershell
@@ -455,7 +471,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 50 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 51 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.

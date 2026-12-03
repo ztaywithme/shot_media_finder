@@ -116,7 +116,8 @@ def main():
                      duration_s=p['duration_s'], max_height=p['max_height'], ai_hint=p['ai_hint'])
             why = gate(p, shot, cfg, channels)
             c.update(state='rejected', reject_reason=why) if why else c.update(state='meta')
-            p.update(id=cid, rejected=why)
+            # stretches of this video that are already the clip of another shot of the plan: a take may not overlap them
+            p.update(id=cid, rejected=why, used_in_other_shots=s.used_takes(c['key']) or None)
             del p['live']
             out.append(p)
         blocked_now = any(o.get('error') == 'source_blocked' for o in out)

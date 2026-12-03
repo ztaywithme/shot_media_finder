@@ -63,13 +63,19 @@ def main():
 
         known = [(c['cand_id'], c['dhash']) for c in s.cands(SS.IMAGE)
                  if c.get('dhash') is not None and c.get('state') not in ('new', 'rejected')]
-        cells, table, failed, dups = [], [], 0, 0
+        cells, table, failed, dups, used = [], [], 0, 0, 0
         for c, pic in got:
             if pic is None:
                 c.update(state='rejected', reject_reason='thumbnail_failed')
                 failed += 1
                 continue
             h = sheets.dhash(pic)
+            # a picture another shot of the plan already has is not laid out again
+            other = s.used_picture(h, [c.get('url'), c.get('img_src')], int(im['thumb_dup_hamming']))
+            if other:
+                c.update(state='rejected', reject_reason=f'used_in_shot:{other}', dhash=h)
+                used += 1
+                continue
             twin = next((cid for cid, kh in known if sheets.hamming(h, kh) <= int(im['thumb_dup_hamming'])), None)
             if twin:
                 c.update(state='rejected', reject_reason=f'duplicate_of:{twin}', dhash=h)
@@ -91,14 +97,15 @@ def main():
         if not cells:
             st.note = 'no thumbnails'
             s.emit({'ok': False, 'error': 'no_thumbnails', 'failed': failed, 'duplicates': dups,
-                    'hint': 'search.py --lane image for the next round.'}, SS.EXIT_ERROR)
+                    'used_in_other_shots': used or None, 'hint': 'search.py --lane image for the next round.'}, SS.EXIT_ERROR)
         n = len(list(s.sub('sheets').glob('thumbs_*_1.jpg'))) + 1
         # document pages are upright and carry text: taller cells, fewer per sheet
         layout = (4, 8, (320, 440)) if stills.is_document(s.d['shot']) else (4, 12, (320, 240))
         paths = sheets.sheets(cells, s.sub('sheets') / f'thumbs_{n}', *layout)
         st.note = f'{len(cells)} thumbnails'
         s.emit({'ok': True, 'sheets': paths, 'candidates': table, 'thumbnails': len(cells), 'failed': failed,
-                'duplicates_removed': dups, 'still_unread': len(s.cands(SS.IMAGE, 'new')),
+                'duplicates_removed': dups, 'used_in_other_shots': used or None,
+                'still_unread': len(s.cands(SS.IMAGE, 'new')),
                 'next': f"Read the sheets, then: shot.py shortlist --lane image --keep <best first, up to {im['confirm_top']}> "
                         '[--reject id:CODE,…]'})
 
