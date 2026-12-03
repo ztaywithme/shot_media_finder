@@ -385,6 +385,25 @@ Báo cáo:
 
 Tắt hẳn: đặt `video.youtube_backup.enabled: false` trong `config.local.yml`.
 
+## Shot thật đầu tiên trên Muse sau khi sửa phần YouTube
+
+Shot 65 của một plan 201 shot (`b003_u05_s02`: đầu cassette đầu thập niên 80 đang ghi, băng quay, kim VU chạy; chỉ lane video, 1 media), commit `98b0cb7`, 03/12/2026.
+
+- **YouTube chạy được trong shot thật:** mọi bước đều xong không lỗi. Skill đọc siêu dữ liệu 13 video, xem storyboard của 7 video và tải 3 đoạn của 2 video để xem kỹ.
+- **Kết quả là `not_found`, `stopped_by: exhausted`:** hai lượt tìm cho 40 ứng viên, không cái nào được chấm đạt. Shot dùng 247 trên 300 giây.
+- **Lượt 1** (YouTube và các máy tìm video) cho 24 ứng viên; phần lớn là video xếp hạng, hướng dẫn sửa chữa, hướng dẫn mua, và 6 kết quả lạc đề từ `bing videos`. Hai video được xem kỹ đều bị loại có lý do: một video dọc mà cảnh liền mạch chỉ dài 2,4 giây, và một video dùng ảnh tĩnh zoom chậm thay cho cảnh quay.
+- **Lượt 2** (Vimeo, Dailymotion, Wikimedia, archive.org) cho 16 ứng viên, không cái nào dùng được. Các câu truy vấn đã được viết lại sát ý hơn ở lượt này nhưng không được gửi tới YouTube, vì lượt 2 không có engine YouTube.
+- **Dailymotion không đọc được:** yt-dlp báo cần giả lập trình duyệt (`impersonate`) mà máy không có, nên cả ba ứng viên Dailymotion đúng chủ đề đều hỏng ở bước siêu dữ liệu.
+- **Một video bị loại oan:** sáu video được nêu trong một lệnh `video_meta.py`; các lần đọc YouTube cách nhau `ytdlp.pace_s` giây, bước này có 40 giây và hết giờ khi đang đọc video thứ sáu. Video đó bị ghi `metadata_failed: timeout` và loại hẳn, dù YouTube chưa hề trả lời gì về nó.
+
+Ba điều đã được sửa từ shot này:
+
+- **Video bị loại oan:** video mà bước đọc không còn đủ giờ thì không được bắt đầu và vẫn ở trạng thái chưa đọc (`skipped`, liệt kê trong `unread`); video bị hết giờ giữa chừng cũng vẫn chưa đọc ở lần đầu, và chỉ bị loại nếu hết giờ lần thứ hai.
+- **Lượt 2 hỏi cả YouTube:** `video.rounds` trong `config/engines.yml` nay để lượt 2 hỏi `youtube` và `duckduckgo videos` bên cạnh Vimeo, Wikimedia và archive.org, để các câu truy vấn viết lại tới được YouTube. Hệ quả: khi engine `youtube` im lặng, dự phòng SerpApi có thể được dùng ở cả hai lượt, tức tối đa 4 lượt tìm trả phí cho một shot thay vì 2.
+- **Bỏ Dailymotion:** engine `dailymotion` chuyển sang danh sách tắt và `dailymotion.com` ra khỏi `video.allowed_hosts`. Muốn dùng lại thì yt-dlp cần `curl_cffi` để giả lập trình duyệt; chưa thử trên Muse.
+
+Hai thay đổi về tìm kiếm chưa được kiểm chứng trên Muse ở thời điểm viết.
+
 ## Chạy bài thử
 
 ```powershell
@@ -397,7 +416,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 47 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 48 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.
@@ -408,7 +427,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 Đã chạy trên một máy Muse (Linux, Python 3.12):
 
 - `bootstrap.sh` và `update.py apply` chạy hết, các bài thử qua, skill được chép vào `custom-skills`.
-- `apply_engines.py` trên instance thật: 67 engine đúng trạng thái (21 bật, 46 tắt).
+- `apply_engines.py` trên instance thật: 67 engine đúng trạng thái (21 bật, 46 tắt). Đó là trước khi tắt `dailymotion`; cấu hình nay là 20 bật, 47 tắt và chưa chạy lại trên instance thật.
 - Truy vấn ảnh và video qua SearXNG trả kết quả trong khoảng 3 giây, và chỉ các engine được nêu tên trả lời.
 - yt-dlp qua được bước chứng chỉ TLS nhờ dùng kho chứng chỉ của máy. Máy Muse ra mạng qua một proxy ký lại TLS ("Hatch Sandbox Egress CA"); CA của proxy nằm trong file mà biến `SSL_CERT_FILE` trỏ tới.
 - Tải một ảnh gốc thật (2,8 MB trong 2,4 giây).

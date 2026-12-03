@@ -90,7 +90,10 @@ def test_config_lists():
     cfg = C.config(reload=True)
     sx = cfg['searxng']
     assert (len(sx['images_on']), len(sx['images_off'])) == (13, 23), 'image lists must be 13 on / 23 off'
-    assert (len(sx['videos_on']), len(sx['videos_off'])) == (8, 23), 'video lists must be 8 on / 23 off'
+    assert (len(sx['videos_on']), len(sx['videos_off'])) == (7, 24), 'video lists must be 7 on / 24 off'
+    rounds = cfg['video']['rounds']
+    assert all('youtube' in g['engines'] for g in rounds), 'rewritten queries must reach YouTube in every round'
+    assert 'dailymotion' in sx['videos_off'] and 'dailymotion.com' not in cfg['video']['allowed_hosts'], 'yt-dlp cannot read it'
     names = sx['images_on'] + sx['images_off'] + sx['videos_on'] + sx['videos_off']
     assert len(names) == len(set(names)), 'an engine is listed twice'
     for g in cfg['video']['rounds']:
@@ -346,6 +349,61 @@ def test_shot_flow():
     assert cli('shot.py', 'finish', '--shot-id', 't001_s01')[1].get('cached') is True
     assert cli('shot.py', 'begin', '--shot', f)[1].get('cached') is True
     assert C.read_json(C.state_dir() / 'active.json') is None, 'finish must free the machine for the next shot'
+
+
+def test_video_read_cut_off_by_the_clock_stays_unread():
+    """On a Muse machine six videos were named in one video_meta.py call. YouTube reads are ytdlp.pace_s apart, the
+    step's time ended inside the sixth, and that video was rejected for good as "metadata_failed: timeout" although
+    YouTube had said nothing about it. A video the step has no time for is not started and stays unread; one that
+    times out stays unread once and is rejected the second time."""
+    import yaml
+    fakes, st_dir = ROOT / 'tests' / 'fakes', TMP / 'state_meta_clock'
+    st_dir.mkdir()
+
+    def local(pace, step_s):
+        (st_dir / 'config.local.yml').write_text(yaml.safe_dump({
+            'searxng': {'url': 'http://127.0.0.1:9'}, 'ytdlp': {'pace_s': pace}, 'result': {'min_media': 1},
+            'time': {'step_timeout_s': {'video_meta': step_s}},
+            'tools': {'ytdlp': [sys.executable, str(fakes / 'fake_ytdlp.py')]}}), encoding='utf-8')
+
+    env = dict(os.environ, SMF_STATE=str(st_dir), SMF_OUT=str(TMP / 'out_meta_clock'), SMF_FAKE_BASE='http://127.0.0.1:9',
+               SMF_FAKE_SLOW='30')
+    for k in ('SMF_FAKE_CLIENT', 'SMF_FAKE_BROKEN', 'SMF_FAKE_NEEDS_LOGIN', 'SMF_FAKE_PAGE', 'SMF_FAKE_LOG'):
+        env.pop(k, None)
+    sid = 'clock_s01'
+    local(5, 14)
+    assert cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid, allowed_sources=['youtube_real'])), env=env)[1]['lanes'] == ['video']
+    state = st_dir / 'shots' / sid / 'state.json'
+    d = C.read_json(state)
+    ids = {'v01': 'GOODVIDEO01', 'v02': 'GOODVIDEO02', 'v03': 'GOODVIDEO03', 'v04': 'SLOWVIDEO04'}
+    for cid, vid in ids.items():
+        d['cands'][cid] = {'cand_id': cid, 'lane': 'video', 'state': 'new', 'title': cid, 'key': f'yt:{vid}',
+                           'url': f'https://www.youtube.com/watch?v={vid}'}
+    d['lanes']['video'].update(order=list(ids), started=True)
+    C.write_json(state, d)
+
+    def states():
+        return {cid: c['state'] for cid, c in C.read_json(state)['cands'].items()}
+
+    # 14 s for the step, a read needs the 5 s between two YouTube calls and the call itself: two are read, the third
+    # is not started and stays unread
+    rc, j = cli('video_meta.py', '--cand', 'v01', 'v02', 'v03', env=env)
+    assert rc == 0 and [v.get('skipped') is None for v in j['videos']] == [True, True, False], j
+    assert j['videos'][2]['skipped'].startswith('no time left in this step') and j['unread'] == ['v03'], j
+    assert j['videos_read_so_far'] == 2 and j['next'].endswith('Still unread: video_meta.py --cand v03'), j
+    assert states() == {'v01': 'meta', 'v02': 'meta', 'v03': 'new', 'v04': 'new'}, states()
+    assert C.read_json(state)['steps'][-1]['note'] == '2 read, 1 left unread'
+
+    # a read that the clock cuts off says nothing about the video: unread the first time, rejected the second
+    local(0, 9)
+    rc, j = cli('video_meta.py', '--cand', 'v04', env=env)
+    assert rc == 0 and j['videos'][0]['skipped'].startswith('timed out') and j['unread'] == ['v04'], j
+    assert states()['v04'] == 'new'
+    rc, j = cli('video_meta.py', '--cand', 'v04', env=env)
+    assert rc == 0 and j['videos'][0]['error'] == 'metadata_failed' and j['videos'][0]['detail'] == 'timeout' and j['unread'] is None, j
+    assert states()['v04'] == 'rejected'
+    rc, j = cli('video_meta.py', '--cand', 'v03', env=env)                  # the one left unread is read like any other
+    assert rc == 0 and j['videos'][0]['max_height'] == 1080 and states()['v03'] == 'meta', j
 
 
 def test_video_wins_over_image():

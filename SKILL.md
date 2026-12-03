@@ -35,7 +35,7 @@ Find one real video clip for a shot of a visual plan. If no clip passes, find on
 
 1. `search.py --lane video`. It lists new candidates in reading order and names `unresponsive_engines`. When the titles already show that some candidates cannot serve the shot (a modern explainer where period footage is asked, another subject), dismiss them without downloading anything: `shot.py shortlist --lane video --keep v03,v08 --reject-rest OFF_INTENT` keeps the named ones in that reading order and rejects every other unread one.
    When the `youtube` engine gave nothing in this round, the script asks YouTube's own search through SerpApi by itself and says so in `youtube_backup`: `used: true` means candidates of the engine `serpapi` stand in for it, read them like any other. `used: false` names in `reason` why nothing stood in (`no_key`, `quota`, `bad_key`, `unreachable`); there is nothing for you to do about it, go on with the candidates you have and report the `reason` with the result.
-2. For the next unread candidate, `video_meta.py --cand vNN`. Read title, uploader, date, description and chapters. Decide the source kind:
+2. For the next unread candidate, `video_meta.py --cand vNN`. Several ids may be named in one call, but name at most four: reads of YouTube are several seconds apart and the step has 40 s. A video the call had no time for comes back with `skipped` and is listed in `unread`; it is not rejected, read it with the next call. Read title, uploader, date, description and chapters. Decide the source kind:
    - `original`: the footage itself (period film, newsreel, advert, home movie, the uploader's own camera).
    - `compilation`: a recent explainer, documentary or nostalgia video narrated over pictures taken from elsewhere.
    - `other`: anything else.
@@ -47,7 +47,7 @@ Find one real video clip for a shot of a visual plan. If no clip passes, find on
 7. Choose `--in` and `--out` inside one take, at least as long as `shot_needs_s` when the footage allows, then judge:
    `shot.py judge --cand vNN --stage final --in 124 --out 131.5 --nf 0.8 --fi 0.8 --eq 0.7 --tf 0.8 --usable-as representative --source-kind original --ai-imagery no --obs "what is seen"`
 8. If the verdict is accepted, `video_clip.py --cand vNN`. When it answers `stop_lane: true`, go to finish. Otherwise read the next candidate while time is left; with several media wanted, one video gives one clip, so the next media comes from another video.
-9. Read at most `deep_read_max` videos per shot. When round 1 gives nothing usable, run `search.py --lane video --queries "…" "…"` once more with your own rewritten queries (round 2 uses other engines). For archive.org use short keyword queries of 2 to 4 words.
+9. Read at most `deep_read_max` videos per shot. When round 1 gives nothing usable, run `search.py --lane video --queries "…" "…"` once more with your own rewritten queries. Round 2 asks YouTube again with those queries, and Vimeo, Wikimedia Commons and archive.org besides: write them from what round 1 showed (name a maker or a model, the action on screen, "demo", "close up"), not as a repeat of round 1. For archive.org use short keyword queries of 2 to 4 words.
 
 Prefer B-roll, product and mechanism footage over talking heads. Avoid takes with burned-in captions or a presenter's face filling the frame.
 

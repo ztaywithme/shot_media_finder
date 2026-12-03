@@ -25,6 +25,7 @@
                 names one of its own (--add-headers User-Agent:…) gets the page; another one warns as above, and
                 without a login it is then refused by the bot check
   $SMF_FAKE_DL_NEEDS_LOGIN  a download without --cookies gets HTTP 403 for the video data; metadata is answered
+  $SMF_FAKE_SLOW  seconds a call about a URL containing SLOW waits before it answers (longer than its caller does)
   $SMF_FAKE_PROXY  what a call that carries --proxy meets: ok (answered whatever the machine's own address gets),
                 refused (the bot check there too), conn (the proxy lets the call down)
   $SMF_FAKE_NO_PLAYER  yt-dlp cannot learn YouTube's player script by itself: a call that would be answered and names
@@ -48,6 +49,9 @@ if '--load-info-json' in argv:                       # format selection from a s
     print('137 | mp4 | 1920x1080 | avc1.640028 | https | 1080p')
     sys.exit(0)
 url = argv[-1] if argv else ''
+if os.environ.get('SMF_FAKE_SLOW') and 'SLOW' in url:
+    import time
+    time.sleep(float(os.environ['SMF_FAKE_SLOW']))
 trusted = os.environ.get('SMF_FAKE_CA')
 if trusted and trusted != ('system' if 'no-certifi' in argv else 'certifi'):
     sys.stderr.write(

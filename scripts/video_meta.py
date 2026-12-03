@@ -6,6 +6,10 @@
 Prints, per video: title, uploader, upload date, duration, description, chapters, best height, subtitles, and how
 the coarse scan will work (storyboard / download / spans needed). A video that is live, shorter than the shot or
 below the minimum height is rejected here.
+
+A video this call had no time for stays unread (`skipped`), and so does one whose read ran out of time once: on a
+Muse machine six videos were named in one call, YouTube reads are ytdlp.pace_s apart, the step's 40 s ended inside
+the sixth, and that video was rejected for good as "metadata_failed: timeout" without a word from YouTube about it.
 """
 from __future__ import annotations
 
@@ -87,14 +91,22 @@ def main():
         out = []
         for cid in ids:
             c = s.cand(cid)
-            if st.left() < 6:
-                out.append({'id': cid, 'skipped': 'no time left in this step'})
+            # one read: the wait between two YouTube calls, then the call itself
+            need = 8 + (float(cfg['ytdlp'].get('pace_s') or 0) if Y.is_youtube(c['url']) else 0)
+            if st.left() < need:
+                out.append({'id': cid, 'skipped': 'no time left in this step; the video is still unread'})
                 continue
             j, err, blocked = Y.info(c['url'], c['key'], st.left(2), cfg)
             if j is None:
                 if blocked:
                     c.update(state='source_blocked', reject_reason='YOUTUBE_BLOCKED')
                     L['blocked'] = True
+                elif err == 'timeout' and not c.get('meta_timeouts'):
+                    # cut off by the clock, once: nothing was learned about the video. It stays unread; a second
+                    # timeout rejects it, so a site that never answers is not asked for ever
+                    c['meta_timeouts'] = 1
+                    out.append({'id': cid, 'skipped': 'timed out; the video is still unread and may be read once more'})
+                    continue
                 else:
                     c.update(state='rejected', reject_reason=f'metadata_failed: {C.scrub(err or "")[:160]}')
                 out.append({'id': cid, 'error': 'source_blocked' if blocked else 'metadata_failed', 'detail': C.scrub(err or '')[:200]})
@@ -108,14 +120,17 @@ def main():
             del p['live']
             out.append(p)
         blocked_now = any(o.get('error') == 'source_blocked' for o in out)
-        st.note = f'{len(out)} read'
+        unread = [o['id'] for o in out if o.get('skipped')]
+        st.note = f'{len(out) - len(unread)} read' + (f', {len(unread)} left unread' if unread else '')
         ok_ids = [o['id'] for o in out if not o.get('error') and not o.get('rejected') and not o.get('skipped')]
         nxt = (f'video_subs.py --cand {ok_ids[0]} --terms "…" (when the subject is something people say aloud), '
                f'then video_coarse.py --cand {ok_ids[0]}') if ok_ids else (
             'YouTube cannot be used from this machine right now (see detail): read non-YouTube candidates, or go to '
             'the image lane' if blocked_now
             else 'video_meta.py (next video) or search.py --lane video')
-        s.emit({'ok': True, 'videos': out, 'videos_read_so_far': read + len(ids),
+        if unread:
+            nxt += f". Still unread: video_meta.py --cand {' '.join(unread)}"
+        s.emit({'ok': True, 'videos': out, 'videos_read_so_far': read + len(ids) - len(unread), 'unread': unread or None,
                 'deep_read_max': s.read_max(), 'youtube_blocked': blocked_now or None, 'next': nxt})
 
 
