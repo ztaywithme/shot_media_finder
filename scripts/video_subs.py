@@ -2,9 +2,13 @@
 """video_subs.py: read a video's subtitles and find where the shot's words are spoken.
 
   video_subs.py --cand v01 --terms "howard johnson,orange roof,28 flavors"   names, actions and other ways to say them
+  video_subs.py --cand v01 --terms "pause,paused,release,released,let go"    an action, in the forms it is spoken in
   video_subs.py --cand v01 --dump                                            also print the transcript (m:ss text)
 
 The uploader's subtitles are used first, automatic ones second. Each hit becomes a span of ±10 s to look at.
+A term matches whole words only ("release" does not find "released"), so name the forms. For a shot that must show
+something being done this is how the moment is found: a presenter names the step while doing it, and the sheets of
+video_coarse.py are seconds apart.
 Missing or unreachable subtitles are not an error: go straight to video_coarse.py.
 """
 from __future__ import annotations
@@ -25,9 +29,13 @@ STOP = {'with', 'from', 'that', 'this', 'into', 'over', 'near', 'home', 'analog'
 
 
 def default_terms(shot):
-    subj = shot.get('subject') or {}
-    text = ' '.join([str(subj.get('entity') or '')] + [str(x) for x in shot.get('must_show') or []])
-    words = [w for w in re.findall(r'[a-z0-9][a-z0-9-]+', text.lower()) if len(w) >= 4 and w not in STOP]
+    """Words to look for when --terms is not given: those of what the shot must show, then those of its subject.
+    A plan writes the must-show as one sentence under `identity`, with the forms it may take in `must_show_any`."""
+    subj, idn = shot.get('subject') or {}, shot.get('identity') or {}
+    parts = []
+    for value in (shot.get('must_show'), idn.get('must_show'), idn.get('must_show_any'), subj.get('entity')):
+        parts += [str(x) for x in (value if isinstance(value, (list, tuple)) else [value]) if x]
+    words = [w for w in re.findall(r'[a-z0-9][a-z0-9-]+', ' '.join(parts).lower()) if len(w) >= 4 and w not in STOP]
     return list(dict.fromkeys(words))[:10]
 
 

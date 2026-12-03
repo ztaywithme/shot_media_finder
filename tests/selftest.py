@@ -279,6 +279,41 @@ def test_scoring():
     assert scoring.codes('a, B;none,,a') == ['A', 'B']
 
 
+def test_brief_says_how_strict_the_plan_is():
+    """The brief carries the plan's word on the period (`era_level`) and the forms a must-show may take
+    (`must_show_any`). A real shot lost its closest video to WRONG_ERA although its plan called the period preferred;
+    the three forms its plan accepted never reached the judge."""
+    import shot as SH
+    import video_subs as VS
+
+    def contract(made, shows):
+        return {'capture_date': {'level': made, 'range': '1975-1985', 'why': 'x'},
+                'visible_period_compatibility': {'level': shows, 'range': '1975-1985', 'why': 'y'},
+                'attribution': {'claims': [], 'why': 'z'}}
+
+    shot = dict(SHOT, evidence_contract=contract('preferred', 'preferred'),
+                identity={'must_not': ['DAT shown as the deck'], 'must_show': 'The pause key being released',
+                          'must_show_any': ['Finger letting the pause key up', 'Pause lamp going out']})
+    b = SH.brief({'shot': shot})
+    assert b['era'] == '1978-1988' and b['era_level'] == 'preferred', b
+    assert b['must_show'] == 'The pause key being released', b
+    assert b['must_show_any'] == ['Finger letting the pause key up', 'Pause lamp going out'], b
+    assert b['evidence_contract']['capture_date'] == {'level': 'preferred', 'range': '1975-1985'}, b['evidence_contract']
+    # the stricter of the two parts decides: when the picture was made, which period it may show
+    for made, shows, want in (('context', 'required', 'required'), ('required', 'context', 'required'),
+                              ('context', 'preferred', 'preferred'), ('context', 'context', 'context')):
+        assert SH.era_level(dict(SHOT, evidence_contract=contract(made, shows))) == want, (made, shows)
+    plain = SH.brief({'shot': SHOT})                    # a shot without a plan's contract: neither key
+    assert SH.era_level(SHOT) is None and 'era_level' not in plain and 'must_show_any' not in plain, plain
+
+    # the words video_subs.py looks for by itself: those of the must-show first (a sentence under `identity`, with
+    # its forms), then those of the subject
+    assert VS.default_terms(shot) == ['pause', 'released', 'finger', 'letting', 'lamp', 'going', 'component', 'stereo',
+                                      'cassette', 'deck'], VS.default_terms(shot)
+    assert VS.default_terms(dict(SHOT, must_show=['orange roof'], identity={}))[:3] == ['orange', 'roof', 'component']
+    assert VS.default_terms(SHOT) == ['component', 'stereo', 'cassette', 'deck'], VS.default_terms(SHOT)
+
+
 def test_takes():
     assert ff.takes(100, 140, [120.0, 99.0, 150.0]) == [[100, 120.0, 20.0], [120.0, 140, 20.0]]
     assert ff.takes(0, 10, []) == [[0, 10, 10]]
@@ -743,6 +778,7 @@ def test_several_media_per_shot():
 def test_finish_asks_for_unfinished_work():
     """A shot with nothing found, work left and time left is not closed on a bare `finish`: it names what to do.
     Candidates can be dismissed by their titles; then the shot is exhausted, not incomplete."""
+    from smflib import shotstate as SS
     close_active()
     sid = 't009_s01'
     cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid)))
@@ -771,6 +807,32 @@ def test_finish_asks_for_unfinished_work():
     assert rc == 0 and r['status'] == 'not_found' and r['reason'] == 'exhausted' and r['lanes']['video'] == 'none', r
     assert [x['reason'] for x in r['rejected']] == ['judge:OFF_INTENT', 'judge:OFF_INTENT (by title)', 'judge:OFF_INTENT (by title)']
     assert all(x['engine'] == 'bing videos' for x in r['rejected']) and r['unread_total'] == 0, r['rejected']
+
+    # The number of videos read does not close the lane. Nine read, three unread and time left: finish asks for them.
+    # (Six read used to end the shot as `exhausted`; a real shot stopped that way with 49 unread and 164 s left.)
+    sid = 't009_s03'
+    cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid)))
+    st = state_of(sid)
+    st['lanes_allowed'] = ['video']
+    st['lanes']['video'].update(started=True, rounds_done=2, rounds_total=2)
+    st['cands'] = {f'v{n:02d}': {'cand_id': f'v{n:02d}', 'lane': 'video', 'key': f'yt:BBBBBBBBB{n:02d}', 'round': 2,
+                                 'engine': 'youtube', 'title': f'deck demo {n}',
+                                 'url': f'https://www.youtube.com/watch?v=BBBBBBBBB{n:02d}',
+                                 **({'state': 'rejected', 'reject_reason': 'judge:OFF_INTENT'} if n <= 9 else {'state': 'new'})}
+                   for n in range(1, 13)}
+    put_state(sid, st)
+    assert SS.load(sid, tick=False).read_max() == 6
+    rc, j = cli('shot.py', 'finish')
+    assert rc == 1 and j['error'] == 'work_left' and '3 video candidates were never read' in j['todo'][0], j
+    assert 'video_meta.py --cand v10' in j['todo'][0] and '--keep' in j['todo'][0], j['todo']
+    rc, j = cli('shot.py', 'shortlist', '--lane', 'video', '--keep', 'v11', '--reject-rest', 'OFF_INTENT')
+    assert rc == 0 and j['order'] == ['v11'] and j['rejected_by_title'] == 2, j
+    rc, j = cli('shot.py', 'finish')                     # the one that was kept is still to be read
+    assert rc == 1 and '1 video candidates were never read' in j['todo'][0] and '--cand v11' in j['todo'][0], j['todo']
+    rc, j = cli('shot.py', 'shortlist', '--lane', 'video', '--reject-rest', 'OFF_INTENT')
+    assert rc == 0 and j['rejected_by_title'] == 1, j
+    rc, j = cli('shot.py', 'finish')
+    assert rc == 0 and j['result']['reason'] == 'exhausted' and j['result']['unread_total'] == 0, j['result']
 
     sid = 't009_s02'                                     # --force closes it as it is
     cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid)))
@@ -1258,10 +1320,13 @@ def test_video_lane_end_to_end():
         assert rc == 0 and j['new_candidates'] == 2 and j['dropped'] == {'duplicate': 2, 'too_short': 2}, j   # two queries, same answer
         good, bad = j['candidates'][0]['id'], j['candidates'][1]['id']
         assert j['candidates'][0]['title'].startswith('1983 hi-fi'), 'the title that shares words with the shot is read first'
+        # the number of videos is when to search again, not a limit of the shot
+        assert 'when 6 videos were read and nothing is ready, search the next round' in j['next'], j['next']
 
         rc, j = cli('video_meta.py', env=env)                       # no --cand: the first of the reading order
         v = j['videos'][0]
         assert rc == 0 and v['id'] == good and v['rejected'] is None and v['max_height'] == 1080, j
+        assert j['search_again_after'] == 6 and 'something being done' in j['next'], j
         assert v['coarse'] == {'mode': 'storyboard', 'step_s': 5.0} and v['subtitles'] == 'manual' and v['upload_date'] == '2019-03-04'
 
         rc, j = cli('video_subs.py', '--cand', good, '--terms', 'cassette deck,turntable', env=env)

@@ -121,6 +121,15 @@ def wanted_media(args, cfg):
     return max(1, min(int(rc.get('max_media') or 6), n))
 
 
+def era_level(s):
+    """How strict the plan is about the period, from the shot's evidence contract: `required` when the date the
+    picture was made or the period it may show is required, else `preferred` or `context`. None without a contract."""
+    ev = s.get('evidence_contract') or {}
+    levels = {str(v.get('level') or '').lower() for k, v in ev.items()
+              if k in ('capture_date', 'visible_period_compatibility') and isinstance(v, dict)}
+    return next((x for x in ('required', 'preferred', 'context') if x in levels), None)
+
+
 def brief(d):
     """What the judge must keep in mind for this shot, without the plan's bookkeeping fields."""
     s, ctx = d['shot'], d.get('unit_context') or {}
@@ -129,11 +138,15 @@ def brief(d):
           if isinstance(v, dict) and (v.get('level') or v.get('range'))}
     b = {'narration': s.get('narration'), 'line_meaning': s.get('line_meaning'), 'shot_idea': s.get('shot_idea'),
          'subject': subj.get('entity'), 'entity_type': subj.get('entity_type'), 'exact_required': subj.get('exact_required'),
-         'era': subj.get('era') or idn.get('era'), 'truth_class': s.get('truth_class') or 'representative',
+         'era': subj.get('era') or idn.get('era'),
+         # the plan's word on the period: only `required` makes another period a hard violation (WRONG_ERA)
+         'era_level': era_level(s), 'truth_class': s.get('truth_class') or 'representative',
          'narrative_function': s.get('narrative_function'), 'dur_s': s.get('dur') or s.get('target_s'),
          'framing': s.get('framing'), 'motion_intent': s.get('motion_intent'),
          'hard_constraints': s.get('hard_constraints'), 'must_not': idn.get('must_not'),
-         'must_show': s.get('must_show') or idn.get('must_show'), 'forbidden_literals': s.get('forbidden_literals'),
+         # must_show_any: the forms the must-show may take; one of them is enough
+         'must_show': s.get('must_show') or idn.get('must_show'), 'must_show_any': idn.get('must_show_any'),
+         'forbidden_literals': s.get('forbidden_literals'),
          'unit_must_avoid': ctx.get('must_avoid'), 'unit_must_preserve': ctx.get('must_preserve'),
          'soft_prefs': s.get('soft_prefs'), 'search_hints': s.get('search_hints'), 'evidence_contract': ev or None,
          # a document shot wants a page with printed words on it; doc_quote is what the plan expects to read there
@@ -455,11 +468,9 @@ def lane_state(s, lane):
         return 'time_limit'
     pending = s.cands(lane, VIDEO_PENDING if lane == SS.VIDEO else IMAGE_PENDING)
     if L['rounds_total'] and L['rounds_done'] >= L['rounds_total'] and not pending:
-        if lane == SS.VIDEO:
-            read = [c for c in s.cands(lane) if c.get('state') != 'new']
-            if s.cands(lane, 'new') and len(read) < s.read_max():
-                return 'incomplete'
-        return 'none'
+        # unread video candidates are work left, however many videos were read: the clock ends a shot, a count of
+        # videos does not. (Six read used to close the lane: a shot ended `exhausted` with 49 unread and 164 s left.)
+        return 'incomplete' if lane == SS.VIDEO and s.cands(lane, 'new') else 'none'
     return 'incomplete'
 
 
@@ -483,8 +494,10 @@ def work_left(s, outcomes):
                 todo.append(f"video {', '.join(half[:4])}: read on (video_coarse.py, video_fine.py), or reject with "
                             f'shot.py judge --cand {half[0]} --stage coarse --reject CODE')
             elif new:
-                todo.append(f'{len(new)} video candidates were never read: video_meta.py --cand {new[0]}, or dismiss '
-                            'all of them by their titles with shot.py shortlist --lane video --reject-rest OFF_INTENT')
+                todo.append(f'{len(new)} video candidates were never read: read the ones whose titles could serve '
+                            f'(video_meta.py --cand {new[0]}) and dismiss the others by their titles with shot.py '
+                            'shortlist --lane video --keep vNN,vNN --reject-rest OFF_INTENT (without --keep it '
+                            'dismisses all of them)')
             else:
                 todo.append(f'video search {rounds} was not run: search.py --lane video --queries "…"')
         else:

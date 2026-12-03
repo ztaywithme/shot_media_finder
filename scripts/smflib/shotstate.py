@@ -263,7 +263,8 @@ class Shot:
         return {'media_ready': len(self.ready()), 'media_wanted': self.want(), 'stop_lane': self.enough()}
 
     def read_max(self):
-        """Videos to read in depth per shot: two more for every media wanted beyond the first."""
+        """Videos to read before the next search round is asked for: two more for every media wanted beyond the
+        first. It does not end a shot: after the last round the unread candidates are read while the clock allows."""
         return int(self.cfg['video']['deep_read_max']) + 2 * (self.want() - 1)
 
     # ---------------------------------------------------------------- output

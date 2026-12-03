@@ -343,7 +343,10 @@ def main():
             out['candidates'] = [{'id': cid, 'title': c['title'][:90], 'author': c.get('author'), 'length_s': c.get('length_s'),
                                   'host': c['host'], 'engines': c['engines']}
                                  for cid, c in ((i, s.d['cands'][i]) for i in ids[:16])]
-            out['next'] = (f'video_meta.py --cand {" ".join(ids[:2])}  (read at most {top} videos per shot)' if ids
+            # the number is when to search again, not when to stop: after the last round the clock ends the reading
+            advice = (f'the most promising first; when {top} videos were read and nothing is ready, search the next round'
+                      if rnd < len(groups) else 'the last round: read on while the clock allows, the most promising first')
+            out['next'] = (f'video_meta.py --cand {" ".join(ids[:2])}  ({advice})' if ids
                            else 'search.py --lane video (next round, with --queries) or go to the image lane')
         else:
             out['next'] = 'image_thumbs.py' if ids else 'search.py --lane image (next round, with --queries) or shot.py finish'

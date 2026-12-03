@@ -91,7 +91,7 @@ Mục `answer`:
 ```
 
 - `media` luôn là danh sách, cái tốt nhất đứng đầu, video trước ảnh, nhiều nhất `wanted` phần tử. Mỗi phần tử có `source_url` (địa chỉ gốc) và `file` (file trên máy Muse); video có thêm `in_s` và `out_s`.
-- `complete` là `true` khi đủ số lượng. `stopped_by` cho biết vì sao dừng: `enough` (đủ), `time_limit` (hết giờ), `exhausted` (đã tìm hết các lượt), `blocked` hoặc `incomplete`.
+- `complete` là `true` khi đủ số lượng. `stopped_by` cho biết vì sao dừng: `enough` (đủ), `time_limit` (hết giờ), `exhausted` (đã tìm hết các lượt và không còn ứng viên video nào chưa đọc hay chưa bị loại theo tiêu đề), `blocked` hoặc `incomplete`.
 - Không tìm được gì: `found` là `false`, `count` là 0, `media` là `[]`, có thêm `reason`.
 - `youtube` có mặt khi shot có hỏi YouTube, để thấy tài khoản được dùng nhiều hay ít:
 
@@ -409,7 +409,31 @@ Ba điều đã được sửa từ shot này:
 - **Lượt 2 hỏi cả YouTube:** `video.rounds` trong `config/engines.yml` nay để lượt 2 hỏi `youtube` và `duckduckgo videos` bên cạnh Vimeo, Wikimedia và archive.org, để các câu truy vấn viết lại tới được YouTube. Hệ quả: khi engine `youtube` im lặng, dự phòng SerpApi có thể được dùng ở cả hai lượt, tức tối đa 4 lượt tìm trả phí cho một shot thay vì 2.
 - **Bỏ Dailymotion:** engine `dailymotion` chuyển sang danh sách tắt và `dailymotion.com` ra khỏi `video.allowed_hosts`. Muốn dùng lại thì yt-dlp cần `curl_cffi` để giả lập trình duyệt; chưa thử trên Muse.
 
-Hai thay đổi về tìm kiếm chưa được kiểm chứng trên Muse ở thời điểm viết.
+Hai thay đổi về tìm kiếm đã chạy trên Muse ở commit `6fd925c`: shot 65 tìm lại ra một clip, từ một ứng viên của lượt 2.
+
+## Sáu lần chạy shot thật sau đó, và shot 25
+
+Cùng plan, mỗi shot 1 media, chỉ lane video, 03/12/2026.
+
+| Shot | Commit | Kết quả |
+|---|---|---|
+| 65 (`b003_u05_s02`) | `6fd925c` | clip, điểm 0,76, từ lượt 2 |
+| 88 (`b004_u04_s03`) | `6fd925c` | clip, điểm 0,598, từ lượt 1 |
+| 82 (`b004_u03_s02`) | `6fd925c` | clip, điểm 0,706, từ lượt 2 |
+| 43 (`b002_u04_s06`) | `6fd925c` | clip, điểm 0,798, dùng làm bằng chứng |
+| 65, tìm lại | `e24754b` | đúng clip cũ: cùng video, cùng đoạn, cùng điểm |
+| 25 (`b001_u06_s05`) | `e24754b` | `not_found` |
+
+**YouTube không cần đăng nhập trong shot thật.** Mục `youtube` của hai lần chạy ở `e24754b` ghi 14 lần hỏi (10 và 4), tất cả `without_login`, không bot check, không lần nào dùng cookie. Đường lùi sang cookie vì thế vẫn chưa chạy thật lần nào.
+
+**Shot 25** đòi một hành động ngắn: ngón tay nhả phím pause trên đầu cassette, kim VU nhảy lên, quay cận. Kết quả `not_found` cho thấy bốn điều, cả bốn đã sửa:
+
+- **Shot dừng khi còn 49 ứng viên chưa đọc và 164 trên 420 giây**, ghi `exhausted`. Lane video trước đây tự coi là xong sau khi đọc `video.deep_read_max` video (6 với một media), dù còn ứng viên và còn giờ. Nay số đó chỉ là lúc nên tìm lượt kế tiếp; sau lượt cuối, còn ứng viên chưa đọc và còn giờ thì `shot.py finish` trả `work_left`. Muse đọc tiếp những video có tiêu đề hợp và loại phần còn lại theo tiêu đề (`shortlist --keep … --reject-rest`). Cái giá: một shot không tìm được gì sẽ chạy gần hết giờ của nó và hỏi YouTube nhiều lần hơn.
+- **Video sát yêu cầu nhất bị loại bằng `WRONG_ERA`** (cận cảnh ngón tay trên hàng phím của một đầu cassette đời mới), trong khi plan ghi thời kỳ của shot này là `preferred` và ràng buộc cứng duy nhất là "phím của đầu cassette analog". SKILL.md trước đây định nghĩa `representative` là "đúng loại và đúng thời kỳ" và không nhắc tới mức plan ghi. Nay brief có `era_level` (`required`, `preferred` hoặc `context`, lấy mức chặt hơn trong hai phần của `evidence_contract`), và `WRONG_ERA` chỉ là lỗi cứng khi mức đó là `required` hoặc khi một ràng buộc cứng nêu thời kỳ. Trong plan này, 62 shot ghi `required`, 105 shot ghi `preferred`.
+- **Bước phụ đề (`video_subs.py`) không được dùng lần nào** trong các shot trên, vì SKILL.md chỉ gợi ý nó khi chủ thể là thứ người ta nói thành tiếng. Với một hành động ngắn, storyboard cách nhau vài giây nên không thấy được, còn người làm video thường nói ra đúng lúc làm. Thử trên máy Windows với YouTube thật, không đăng nhập: phụ đề của bốn trong năm video hướng dẫn nêu đúng chỗ (một video có câu nhắc việc nhả pause ở giây 1344, ngón tay bấm phím ở giây 1347); lần tải phụ đề thứ năm bị HTTP 429. Nay SKILL.md bảo luôn chạy bước này cho shot đòi một việc đang được làm, và đặt cửa sổ xem kỹ quanh chỗ phụ đề trúng.
+- **Brief thiếu `must_show_any`**: plan ghi ba dạng hình được chấp nhận cho shot này, skill chỉ đưa cho Muse một câu `must_show`. 31 shot của plan có mục này. Nay brief có cả hai, và từ mặc định của `video_subs.py` lấy từ chúng.
+
+Chưa kiểm chứng trên Muse: cả bốn thay đổi trên. Riêng phụ đề, lần duy nhất được ghi nhận trên Muse (01/12/2026, trước khi sửa phần YouTube) YouTube trả 429; nếu vẫn vậy thì bước này báo `unavailable` và shot đi tiếp như cũ. Cũng chưa biết shot 25 có clip nào đạt hay không: hai video đã được xem khung hình trên máy Windows đều có đồng hồ dạng vạch chứ không phải kim.
 
 ## Chạy bài thử
 
@@ -423,7 +447,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 48 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 49 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.
@@ -499,7 +523,7 @@ Mặt trái đã thấy: tập nào có "Be it enacted" ở ít trang cũng đư
 Câu trích không có nguyên văn trong tài liệu (ví dụ điều khoản được diễn đạt lại) thì phải dựa vào truy vấn Muse tự viết. Ảnh quét từ vi phim của các tập điều trần giữ được ít chi tiết hơn kích thước tệp: trang S. 1739 đo được 611 điểm ảnh ở cạnh ngắn, trang S. 1758 được 879, trong khi tệp rộng hơn 2600; skill ghi nhận bằng mã mềm `SOFT_UPSCALED`, không loại. Sách còn bản quyền chỉ cho mượn trên archive.org bị bỏ qua, vì trang của chúng không tải được.
 
 Giới hạn đã biết:
-- Phụ đề YouTube không lấy được từ máy Muse (YouTube trả 429). Bước phụ đề là tùy chọn nên shot vẫn chạy.
+- Phụ đề YouTube không lấy được từ máy Muse (YouTube trả 429). Ghi nhận ngày 01/12/2026, trước khi sửa phần YouTube; chưa thử lại từ đó. Bước phụ đề báo `unavailable` khi không tải được, nên shot vẫn chạy.
 - Chạy nhiều shot liên tiếp trên một máy làm các engine bị giới hạn tần suất và SearXNG tạm ngưng chúng: đến shot thứ năm, 7 trong 13 engine ảnh không trả lời. Các truy vấn của một lượt nay được gửi lần lượt, cách nhau một giây, thay vì cùng lúc.
 
 Chưa chạy:

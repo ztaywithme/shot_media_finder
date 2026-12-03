@@ -123,15 +123,17 @@ def main():
         unread = [o['id'] for o in out if o.get('skipped')]
         st.note = f'{len(out) - len(unread)} read' + (f', {len(unread)} left unread' if unread else '')
         ok_ids = [o['id'] for o in out if not o.get('error') and not o.get('rejected') and not o.get('skipped')]
-        nxt = (f'video_subs.py --cand {ok_ids[0]} --terms "…" (when the subject is something people say aloud), '
-               f'then video_coarse.py --cand {ok_ids[0]}') if ok_ids else (
+        nxt = (f'video_subs.py --cand {ok_ids[0]} --terms "…" (when someone in the video would say the subject or the '
+               f'action aloud: always for a shot that must show something being done), then video_coarse.py --cand '
+               f'{ok_ids[0]}') if ok_ids else (
             'YouTube cannot be used from this machine right now (see detail): read non-YouTube candidates, or go to '
             'the image lane' if blocked_now
             else 'video_meta.py (next video) or search.py --lane video')
         if unread:
             nxt += f". Still unread: video_meta.py --cand {' '.join(unread)}"
         s.emit({'ok': True, 'videos': out, 'videos_read_so_far': read + len(ids) - len(unread), 'unread': unread or None,
-                'deep_read_max': s.read_max(), 'youtube_blocked': blocked_now or None, 'next': nxt})
+                # when this many were read and nothing is ready, the next search round is due; it is not a limit
+                'search_again_after': s.read_max(), 'youtube_blocked': blocked_now or None, 'next': nxt})
 
 
 if __name__ == '__main__':

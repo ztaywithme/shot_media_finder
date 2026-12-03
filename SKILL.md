@@ -40,14 +40,16 @@ Find one real video clip for a shot of a visual plan. If no clip passes, find on
    - `compilation`: a recent explainer, documentary or nostalgia video narrated over pictures taken from elsewhere.
    - `other`: anything else.
    Note whether the description or title says imagery is AI-generated.
-3. If the subject is something people would say aloud, `video_subs.py --cand vNN --terms "name,action,other wording"`. Hits give spans to look at.
+3. When someone in the video would say the subject or the action aloud, `video_subs.py --cand vNN --terms "name,action,other wording"`. Hits give spans to look at.
+   Always do this for a shot that must show something being done (a key pressed or let up, a tape loaded, a needle lowered): a presenter names the step while doing it, and the sheets of step 4 are seconds apart, so a short action falls between their cells. A term matches whole words only: name the forms it is spoken in (`"pause,paused,release,released,let go"`). Put your windows of step 5 around the hits even when the coarse sheet shows nothing there; `video_fine.py` then shows that stretch second by second. `subtitles: none` or `unavailable` is not an error: go on with step 4.
 4. `video_coarse.py --cand vNN` (add `--spans a-b,c-d` for a long video, using chapters or subtitle spans). Read every sheet. Each cell is labelled with source seconds.
 5. Name up to 3 windows that could serve the shot: `shot.py judge --cand vNN --stage coarse --windows 120-140,300-318`. If nothing fits: `--reject WRONG_SUBJECT` (or another code).
 6. `video_fine.py --cand vNN`. You get one frame per second. A red cell marked CUT starts a new take. `takes` lists continuous takes and their length.
 7. Choose `--in` and `--out` inside one take, at least as long as `shot_needs_s` when the footage allows, then judge:
    `shot.py judge --cand vNN --stage final --in 124 --out 131.5 --nf 0.8 --fi 0.8 --eq 0.7 --tf 0.8 --usable-as representative --source-kind original --ai-imagery no --obs "what is seen"`
 8. If the verdict is accepted, `video_clip.py --cand vNN`. When it answers `stop_lane: true`, go to finish. Otherwise read the next candidate while time is left; with several media wanted, one video gives one clip, so the next media comes from another video.
-9. Read at most `deep_read_max` videos per shot. When round 1 gives nothing usable, run `search.py --lane video --queries "…" "…"` once more with your own rewritten queries. Round 2 asks YouTube again with those queries, and Vimeo, Wikimedia Commons and archive.org besides: write them from what round 1 showed (name a maker or a model, the action on screen, "demo", "close up"), not as a repeat of round 1. For archive.org use short keyword queries of 2 to 4 words.
+9. Read the most promising candidates first. `video_meta.py` answers `videos_read_so_far` and `search_again_after`: when that many videos were read and nothing is ready, run `search.py --lane video --queries "…" "…"` once more with your own rewritten queries. Round 2 asks YouTube again with those queries, and Vimeo, Wikimedia Commons and archive.org besides: write them from what round 1 showed (name a maker or a model, the action on screen, "demo", "close up"), not as a repeat of round 1. For archive.org use short keyword queries of 2 to 4 words.
+   After the last round, read on while the clock allows: the clock ends a shot, the number of videos read does not. Keep the unread candidates whose titles could serve and dismiss the others as in step 1 (`shot.py shortlist --lane video --keep v41,v44 --reject-rest OFF_INTENT`). While unread candidates and time are left, `shot.py finish` answers `work_left`.
 
 Prefer B-roll, product and mechanism footage over talking heads. Avoid takes with burned-in captions or a presenter's face filling the frame.
 
@@ -89,11 +91,20 @@ Give four scores from 0 to 1:
 `--usable-as` is the strongest honest use:
 
 - `evidence`: the exact thing, event or document the line names, with provenance you can point to (title, description, visible text).
-- `representative`: the right kind and era, not claimed to be the exact item.
+- `representative`: the right kind, not claimed to be the exact item; of the right era when the brief's `era_level` is `required` (see below).
 - `illustrative`: supports the idea without a factual claim.
 - `none`: not usable.
 
 Hard codes (`--hard A,B`), each one rejects: `WRONG_SUBJECT`, `WRONG_MODEL`, `WRONG_ERA`, `WRONG_EVENT`, `MISLEADING_REPRESENTATION`, `FABRICATED_TEXT`, `SPOILS_REVEAL`, `UNSAFE_CONTENT`, `LICENSE_BLOCKED`. Breaking one of the brief's `hard_constraints`, `must_not` or `unit_must_avoid` is the matching hard code. When `exact_required` is true, a lookalike is `WRONG_MODEL` or `WRONG_SUBJECT`.
+
+`WRONG_ERA` follows the brief's `era_level`, the plan's own word on how strict the period in `era` is (`evidence_contract` holds its two parts: when the picture was made, and which period it may show):
+
+- `required`: footage made in, or showing, another period is `WRONG_ERA`.
+- `preferred` or `context`: the period is a wish, not a condition. Never give `WRONG_ERA` and never reject for the period: a present-day video of the right kind of thing can serve. Say the era cue in `--obs` and let it weigh on `--eq` as a missed `soft_prefs` entry would.
+- A `hard_constraints`, `must_not` or `unit_must_avoid` entry that names a period or forbids later devices stays hard, whatever `era_level` says.
+- No `era_level` in the brief (a shot that comes without a plan's evidence contract): `era` counts as required for evidence and representative shots.
+
+`must_show` is what the take has to show for the shot to make its point. `must_show_any` lists the forms it may take: one of them is enough.
 
 Soft codes (`--soft A,B`), each one lowers the score: `WATERMARK`, `BURNED_IN_TEXT`, `LOW_RESOLUTION`, `LITERAL_KEYWORD` (the picture is only the noun that is spoken, while the line means something else), `OFF_INTENT`, `WEAK_COMPOSITION`, `INSUFFICIENT_PROVENANCE`.
 
@@ -128,7 +139,7 @@ In `--obs` write what is actually visible: subjects, readable text, brands and m
 - `wanted`, `count` and `stopped_by` say how many media the shot should return, how many it has, and why it stopped: `enough`, or what kept it short (`time_limit`, `exhausted`, `blocked`, `incomplete`).
 - `youtube`, when the shot asked YouTube: `calls` (the metadata of a video, a section, a clip: each one call), how many of them were answered `without_login`, `with_login` (an account cookie was needed), `through_proxy` or were `not_answered`, and `bot_checks`, how often the bot check refused a step. The scripts count this; copy it as it is.
 - `answer`, printed next to `result`, is its short form: `{"shot_no", "shot_id", "found", "status", "wanted", "count", "complete", "stopped_by", "youtube", "media": […]}`. `media` is a list, best first, videos before pictures, at most `wanted` entries; it is empty and `reason` is added when nothing was found. `shot_no` is there when the shot was opened from a plan. A shot that was finished before answers the same `answer` again from `shot.py begin`, without a new search; when it is asked for more media than it was finished for, `begin` opens it again by itself (`reopened`): what it found is kept and it has the time of a shot that wants that many, so go on where it stopped.
-- `reason` when nothing was found: `exhausted` (every round searched, every shortlisted candidate judged), `time_limit`, `blocked` (YouTube could not be used from this machine: its IP was refused, or no certificate list on the machine trusts what the network presents for YouTube, shown as `tls_untrusted`; the shot may succeed from another machine or later) or `incomplete` (you finished early).
+- `reason` when nothing was found: `exhausted` (every round searched, every video candidate read or dismissed, every shortlisted picture judged), `time_limit`, `blocked` (YouTube could not be used from this machine: its IP was refused, or no certificate list on the machine trusts what the network presents for YouTube, shown as `tls_untrusted`; the shot may succeed from another machine or later) or `incomplete` (you finished early).
 - `media.file` is the clip or picture in `~/workspace/shotfinder-out/<shot_id>/`. `alternates` lists the other candidates that passed; those within the wanted number have their file there too (`clip_2.mp4`, `image_3.jpg`). `lanes` gives each lane's own outcome.
 - `media.fallback` is set when the clip is smaller than the source could give: the download at full height failed and a lower height, or a cut from the fine section, was used. `media.fallback_reason` says what failed. Report both.
 - `unread` holds the first 10 candidates nobody judged; `unread_total` is how many there were.
