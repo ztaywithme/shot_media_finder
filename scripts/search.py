@@ -25,6 +25,7 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from smflib import common as C          # noqa: E402
 from smflib import iatext               # noqa: E402
+from smflib import pexels               # noqa: E402
 from smflib import searx                # noqa: E402
 from smflib import serpapi              # noqa: E402
 from smflib import shotstate as SS      # noqa: E402
@@ -303,6 +304,13 @@ def main():
             found, google_backup = serpapi.backup(queries, cfg, lambda: st.left(3), why, kind='google')
             per_query += [rows for rows in (take(r, q) for q, r in found) if rows]
 
+        # Stock footage: when the plan allows `stock_video` for this shot, the round's queries also go to Pexels'
+        # video search (video.stock.pexels, keys in <state>/pexels_key.txt). Its clips are candidates like any other.
+        stock_found, stock_info = [], None
+        if lane == SS.VIDEO and pexels.wanted(shot, cfg, rnd):
+            stock_found, stock_info = pexels.find(queries, cfg, lambda: st.left(3))
+            per_query += [rows for rows in (take(r, q) for q, r in stock_found) if rows]
+
         if g['engines'] and not per_query and errors:
             st.note = 'searxng unreachable'
             s.emit({'ok': False, 'error': 'searxng_down', 'detail': C.scrub('; '.join(errors))[:300],
@@ -311,9 +319,11 @@ def main():
         seen = set(s.d.get('seen_keys') or [])
         limits = ({'max_duration_s': cfg['video']['max_duration_s']} if lane == SS.VIDEO
                   else {'min_short': cfg['image']['min_short']})
+        # Pexels' pages are allowed only in a round that asked Pexels itself: its clips are files, not player pages
+        hosts = list(cfg['video']['allowed_hosts']) + ([pexels.HOST] if stock_found else [])
         kept, count, dropped = searx.process(
             interleave(per_query), lane, int(lc['per_engine']), cfg['blocklist'], s.d.get('exclude_media'), seen,
-            allowed_hosts=cfg['video']['allowed_hosts'] if lane == SS.VIDEO else None,
+            allowed_hosts=hosts if lane == SS.VIDEO else None,
             shot_dur=(shot.get('dur') or shot.get('target_s')) if lane == SS.VIDEO else None, limits=limits)
         if lane == SS.VIDEO:
             # a video that already serves as many shots of the plan as one source may is not offered again
@@ -324,6 +334,17 @@ def main():
                 for c in offered:                    # kept_per_engine counts what is left
                     if c not in kept and count.get(c.get('engine')):
                         count[c['engine']] -= 1
+            # the files of the stock clips, for the steps that read them; a Pexels page another engine linked to has
+            # none and is not offered
+            known = pexels.remember(kept, stock_found)
+            stray = [c for c in kept if c.get('host') == pexels.HOST and c['key'] not in known]
+            if stray:
+                dropped['stock_page_without_files'] = len(stray)
+                for c in stray:
+                    seen.discard(c['key'])
+                    if count.get(c.get('engine')):
+                        count[c['engine']] -= 1
+                kept = [c for c in kept if c not in stray]
             kept = searx.rank_videos(kept, searx.tokens((shot.get('subject') or {}).get('entity'), shot.get('shot_idea'),
                                                         *queries))
         ids = [s.new_cand(lane, round=rnd, **c) for c in kept]
@@ -345,6 +366,12 @@ def main():
             L.setdefault('google_backup', []).append({'round': rnd, **{k: google_backup[k] for k in
                                                                       ('used', 'why', 'reason', 'searches', 'kept')
                                                                       if k in google_backup}})
+        if stock_info:
+            if stock_info.get('used'):
+                stock_info['kept'] = count.get(pexels.ENGINE, 0)
+            L.setdefault('stock', []).append({'round': rnd, **{k: stock_info[k] for k in
+                                                              ('source', 'used', 'reason', 'searches', 'kept')
+                                                              if k in stock_info}})
 
         if off_query:
             dropped['off_query_engine'] = sum(off_query.values())
@@ -352,7 +379,8 @@ def main():
         out = {'ok': True, 'lane': lane, 'round': rnd, 'rounds_total': len(groups), 'group': g['name'],
                'engines': (g['engines'] + g['api'] + ([iatext.ENGINE] if text_queries else [])
                            + ([serpapi.ENGINE] if backup and backup.get('used') else [])
-                           + ([serpapi.ENGINE_GOOGLE] if google_backup and google_backup.get('used') else [])),
+                           + ([serpapi.ENGINE_GOOGLE] if google_backup and google_backup.get('used') else [])
+                           + ([pexels.ENGINE] if stock_info and stock_info.get('used') else [])),
                'queries': queries,
                'new_candidates': len(ids),
                'kept_per_engine': count, 'dropped': dropped, 'unresponsive_engines': unresponsive,
@@ -375,6 +403,10 @@ def main():
         if google_backup:
             # the same for `google videos`: Google's web results on YouTube through SerpApi, in the rounds it is set for
             out['google_backup'] = google_backup
+        if stock_info:
+            # a shot whose plan allows `stock_video`: what Pexels' video search gave this round (`used`, `searches`,
+            # `kept`), or why it gave nothing (`reason`: no_key, rate_limit, bad_key, unreachable, …)
+            out['stock'] = stock_info
         if lane == SS.VIDEO:
             top = s.read_max()
             out['candidates'] = [{'id': cid, 'title': c['title'][:90], 'author': c.get('author'), 'length_s': c.get('length_s'),

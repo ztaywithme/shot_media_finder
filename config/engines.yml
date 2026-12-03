@@ -146,6 +146,29 @@ video:
     params:
       gl: us
       hl: en
+  # Stock footage, for the shots whose plan allows one of `sources`. Each round's queries also go to Pexels' video
+  # search (its API; the keys are the lines of <state>/pexels_key.txt, one a line, the first accepted one is used;
+  # without a key nothing changes). Why: YouTube has little for a plain B-roll line. A shot wanting a car driving away
+  # down a quiet road at dusk read 13 YouTube videos and ended with nothing; Pexels has real footage of that kind.
+  # A clip is a candidate like any other, read and judged by the same steps. Its files come straight from Pexels'
+  # servers (smflib/stock.py); yt-dlp and YouTube are not involved.
+  # The free API allows 200 requests an hour and 20,000 a month for a key; a shot spends `queries` per round.
+  stock:
+    pexels:
+      enabled: true
+      url: "https://api.pexels.com"
+      sources: [stock_video]           # allowed_sources of the shot that turn it on
+      rounds: []                       # rounds it is asked in; [] = every round
+      queries: 2                       # searches per round at most (the round's first queries)
+      per_page: 24                     # results asked for per search
+      orientation: landscape           # upright clips are of no use in a 16:9 film
+      size: medium                     # at least Full HD ("small" = HD, "large" = 4K)
+      min_height: 720                  # a clip whose best file is below this is left out
+      max_duration_s: 180              # longer clips are left out: a clip's file is fetched whole
+      timeout_s: 12
+      cooldown_s: 3600                 # after a rate limit or refused keys it is not asked for this long
+      retry_s: 300                     # after a network or server error
+  direct_max_mb: 250                   # a stock clip's file over this is not fetched; a smaller rendition is taken
   # Results on other hosts are dropped: yt-dlp support and footage quality are unknown there.
   # dailymotion.com is not here: yt-dlp 2026.11.23 reads it only with browser impersonation ("The extractor is
   # attempting impersonation, but none of these impersonate targets are available"), which needs curl_cffi. On a

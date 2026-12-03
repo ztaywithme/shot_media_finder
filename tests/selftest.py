@@ -33,9 +33,11 @@ from smflib import ff, scoring, searx, storyboard as SB, vtt     # noqa: E402
 # SearXNG and SerpApi must never be reached from a test: point them at a closed port, and drop a key of this machine.
 # One media per shot unless a test asks for more: the shipped default (three) has a test of its own.
 os.environ.pop('SERPAPI_API_KEY', None)
+os.environ.pop('PEXELS_API_KEY', None)                # nor Pexels: no key of this machine, and a closed port
 # Nor is YouTube asked which player script is current (smflib/ytplayer.py): that address is a closed port too.
 (C.state_dir() / 'config.local.yml').write_text('searxng:\n  url: "http://127.0.0.1:9"\nresult:\n  min_media: 1\n'
                                                 'video:\n  youtube_backup:\n    url: "http://127.0.0.1:9"\n'
+                                                '  stock:\n    pexels:\n      url: "http://127.0.0.1:9"\n'
                                                 'ytdlp:\n  player:\n    base_url: "http://127.0.0.1:9"\n',
                                                 encoding='utf-8')
 
@@ -1073,8 +1075,11 @@ def test_finish_asks_for_unfinished_work():
     # straight after their metadata, and its result could not tell them from the one that was looked at.)
     rc, j = cli('shot.py', 'judge', '--cand', 'v08', '--stage', 'coarse', '--reject', 'OFF_INTENT')
     assert rc == 1 and j['error'] == 'obs_needed', 'a video that was looked at is rejected with a word on what was seen'
-    rc, j = cli('shot.py', 'judge', '--cand', 'v08', '--stage', 'coarse', '--reject', 'OFF_INTENT',
-                '--obs', 'a single-well deck on a bench; no second door anywhere')
+    said = ('a single-well deck on a bench; no second door anywhere. The camera stays wide on the whole rack for the '
+            'length of the video, and the only hand that enters the frame presses the power key of the amplifier above '
+            'the deck, never a key of the deck itself, so nothing here shows a cassette door at all')
+    assert len(said) > 250
+    rc, j = cli('shot.py', 'judge', '--cand', 'v08', '--stage', 'coarse', '--reject', 'OFF_INTENT', '--obs', said)
     assert rc == 0 and j['frames_seen'] is True and j['note'] is None, j
     rc, j = cli('shot.py', 'judge', '--cand', 'v09', '--stage', 'coarse', '--reject', 'OFF_INTENT')
     assert rc == 0 and j['frames_seen'] is False and 'by metadata' in j['note'], j
@@ -1098,7 +1103,7 @@ def test_finish_asks_for_unfinished_work():
         'judge:WRONG_SUBJECT (by title)', 'judge:OFF_INTENT (by title)'], r['rejected'][6:]
     assert (r['rejected_total'], r['rejected_by_metadata'], r['rejected_by_title']) == (12, 1, 4), r
     seen = {x['cand_id']: x.get('observation') for x in r['rejected']}       # what the judge said it saw travels along
-    assert seen['v08'] == 'a single-well deck on a bench; no second door anywhere' and seen['v09'] is None, seen
+    assert seen['v08'] == said and seen['v09'] is None, 'the whole sentence, not its first 200 characters'
 
     # Unread candidates whose titles name the shot's subject are not dismissed wholesale while there is time to look
     # at them. (Real shots closed with 91 and 150 s left after dismissing demos of the very machine they wanted.)
@@ -2011,6 +2016,234 @@ def test_google_backup_through_serpapi():
             assert serpapi.settings(cfg, 'google')['for_engine'] == 'google videos' and serpapi.settings(cfg)['for_engine'] == 'youtube'
         finally:
             os.environ.pop('SERPAPI_API_KEY', None)
+    finally:
+        srv.shutdown()
+
+
+def _pexels_clip(vid, slug, w, h, dur, heights, files_base='https://videos.pexels.com/video-files', user='Ana Film'):
+    """One video of a Pexels answer: its mp4 renditions by height, and an HLS entry that is no file."""
+    return {'id': vid, 'width': w, 'height': h, 'duration': dur,
+            'url': f'https://www.pexels.com/video/{slug}-{vid}/' if slug else f'https://www.pexels.com/video/{vid}/',
+            'image': f'https://images.pexels.com/videos/{vid}/pic.jpeg', 'tags': [],
+            'user': {'id': 7, 'name': user, 'url': 'https://www.pexels.com/@someone'},
+            'video_files': [{'id': vid * 10 + n, 'quality': 'hd' if x >= 720 else 'sd', 'file_type': 'video/mp4',
+                             'width': int(x * w / h), 'height': x, 'fps': 30.0, 'size': x * 10_000,
+                             'link': f'{files_base}/{vid}-{x}.mp4'} for n, x in enumerate(heights)]
+            + [{'id': vid * 10 + 9, 'quality': 'hls', 'file_type': 'application/x-mpegURL', 'width': None, 'height': None,
+                'link': f'{files_base}/{vid}.m3u8'}]}
+
+
+def test_pexels_rows_keys_and_renditions():
+    """A Pexels answer becomes candidates that carry their files; the keys of a machine; which rendition is fetched."""
+    from smflib import pexels, stock
+    from smflib import ytdlp as Y
+    data = {'videos': [_pexels_clip(11, 'car-on-road', 1920, 1080, 16, [1080, 720, 360, 240]),
+                       _pexels_clip(12, 'upright-clip', 1080, 1920, 12, [1920, 960]),
+                       _pexels_clip(13, 'a-long-film', 1920, 1080, 600, [1080, 360]),       # over max_duration_s
+                       _pexels_clip(14, 'small-clip', 960, 540, 10, [540, 360]),            # best file below min_height
+                       _pexels_clip(15, '', 3840, 2160, 9, [2160, 1440, 1080, 360])]}       # a page address without words
+    r = pexels.rows(data)
+    assert [x['title'] for x in r] == ['Car on road', 'Pexels video 15'], [x['title'] for x in r]
+    a, info = r[0], r[0]['_info']
+    assert a['engine'] == 'pexels' and a['author'] == 'Ana Film' and a['length'] == 16.0 and a['content'].startswith('1920x1080')
+    assert [f['height'] for f in info['direct_files']] == [1080, 720, 360, 240], 'the HLS entry is no file'
+    assert Y.max_height(info) == 1080 and Y.sub_tracks(info) == [] and info['uploader'] == 'Ana Film'
+    kept, count, _dropped = searx.process(r, 'video', 8, {}, None, set(), allowed_hosts=['youtube.com', pexels.HOST], shot_dur=5)
+    assert kept[0]['key'] == 'url:pexels.com/video/car-on-road-11' and kept[0]['host'] == 'pexels.com', kept[0]
+    assert kept[0]['length_s'] == 16.0 and count == {'pexels': 2}
+    assert searx.process(r, 'video', 8, {}, None, set(), allowed_hosts=['youtube.com'])[2] == {'host_not_allowed': 2}
+
+    # the rendition that is fetched: the largest not above the height asked for, else the smallest
+    files = info['direct_files']
+    assert [stock.pick(files, h)['height'] for h in (100, 240, 480, 1080, 2160)] == [240, 240, 360, 1080, 1080]
+    assert stock.pick(files, 1080, limit=8_000_000)['height'] == 720, 'a file over the limit is passed over'
+    stock.remember(kept[0]['key'], info)                 # where ytdlp.info() and the downloads look
+    assert [f['height'] for f in stock.files(kept[0]['key'])] == [240, 360, 720, 1080] and stock.files('yt:NOSUCHVIDEO') == []
+    assert C.read_json(Y.info_path(kept[0]['key']))['duration'] == 16.0
+
+    # the keys of a machine: one a line, comments and repeats left out
+    keep = os.environ.get('PEXELS_API_KEY')
+    try:
+        os.environ['PEXELS_API_KEY'] = '# my keys\n' + 'A' * 56 + '\n\n  ' + 'B' * 56 + '  \n' + 'A' * 56 + '\nshort\n'
+        assert pexels.keys() == ['A' * 56, 'B' * 56]
+        os.environ.pop('PEXELS_API_KEY')
+        assert pexels.keys() == [] and pexels.state_word(C.config()) == 'no key'
+        (C.state_dir() / 'pexels_key.txt').write_text('C' * 56 + '\n' + 'D' * 56 + '\n', encoding='utf-8')
+        assert pexels.keys() == ['C' * 56, 'D' * 56] and pexels.state_word(C.config()) == 'ready (2 keys)'
+    finally:
+        (C.state_dir() / 'pexels_key.txt').unlink(missing_ok=True)
+        if keep is not None:
+            os.environ['PEXELS_API_KEY'] = keep
+
+    # asked only for a shot whose plan allows stock footage, in the rounds named
+    stock_shot, other = {'allowed_sources': ['youtube_real', 'stock_video']}, {'allowed_sources': ['youtube_real']}
+    cfg = C.config()
+    assert pexels.wanted(stock_shot, cfg, 1) and pexels.wanted(stock_shot, cfg, 2) and not pexels.wanted(other, cfg, 1)
+    only2 = {'video': {'stock': {'pexels': {'rounds': [2]}}}}
+    assert not pexels.wanted(stock_shot, only2, 1) and pexels.wanted(stock_shot, only2, 2)
+    assert not pexels.wanted(stock_shot, {'video': {'stock': {'pexels': {'enabled': False}}}}, 1)
+
+
+def test_stock_footage_from_pexels():
+    """A shot whose plan allows `stock_video` gets Pexels' clips as candidates; they are read, cut and returned from
+    their files with no call to yt-dlp. A shot without `stock_video` does not ask Pexels; a refused key is passed
+    over, a rate limit is not. A server here stands in for SearXNG, for Pexels' search and for its file host.
+    (A real shot wanting a car driving away at dusk read 13 YouTube videos and found nothing.)"""
+    try:
+        import yaml
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    import http.server
+    import threading
+    import urllib.parse
+    close_active()
+    good, bad, limited = 'G' * 56, 'B' * 56, 'L' * 56
+    seen = {'api': [], 'files': []}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            u = urllib.parse.urlsplit(self.path)
+            base = f'http://127.0.0.1:{self.server.server_address[1]}'
+            code, ctype = 200, 'application/json'
+            if u.path == '/search':                                  # SearXNG
+                body = json.dumps({'results': [
+                    {'engine': 'youtube', 'url': 'https://www.youtube.com/watch?v=ROADMOVIE01', 'author': 'A Vlogger',
+                     'title': 'road trip vlog part 7', 'length': '12:00'},
+                    {'engine': 'bing videos', 'url': 'https://www.pexels.com/video/a-page-bing-found-777/',
+                     'title': 'car on a road at dusk - Pexels', 'length': '0:20'}], 'unresponsive_engines': []}).encode()
+            elif u.path == '/videos/search':                         # Pexels' search
+                key = self.headers.get('Authorization') or ''
+                seen['api'].append((key, urllib.parse.parse_qs(u.query)))
+                if key == limited:
+                    code, body = 429, json.dumps({'error': 'Rate limit exceeded'}).encode()
+                elif key != good:
+                    code, body = 401, json.dumps({'error': 'Unauthorized'}).encode()
+                else:
+                    body = json.dumps({'page': 1, 'per_page': 24, 'total_results': 3, 'videos': [
+                        _pexels_clip(101, 'vintage-car-driving-away-on-a-road-at-sunset', 3840, 2160, 9, [2160, 1080, 360, 240],
+                                     base + '/files', 'Nuh K'),
+                        _pexels_clip(102, 'car-interior-at-night', 1920, 1080, 30, [1080, 240], base + '/files'),
+                        _pexels_clip(103, 'an-upright-road-clip', 1080, 1920, 12, [1920, 960], base + '/files')]}).encode()
+            elif u.path.startswith('/files/'):                       # Pexels' file host
+                seen['files'].append(u.path.rsplit('/', 1)[-1])
+                body, ctype = b'\0' * 30000, 'video/mp4'
+            else:
+                self.send_error(404)
+                return
+            self.send_response(code)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f'http://127.0.0.1:{srv.server_address[1]}'
+        st_dir, fakes, log = TMP / 'state_stock', ROOT / 'tests' / 'fakes', TMP / 'fake_calls_stock.log'
+        st_dir.mkdir()
+        (st_dir / 'config.local.yml').write_text(yaml.safe_dump({
+            'searxng': {'url': base}, 'ytdlp': {'pace_s': 0}, 'result': {'min_media': 1},
+            'video': {'stock': {'pexels': {'url': base}}, 'youtube_backup': {'enabled': False},
+                      'google_backup': {'enabled': False}},
+            'tools': {'ytdlp': [sys.executable, str(fakes / 'fake_ytdlp.py')],
+                      'ffmpeg': [sys.executable, str(fakes / 'fake_ff.py'), 'ffmpeg'],
+                      'ffprobe': [sys.executable, str(fakes / 'fake_ff.py'), 'ffprobe']}}), encoding='utf-8')
+        env = dict(os.environ, SMF_STATE=str(st_dir), SMF_OUT=str(TMP / 'out_stock'), SMF_FAKE_BASE=base,
+                   SMF_FAKE_LOG=str(log), SMF_FAKE_DUR='9.0', PEXELS_API_KEY=f'{bad}\n{good}\n')
+        road = dict(SHOT, subject={'entity': 'Car on an open road', 'entity_type': 'object', 'exact_required': False},
+                    shot_idea='A car drives away down a quiet road into warm dusk light.', hard_constraints=[],
+                    identity={}, narration='He was paying for it, and then taking it with him.')
+        sid = 'stock_s01'
+        shot = dict(road, shot_id=sid, allowed_sources=['stock_video', 'youtube_real'],
+                    search_hints=['car driving away road sunset', 'vintage car road dusk'])
+        assert cli('shot.py', 'begin', '--shot', shot_file(shot), env=env)[1]['lanes'] == ['video']
+
+        rc, j = cli('search.py', '--lane', 'video', env=env)
+        assert rc == 0 and j['stock'] == {'source': 'pexels', 'used': True, 'searches': 2, 'results': 4, 'kept': 2}, j
+        assert j['engines'][-1] == 'pexels' and j['new_candidates'] == 3 and j['kept_per_engine']['pexels'] == 2, j
+        # the Pexels page another engine linked to has no files: it is not offered; the upright clip never came
+        assert j['dropped'] == {'duplicate': 4, 'stock_page_without_files': 1}, j['dropped']
+        first = j['candidates'][0]
+        assert first['host'] == 'pexels.com' and first['engines'] == ['pexels'] and first['length_s'] == 9.0, first
+        assert first['title'] == 'Vintage car driving away on a road at sunset' and first['author'] == 'Nuh K', first
+        px = first['id']
+        # the refused key was passed over; the search asked for landscape clips of Full HD and more
+        assert sorted(k for k, _q in seen['api']) == [bad, bad, good, good], [k[:1] for k, _q in seen['api']]
+        asked = [q for k, q in seen['api'] if k == good]
+        assert sorted(q['query'][0] for q in asked) == ['car driving away road sunset', 'vintage car road dusk'], asked
+        assert all(q['orientation'] == ['landscape'] and q['size'] == ['medium'] and q['per_page'] == ['24'] for q in asked)
+        # no key in an answer, in the shot's state or in the cache
+        assert good not in json.dumps(j) and bad not in json.dumps(j)
+        for p in list(st_dir.rglob('*.json')):
+            text = p.read_text(encoding='utf-8', errors='replace')
+            assert good not in text and bad not in text, p
+
+        rc, j = cli('video_meta.py', '--cand', px, env=env)
+        v = j['videos'][0]
+        assert rc == 0 and v['rejected'] is None and (v['duration_s'], v['max_height'], v['uploader']) == (9.0, 2160, 'Nuh K'), j
+        assert v['coarse'] == {'mode': 'download'} and v['subtitles'] == 'none', v
+
+        rc, j = cli('video_coarse.py', '--cand', px, env=env)
+        assert rc == 0 and j['mode'] == 'download_frames' and j['step_s'] == 1.0 and len(j['sheets']) == 1, j
+        rc, j = cli('shot.py', 'judge', '--cand', px, '--stage', 'coarse', '--windows', '2-9', env=env)
+        assert rc == 0, j
+        rc, j = cli('video_fine.py', '--cand', px, env=env)
+        sec = j['sections'][0]
+        assert rc == 0 and (sec['t0'], sec['t1'], sec['cuts']) == (0.0, 9.0, []) and sec['takes'] == [[0.0, 9.0, 9.0]], j
+        final = ['--stage', 'final', '--nf', .9, '--fi', .85, '--eq', .8, '--tf', .9, '--usable-as', 'representative',
+                 '--source-kind', 'original', '--ai-imagery', 'no', '--obs', 'a red car recedes down an empty road at sunset']
+        rc, j = cli('shot.py', 'judge', '--cand', px, '--in', 3, '--out', 9, *final, env=env)
+        assert rc == 0 and j['verdict']['accepted'] and j['verdict']['usable_s'] == 6.0, j
+        rc, j = cli('video_clip.py', '--cand', px, env=env)
+        assert rc == 0 and j['height'] == 1080 and j['stop_lane'] is True and j['fallback'] is None, j
+        # one small file to lay the clip out, one for the fine frames, and the 1080p file (not the 4K one) for the clip
+        assert seen['files'] == ['101-240.mp4', '101-360.mp4', '101-1080.mp4'], seen['files']
+        assert not log.exists(), 'no step of a stock clip calls yt-dlp'
+
+        r = cli('shot.py', 'finish', env=env)[1]['result']
+        m = r['media']
+        assert r['status'] == 'video' and m['engine'] == 'pexels' and m['host'] == 'pexels.com' and m['uploader'] == 'Nuh K', r
+        assert m['key'] == 'url:pexels.com/video/vintage-car-driving-away-on-a-road-at-sunset-101@3.0-9.0', m['key']
+        assert m['page_url'].endswith('-101/') and pathlib.Path(m['file']).name == 'clip.mp4', m
+        assert r['search']['video']['stock'] == [{'round': 1, 'source': 'pexels', 'used': True, 'searches': 2, 'kept': 2}], r['search']
+
+        # a shot whose plan does not allow stock footage: Pexels is not asked, and its pages are not candidates
+        calls = len(seen['api'])
+        plain = dict(road, shot_id='stock_s02', allowed_sources=['youtube_real'], search_hints=['quiet road at dusk'])
+        assert cli('shot.py', 'begin', '--shot', shot_file(plain), env=env)[0] == 0
+        rc, j = cli('search.py', '--lane', 'video', env=env)
+        assert rc == 0 and 'stock' not in j and 'pexels' not in j['engines'] and len(seen['api']) == calls, j
+        assert j['dropped'] == {'host_not_allowed': 1} and [c['host'] for c in j['candidates']] == ['youtube.com'], j
+        assert cli('shot.py', 'finish', '--force', env=env)[0] == 0
+
+        # a rate limit: the next key is not tried, and Pexels is left alone for a while
+        env['PEXELS_API_KEY'] = f'{limited}\n{good}\n'
+        hot = dict(road, shot_id='stock_s03', allowed_sources=['stock_video', 'youtube_real'],
+                   search_hints=['empty highway evening', 'car tail lights dusk'])
+        assert cli('shot.py', 'begin', '--shot', shot_file(hot), env=env)[0] == 0
+        rc, j = cli('search.py', '--lane', 'video', env=env)
+        assert rc == 0 and j['stock']['used'] is False and j['stock']['reason'] == 'rate_limit' and j['stock']['paused_min'] == 60, j
+        assert 'pexels' not in j['engines'] and [c['host'] for c in j['candidates']] == ['youtube.com'], j
+        assert [k for k, _q in seen['api'][calls:]] == [limited, limited], 'the second key is not used to get round the limit'
+        calls = len(seen['api'])
+        rc, j = cli('search.py', '--lane', 'video', '--queries', 'road at night', env=env)
+        assert rc == 0 and j['stock'] == {'source': 'pexels', 'used': False, 'reason': 'rate_limit', 'paused_min': 60}, j
+        assert len(seen['api']) == calls, 'while paused the service is not asked'
+        r = cli('shot.py', 'finish', '--force', env=env)[1]['result']
+        assert [x.get('reason') for x in r['search']['video']['stock']] == ['rate_limit', 'rate_limit'], r['search']
+
+        # no key on the machine: nothing changes but one line in the answer
+        env.pop('PEXELS_API_KEY')
+        (st_dir / 'pexels_block.json').unlink()
+        nokey = dict(road, shot_id='stock_s04', allowed_sources=['stock_video', 'youtube_real'], search_hints=['open road sunset'])
+        assert cli('shot.py', 'begin', '--shot', shot_file(nokey), env=env)[0] == 0
+        rc, j = cli('search.py', '--lane', 'video', env=env)
+        assert rc == 0 and j['stock'] == {'source': 'pexels', 'used': False, 'reason': 'no_key'} and len(seen['api']) == calls, j
+        assert cli('shot.py', 'finish', '--force', env=env)[0] == 0
     finally:
         srv.shutdown()
 

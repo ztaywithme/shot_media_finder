@@ -22,6 +22,7 @@ import urllib.parse
 from . import common as C
 from . import ff
 from . import searx
+from . import stock
 
 # "The page needs to be reloaded": YouTube's answer to a player request that carries no signature timestamp, or an
 # outdated one (reproduced with a player 16 months old, without a login, from an address it does not refuse). On a
@@ -602,11 +603,12 @@ def last_call():
 
 # ------------------------------------------------------------------ metadata
 def info_path(key):
-    return C.cache_dir('video', C.safe_name(key)) / 'info.json'
+    return stock.info_path(key)
 
 
 def info(url, key, timeout, cfg):
-    """Metadata of one video, no download, cached per video. → (info | None, error | None, blocked)"""
+    """Metadata of one video, no download, cached per video. → (info | None, error | None, blocked)
+    A stock clip has its metadata in that cache from the search on (smflib/stock.py): no site is asked for it."""
     path = info_path(key)
     hit = C.read_json(path)
     if hit:
@@ -692,6 +694,10 @@ def section(url, a, b, height, out, timeout, cfg, prefer='h264'):
     out.parent.mkdir(parents=True, exist_ok=True)
     if ff.ok_file(out):
         return str(out), None, False
+    direct = searx.video_key(url)[0]
+    if stock.files(direct):                          # a stock clip: its file is fetched whole and cut here
+        path, err = stock.section(direct, a, b, height, out, timeout, cfg)
+        return path, err, False
     stem = out.with_name(out.stem + '.dl')
     _clear(stem)
     t_end = time.monotonic() + float(timeout)
@@ -717,6 +723,9 @@ def section(url, a, b, height, out, timeout, cfg, prefer='h264'):
 def full(url, key, height, max_s, timeout, cfg):
     """Whole video up to `height`, cached per (video, height); only for videos up to max_s seconds.
     Uses yt-dlp's own downloader, which works through a proxy where a section download does not."""
+    if stock.files(key):                             # a stock clip: one of its renditions, straight from its server
+        path, err = stock.fetch(key, height, timeout, cfg)
+        return path, err, False
     out = C.cache_dir('video', C.safe_name(key)) / f'full_h{int(height)}.mp4'
     if ff.ok_file(out):
         return str(out), None, False

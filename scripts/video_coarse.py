@@ -109,7 +109,8 @@ def main():
         if not paths and not spans and dur and dur <= float(v['coarse_download_max_s']):
             full, err, blocked = Y.full(c['url'], c['key'], 240, v['coarse_download_max_s'], st.left(25), cfg)
             if full:
-                every = max(3.0, math.ceil(dur / max_cells))
+                # a clip of seconds (stock footage) is laid out second by second: at 3 s a 7-second clip is 3 cells
+                every = max(1.0 if dur <= 45 else 3.0, math.ceil(dur / max_cells))
                 fr = ff.frames(full, s.sub('video', 'frames'), f"{c['cand_id']}_c", every, 320, min(60, st.left(3)))
                 cells = [(p, label(n * every), False) for n, p in enumerate(fr)]
                 if cells:

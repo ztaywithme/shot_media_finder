@@ -408,6 +408,41 @@ Thay cho `google videos`, `search.py` hỏi Google qua SerpApi, dùng chung key 
 
 Tắt: đặt `video.google_backup.enabled: false` trong `config.local.yml`.
 
+## Nguồn video stock: Pexels
+
+YouTube có rất ít cảnh B-roll chung. Shot 187 của plan (một chiếc xe chạy xa dần trên đường vắng lúc chạng vạng) xem khung hình 13 video YouTube rồi kết thúc không tìm thấy: toàn cảnh quay từ trong xe, ảnh ghép nhạc, một video dựng bằng trò chơi. Pexels có cảnh quay thật loại đó, khung ngang, kèm link file trực tiếp.
+
+Với shot mà plan cho phép `stock_video` (91 trên 201 shot của plan này), mỗi lượt tìm video gửi thêm các truy vấn của lượt tới tìm kiếm video của Pexels, qua API chính thức. Muse không phải làm gì thêm.
+
+Đặt key trên máy (một lần; key lấy ở trang API của Pexels, tài khoản miễn phí). File có thể có nhiều key, mỗi key một dòng:
+
+```bash
+printf '%s\n' 'KEY_CỦA_BẠN' > ~/workspace/shotfinder-state/pexels_key.txt && chmod 600 ~/workspace/shotfinder-state/pexels_key.txt
+```
+
+Máy không có file này thì skill chạy như trước. Key đi trong header của yêu cầu, không vào repo, không xuất hiện trong URL, báo cáo, file trạng thái hay cache. Trên máy Muse, proxy của máy ảo đọc được lưu lượng nên thấy key.
+
+- **Chọn key:** key đầu tiên được Pexels chấp nhận. Key bị từ chối (401, 403) thì thử dòng kế tiếp. Khi bị giới hạn tần suất (429), skill **không** chuyển sang key khác: nó thôi hỏi Pexels trong một giờ và shot chạy tiếp với các engine còn lại. Hạn mức miễn phí là 200 yêu cầu mỗi giờ và 20.000 mỗi tháng cho một key; một shot tốn tối đa 2 yêu cầu mỗi lượt tìm.
+- **Hỏi gì:** `videos/search` với khung ngang (`orientation: landscape`) và từ Full HD (`size: medium`), 24 kết quả mỗi truy vấn. Bỏ clip dọc, clip dài hơn 180 giây và clip mà file tốt nhất dưới 720p. Kết quả được lưu 24 giờ như các truy vấn khác.
+- **Thành ứng viên** của engine `pexels`, đi qua đúng các bộ lọc của mọi engine (blocklist, trùng, ngắn hơn shot, tối đa 8 ứng viên mỗi engine) và được xếp chung thứ tự đọc theo tiêu đề. Pexels không đặt tiêu đề cho clip; skill lấy tên trong địa chỉ trang của clip.
+- **Đọc và cắt không qua yt-dlp.** Siêu dữ liệu của clip (thời lượng, kích thước, người quay, link các bản mp4) được ghi sẵn vào cache lúc tìm, nên bước `video_meta.py` không hỏi trang nào. Các bước xem khung hình và cắt clip tải cả file của một bản (bản nhỏ để xem, bản tới 1080p để cắt) rồi cắt trên máy (`smflib/stock.py`). File lớn hơn `video.direct_max_mb` (250 MB) thì lấy bản nhỏ hơn.
+- **Chấm như mọi video:** cùng các bước, cùng ngưỡng điểm, cùng quy tắc không dùng lại một đoạn cho hai shot. Clip ngắn (tới 45 giây) được trải từng giây ở bước xem sơ bộ.
+- **Cảnh stock là cảnh quay đời nay.** SKILL.md ghi rõ: tối đa là `representative`, không bao giờ là `evidence`, thời kỳ xét theo `era_level` của brief. Nó hợp với B-roll chung; một model máy cụ thể hay một sự kiện có ngày tháng thì không có ở đó.
+- **Ghi nguồn:** giấy phép của Pexels không buộc ghi nguồn; hướng dẫn dùng API của họ đề nghị có link tới Pexels và tên người quay khi có thể. Kết quả shot có sẵn `page_url` (trang của clip) và `uploader` (người quay).
+
+Báo cáo:
+
+| Ở đâu | Nội dung |
+|---|---|
+| `search.py`, mục `stock` | Chỉ có ở shot cho phép `stock_video`. `used`, `searches` (số yêu cầu đã gửi), `results`, `kept` (số ứng viên giữ lại). Khi `used` là `false`: `reason` là `no_key`, `rate_limit`, `bad_key`, `unreachable` hoặc `no_time` |
+| Kết quả của shot, `search.video.stock` | Từng lượt tìm đã hỏi Pexels |
+| `doctor.py preflight`, `checks.stock_pexels` | `ready (N keys)`, `no key`, `off`, hoặc đang tạm ngưng và còn bao nhiêu phút |
+| `doctor.py full`, mục `stock_pexels` | Một lượt tìm thử thật và 64 KB đầu của một file clip (file nằm ở máy chủ khác với máy chủ tìm kiếm) |
+
+Đã thử trên máy Windows với Pexels thật và SearXNG tại chỗ, shot 187 của plan thật (03/12/2026): lượt một gửi 2 yêu cầu, nhận 48 kết quả, giữ 8 ứng viên `pexels`; `video_meta.py` đọc chín clip không hỏi trang nào; đường tải của skill lấy bản nhỏ của cả chín clip, mỗi clip dưới 1 giây. Hai trong số đó là cảnh flycam một chiếc xe cổ màu đỏ chạy trên đường vắng lúc hoàng hôn, ở một clip xe chạy xa dần về phía mặt trời. Key không có trong kết quả hay file trạng thái. Máy Windows không có ffmpeg, nên bước trải khung hình và cắt clip từ file stock mới chỉ chạy với ffmpeg giả trong bài thử. Chưa chạy trên Muse; `doctor.py full` ở đó sẽ cho biết proxy của máy ảo có ra được `api.pexels.com` và `videos.pexels.com` không.
+
+Tắt: đặt `video.stock.pexels.enabled: false` trong `config.local.yml`.
+
 ## Shot thật đầu tiên trên Muse sau khi sửa phần YouTube
 
 Shot 65 của một plan 201 shot (`b003_u05_s02`: đầu cassette đầu thập niên 80 đang ghi, băng quay, kim VU chạy; chỉ lane video, 1 media), commit `98b0cb7`, 03/12/2026.
@@ -521,7 +556,14 @@ Nay điểm tổng có ngưỡng riêng: `scoring.min_total` (0,65) trong `confi
 - **Hệ quả phụ:** shot `illustrative` không có ngưỡng riêng cho `factual_integrity`, nhưng điểm đó vẫn góp 30% vào điểm tổng; và mức trừ 0,20 cho hình AI ở shot `illustrative` nay kéo các mức điểm thông thường xuống dưới ngưỡng.
 - **Giới hạn:** ngưỡng dựa trên điểm Muse tự cho. Nó chặn được trường hợp điểm thành phần đứng đúng ngưỡng; nó không chặn được một người chấm nâng cả bốn điểm.
 
-Chưa chạy trên Muse.
+Đã chạy trên Muse ở commit `a22d1bd` ("Tìm lại shot 187"):
+
+- **Ngưỡng chạy đúng.** Video xe mui trần được chấm lại với các điểm gần như cũ (0,70 / 0,70 / 0,55 / 0,90, mã `WATERMARK`) và bị loại với `total threshold: score 0.58 < 0.65`. Muse không nâng điểm để qua ngưỡng.
+- **Shot đi tiếp thay vì đóng:** tìm lượt 2 bằng truy vấn tự viết (dự phòng Google qua SerpApi cho 8 ứng viên), xem khung hình 13 video, loại 5 video theo siêu dữ liệu và 31 theo tiêu đề; 9 lần hỏi YouTube, không đăng nhập. Kết thúc `not_found` / `exhausted` ở giây 331 trên 420.
+- **Kết quả đó là thiếu nguồn, không phải lỗi:** các video tìm được hầu hết quay từ trong xe nhìn ra, là ảnh ghép nhạc, hoặc dựng bằng trò chơi (Muse nhận ra một video như vậy và loại bằng `MISLEADING_REPRESENTATION`). Shot này là cảnh B-roll chung và plan cho phép `stock_video`; skill chưa có nguồn video stock nào.
+- **Lúc loại theo tiêu đề không có ứng viên nào được giữ lại để đọc** (`held_for_reading: null`) là đúng thiết kế: còn khoảng 100 giây, đủ cho hai video, và Muse đã tự chọn hai.
+
+Dòng `observation` trong `rejected` nay dài tới 400 ký tự. Ở 200 ký tự, câu nói vì sao video trên trượt bị cắt giữa chừng.
 
 ## Chạy bài thử
 
@@ -535,7 +577,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 52 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 54 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.

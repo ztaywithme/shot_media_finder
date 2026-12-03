@@ -106,8 +106,9 @@ def preflight(cfg):
     checks['youtube_cooldown_s'] = round(left) if left > 0 else 0
     if left > 0:
         checks['youtube_cooldown_why'] = block.get('why') or 'ip'
-    from smflib import serpapi, ytcookies, ytproxy
+    from smflib import pexels, serpapi, ytcookies, ytproxy
     checks['youtube_backup'] = serpapi.state_word(cfg)       # the stand-in for the `youtube` engine; files only
+    checks['stock_pexels'] = pexels.state_word(cfg)          # stock footage for `stock_video` shots; files only
     checks['youtube_cookies'] = ytcookies.state_word(cfg)    # account cookies in <state>/youtube_cookies/; counts only
     checks['youtube_proxies'] = ytproxy.state_word(cfg)      # the lines of <state>/proxies.txt; counts only, no probe
     return checks, problems
@@ -850,13 +851,28 @@ def main():
         from smflib import serpapi
         backup = report['youtube_backup'] = serpapi.doctor(cfg, cfg['doctor']['test_video_query'])
         checks['youtube_backup'] = serpapi.state_word(cfg)
+        # stock footage: one live search at Pexels and the first bytes of one clip file (another host)
+        from smflib import pexels
+        stock_px = report['stock_pexels'] = pexels.doctor(cfg)
+        checks['stock_pexels'] = pexels.state_word(cfg)
+        if stock_px.get('enabled') and not stock_px.get('keys'):
+            report.setdefault('notes', []).append(
+                'no Pexels key in <state>/pexels_key.txt: shots whose plan allows `stock_video` get no stock footage')
+        elif stock_px.get('ok') is False:
+            report.setdefault('notes', []).append(
+                f"Pexels' video search does not work here: {stock_px.get('error')}"
+                + (f" ({stock_px['detail']})" if stock_px.get('detail') else ''))
+        elif (stock_px.get('file') or {}).get('ok') is False:
+            report.setdefault('notes', []).append(
+                f"Pexels answers the search, but its clip files cannot be fetched from this machine: "
+                f"{stock_px['file'].get('error')}")
         from smflib import ytproxy
         if ytproxy.lines():
             # can this machine use the proxies of <state>/proxies.txt at all? Nothing is sent to YouTube for this
             report['youtube_proxies'] = ytproxy.probe(cfg)
             checks['youtube_proxies'] = ytproxy.state_word(cfg)
     if args.mode == 'full' and checks.get('searxng'):
-        notes, lanes = [], {'image': True, 'video': True}
+        notes, lanes = list(report.get('notes') or []), {'image': True, 'video': True}
         if backup.get('enabled') and not backup.get('key'):
             notes.append('no SerpApi key in <state>/serpapi_key.txt: when the `youtube` engine gives nothing, nothing '
                          'stands in for it')

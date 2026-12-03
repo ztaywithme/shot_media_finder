@@ -717,7 +717,8 @@ def cmd_finish(args):
         'title': (c.get('title') or '')[:90],
         'reason': (c.get('verdict') or {}).get('reject_reason') or c.get('reject_reason'),
         # what the judge saw: the words given with the rejection, or with the scores that did not pass
-        'observation': str((c.get('verdict') or {}).get('observation') or c.get('observation') or '')[:200] or None,
+        # (400 characters: at 200 the sentence that said why a clip fell short was cut in the middle)
+        'observation': str((c.get('verdict') or {}).get('observation') or c.get('observation') or '')[:400] or None,
     }.items() if k != 'observation' or v} for c in s.cands(state=('rejected', 'blocked', 'source_blocked'))),
                       key=lambda r: unseen_rank(r['reason']))
     unseen = [unseen_rank(r['reason']) for r in rejected]
@@ -747,7 +748,9 @@ def cmd_finish(args):
                           **({'unresponsive_reasons': L['unresponsive_why']} if L.get('unresponsive_why') else {}),
                           **({'youtube_backup': L['backup']} if L.get('backup') else {}),
                           # the same for `google videos`, in the rounds video.google_backup names
-                          **({'google_backup': L['google_backup']} if L.get('google_backup') else {})}
+                          **({'google_backup': L['google_backup']} if L.get('google_backup') else {}),
+                          # stock footage (Pexels), per round, for a shot whose plan allows `stock_video`
+                          **({'stock': L['stock']} if L.get('stock') else {})}
                    for lane, L in d['lanes'].items()},
         'time': {'limit_s': d['limit_s'], 'used_s': round(s.used(), 1), 'stopped_by': 'time_limit' if timed else None},
         # YouTube calls of the shot: how many were answered without a login, with one (an account cookie), through a

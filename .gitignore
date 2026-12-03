@@ -6,5 +6,6 @@ cookies.txt
 youtube_cookies/
 proxies.txt
 serpapi_key.txt
+pexels_key.txt
 *_api_key.txt
 config.local.yml
