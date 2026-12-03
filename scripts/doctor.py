@@ -4,8 +4,8 @@
   doctor.py preflight   fast, run before every shot: tools, Python modules, SearXNG (started when it is down), disk
   doctor.py full        preflight + engine registry against config/engines.yml + one live query per engine group
                         + one real picture download + who signs TLS on this network + which YouTube pages the
-                        machine can fetch (plain HTTP; the watch page also the way yt-dlp asks it, with one header
-                        changed at a time when that fails, and one call without a login) + a YouTube probe
+                        machine can fetch (plain HTTP; the watch page also through yt-dlp's network code, with its
+                        own headers and with plain ones; one call without a login) + a YouTube probe
                         (metadata, storyboard sheet, 5 s section; when YouTube refuses the IP, a few other clients)
                         + the SerpApi stand-in for the `youtube` engine when a key is there (what the account has
                         left, and one live search: one paid search). Writes <state>/measured.json.
@@ -348,8 +348,8 @@ def client_ladder(cfg, url, min_height=0):
     out = []
     for name in other_clients({str(c) for c in cfg['ytdlp'].get('fallback_clients') or []}):
         Y.pace(cfg, 60)
-        r = C.run(Y.cli(cfg, Y.agent_args(cfg) + ['--extractor-args', f'youtube:player_client={name}', '-J',
-                                                  '--skip-download', url]), 40)
+        r = C.run(Y.cli(cfg, ['--extractor-args', f'youtube:player_client={name}', '-J', '--skip-download', url],
+                        plain=True), 40)
         r['err'] = C.scrub(r['err'])
         if r['rc'] == 0 and not r['timed_out']:
             row = {'client': name, 'ok': True}
@@ -379,19 +379,14 @@ def clear_dir(folder):
             p.unlink(missing_ok=True)
 
 
-PAGE_HEADERS = {'sec_fetch_mode': 'Sec-Fetch-Mode: navigate', 'accept_language': 'Accept-Language',
-                'accept': "yt-dlp's Accept for HTML in place of */*", 'user_agent': "yt-dlp's User-Agent"}
-
-
 def ytdlp_page_forms(cfg, url):
-    """The watch page asked through yt-dlp's own network code, one request per form, no login
-    (smflib/ytpages.py, with the yt_dlp module of the Python that runs this script). Every form is asked whatever the
-    first one gets: on a Muse machine yt-dlp's own form came in two runs of three, and its call lost the page in all."""
+    """The watch page asked through yt-dlp's own network code, no login, one request per form: with yt-dlp's own
+    headers, then with the two plain ones a call without a login carries (smflib/ytpages.py, with the yt_dlp module
+    of the Python that runs this script; its --all asks one header at a time, for a closer look by hand)."""
     from smflib import ytdlp as Y
     script = pathlib.Path(__file__).resolve().parent / 'smflib' / 'ytpages.py'
     gap = min(1.0, float(cfg['ytdlp'].get('pace_s') or 0))
-    r = C.run([sys.executable, script, '--url', url, '--ca', Y.ca_source(cfg), '--timeout', 10, '--ua', C.UA, '--gap', gap,
-               '--all'], 200)
+    r = C.run([sys.executable, script, '--url', url, '--ca', Y.ca_source(cfg), '--timeout', 10, '--ua', C.UA, '--gap', gap], 60)
     answer = [ln for ln in C.scrub(r['out'] or '').splitlines() if ln.startswith('{')]
     try:
         return json.loads(answer[-1])
@@ -399,74 +394,32 @@ def ytdlp_page_forms(cfg, url):
         return {'ok': False, 'error': 'timeout' if r['timed_out'] else (C.scrub(C.tail(r['err'], 300)) or f"exit {r['rc']}")}
 
 
-def page_forms_facts(t):
-    """What the forms of ytdlp_page_forms say about yt-dlp's headers. None when they were not all asked. Else
-    {'theirs': how many of the two requests with yt-dlp's own headers were answered (0-2),
-     'plain': how many of the two with plain headers (0-2),
-     'stops': the headers of yt-dlp that were not answered when added alone to the two plain ones,
-     'frees': the headers without which yt-dlp's set was answered}."""
-    forms = (t or {}).get('forms') or {}
-    if 'plain_headers_again' not in forms:
-        return None
-
-    def ok(name):
-        return bool((forms.get(name) or {}).get('ok'))
-
-    return {'theirs': sum(ok(n) for n in ('as_ytdlp', 'as_ytdlp_again')),
-            'plain': sum(ok(n) for n in ('plain_headers', 'plain_headers_again')),
-            'stops': [h for h in PAGE_HEADERS if f'plain_plus_{h}' in forms and not ok(f'plain_plus_{h}')],
-            'frees': [h for h in PAGE_HEADERS if ok(f'ytdlp_minus_{h}')]}
-
-
 def page_forms_reading(t):
-    """What the forms of ytdlp_page_forms say, in one note; None when they were not all asked, or all were answered.
-    A header is named only when both plain requests were answered and yt-dlp's own was not answered both times:
-    answers that do not follow the headers say nothing about one."""
-    facts = page_forms_facts(t)
-    if not facts or all(v.get('ok') for v in t['forms'].values()):
+    """What the two forms of ytdlp_page_forms say, in one note; None when both were answered or none was asked."""
+    forms = (t or {}).get('forms') or {}
+    theirs, plain = (forms.get('as_ytdlp') or {}).get('ok'), (forms.get('plain_headers') or {}).get('ok')
+    if not forms or (theirs and plain) or 'plain_headers' not in forms:
         return None
-    text = (f"the watch page asked through yt-dlp's network code (youtube_pages.through_ytdlp; HTTP handler here: "
-            f"{t.get('http_handler')}): answered {facts['theirs']} of 2 times with yt-dlp's own headers, {facts['plain']} of "
-            '2 with two plain headers (User-Agent, Accept: */*)')
-    if facts['plain'] < 2 or facts['theirs'] == 2:
-        return text + ': the answers do not follow the headers in this run'
-    if facts['theirs']:
-        text += ". yt-dlp's own came once, so what follows is less sure"
-    text += ('. Added alone to the two plain ones, each of these was not answered: ' + '; '.join(PAGE_HEADERS[h] for h in facts['stops'])
-             if facts['stops'] else ". Each of yt-dlp's headers, added alone to the two plain ones, was answered")
-    return text + (". yt-dlp's set was answered without: " + '; '.join(PAGE_HEADERS[h] for h in facts['frees'])
-                   if facts['frees'] else ". yt-dlp's set was not answered with any one header left out")
-
-
-def first_hop_reading(t):
-    """The note for through_ytdlp.first_hop: the first answer to the watch page request when no redirect is followed.
-    None when it was not asked, or both header sets get the page itself."""
-    hop = (t or {}).get('first_hop') or {}
-    if not hop.get('ytdlp'):
-        return None
-
-    def words(r):
-        if not (r or {}).get('answered'):
-            return 'no answer'
-        return f"HTTP {r.get('status')}" + (f" to {r['to']}" if r.get('to') else '')
-
-    theirs, plain = words(hop.get('ytdlp')), words(hop.get('plain'))
-    if theirs == plain == 'HTTP 200':
-        return None
-    return (f"the watch page asked without following a redirect (youtube_pages.through_ytdlp.first_hop): with yt-dlp's "
-            f'headers the first answer is {theirs}, with two plain headers {plain}')
+    start = "the watch page asked through yt-dlp's network code (youtube_pages.through_ytdlp): "
+    if plain:
+        return (start + "answered with the two plain headers, not with yt-dlp's own. Calls without a login carry the "
+                'plain ones (ytdlp.headers)')
+    if theirs:
+        return (start + "answered with yt-dlp's own headers and not with the two plain ones a call without a login "
+                'carries: the other way round from what ytdlp.headers was set for')
+    return start + "answered neither with yt-dlp's own headers nor with the two plain ones"
 
 
 def without_login(cfg, url, run=None):
     """One yt-dlp call without a login, as a shot's first call for a video the machine knows nothing about: the
-    User-Agent of ytdlp.user_agent, no client and no player named. Is such a call answered from this address?
-    → {'user_agent': what was sent (None = yt-dlp's own), 'answer': ok | bot_check | reload_page | no_player |
+    request headers of ytdlp.headers, no client and no player named. Is such a call answered from this address?
+    → {'headers': how they were sent (ytdlp.headers_mode), 'answer': ok | bot_check | reload_page | no_player |
        client_error | tls_untrusted | timeout | error, 'page': what yt-dlp said when the watch page did not come
        (ytdlp.page_said), 's'} + formats, max_height when answered, said and warnings when not."""
     from smflib import ytdlp as Y
-    r = (run or C.run)(Y.cli(cfg, Y.agent_args(cfg) + ['-J', '--skip-download', url]), 60)
+    r = (run or C.run)(Y.cli(cfg, ['-J', '--skip-download', url], plain=True), 60)
     err = C.scrub(r.get('err') or '')
-    out = {'user_agent': Y.user_agent(cfg), 'answer': 'error', 'page': Y.page_said(err) or None,
+    out = {'headers': Y.headers_mode(cfg), 'answer': 'error', 'page': Y.page_said(err) or None,
            's': round(float(r.get('dur') or 0), 1)}
     if r.get('timed_out'):
         out['answer'] = 'timeout'
@@ -499,8 +452,10 @@ def without_login_reading(w):
     """The note for youtube_pages.without_login; None when the call was not made."""
     if not (w or {}).get('answer'):
         return None
-    start = ('a YouTube call without a login, with ' + ('the User-Agent of ytdlp.user_agent' if w.get('user_agent')
-                                                         else "yt-dlp's own User-Agent") + ', ')
+    how = {'plain': 'with the two plain headers of ytdlp.headers',
+           'replaced': "with User-Agent and Accept replaced (yt-dlp is a program of its own here: the rest of its "
+                       'headers cannot be left out)'}.get(w.get('headers'), "with yt-dlp's own headers")
+    start = f'a YouTube call without a login, {how}, '
     if w['answer'] == 'ok':
         return (start + f"was answered on this machine: {w.get('formats')} formats up to {w.get('max_height')}p. Shots ask "
                 'this way first; a step with a login follows only when it fails'
@@ -511,7 +466,7 @@ def without_login_reading(w):
                 'back on the step with a login')
     if w['answer'] == 'bot_check':
         return (start + 'got its watch page and was still refused by the bot check: this address needs a login, '
-                'whatever the User-Agent')
+                'whatever the headers')
     return start + f"got its watch page and ended with {w['answer']}: {w.get('said')}"
 
 
@@ -556,12 +511,12 @@ def youtube_pages(cfg):
     player_script: every call that reads formats downloads it. What the last two say becomes this machine's pin for
     the player (smflib/ytplayer.py), so the YouTube probe that follows already uses it.
     without_login: when plain HTTP gets the watch page, one yt-dlp call without a login, asked the way a shot asks
-    (the User-Agent of ytdlp.user_agent): is it answered from this address? It comes right after the page, before
+    (the request headers of ytdlp.headers): is it answered from this address? It comes right after the page, before
     anything else asks YouTube. When it is answered, what the machine remembered from the time such calls failed
     (a page that cannot be fetched, a login to ask first, a refused address) is cleared: the YouTube probe that
     follows then starts as a shot does from now on.
-    through_ytdlp: the same page asked the way yt-dlp asks it, then with one of yt-dlp's headers changed at a time
-    (ytdlp_page_forms), and its first answer when no redirect is followed."""
+    through_ytdlp: the same page asked through yt-dlp's network code with yt-dlp's own headers, then with the two
+    plain ones (ytdlp_page_forms): does what ytdlp.headers was set for still hold here?"""
     from smflib import ytplayer
     s = ytplayer.settings(cfg)
     watch = str(cfg['doctor']['test_video_url']).replace('https://www.youtube.com', str(s['base_url']).rstrip('/'), 1)
@@ -727,10 +682,9 @@ def download_routes(cfg, url, a, b, height):
         lease = ytcookies.lease(got_ck[0]) if got_ck else None
         t0 = time.monotonic()
         try:
-            r = C.run(Y.cli(cfg, [*([] if lease else Y.agent_args(cfg) + Y.client_args(Y.client_now())), *args,
-                                  '--merge-output-format', 'mp4',
+            r = C.run(Y.cli(cfg, [*([] if lease else Y.client_args(Y.client_now())), *args, '--merge-output-format', 'mp4',
                                   '--no-simulate', '--print', '%(format_id)s | %(protocol)s | %(vcodec)s | %(width)sx%(height)s',
-                                  '-o', str(stem) + '.%(ext)s', url], cookies=lease), 80)
+                                  '-o', str(stem) + '.%(ext)s', url], cookies=lease, plain=True), 80)
         finally:
             ytcookies.release(lease)
         got = next((p for p in sorted(tmp.glob(stem.name + '.*')) if p.stat().st_size > 1000), None)
@@ -963,8 +917,7 @@ def main():
                                  '(youtube_pages.player). YouTube drops old players after a while; an update of the '
                                  'skill brings a newer pin')
                 for reading in (without_login_reading(pages.get('without_login')),
-                                page_forms_reading(pages.get('through_ytdlp')),
-                                first_hop_reading(pages.get('through_ytdlp'))):
+                                page_forms_reading(pages.get('through_ytdlp'))):
                     if reading:
                         notes.append(reading)
             except Exception as e:  # noqa: BLE001

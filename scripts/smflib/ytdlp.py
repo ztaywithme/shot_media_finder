@@ -251,26 +251,46 @@ def supports_js_runtimes():
     return v is None or v >= (2025, 11, 12)
 
 
-def user_agent(cfg):
-    """The User-Agent of YouTube calls without a login (ytdlp.user_agent): 'skill' = that of the skill's own fetches,
-    empty = yt-dlp's own, anything else is sent as it is.
-    yt-dlp's own is a Chrome one whose version it draws anew in every run. On a Muse machine (2026-12-03) the watch
-    page was cut off with it and answered with the skill's, 7 requests of 7 each way; no other header made a
-    difference. A call without a login that carried the skill's was answered there (60 formats up to 2160p), where
-    every call with yt-dlp's own had lost its page and got "Sign in to confirm you're not a bot"."""
-    want = str(cfg['ytdlp'].get('user_agent') or '').strip()
-    return C.UA if want.lower() == 'skill' else (want or None)
+LAUNCHER = pathlib.Path(__file__).resolve().parent / 'ytdlp_run.py'
 
 
-def agent_args(cfg):
-    """yt-dlp's own option for it. A call with a login does not get these: it is left as it was answered so far."""
-    ua = user_agent(cfg)
-    return ['--add-headers', f'User-Agent:{ua}'] if ua else []
+def plain_headers(cfg):
+    """What a YouTube call without a login sends in place of yt-dlp's default request headers (ytdlp.headers: plain):
+    the two headers of the skill's own fetches, its User-Agent and Accept: */*, and nothing else. → the changes for
+    ytdlp_run.py, or None when ytdlp.headers says yt-dlp's own are to stay.
+    yt-dlp's defaults are a Chrome User-Agent whose version it draws anew in every run, Accept for HTML,
+    Accept-Language and Sec-Fetch-Mode: navigate. On a Muse machine the watch page came with the two plain headers
+    every time it was asked (13 requests in 6 runs of doctor.py full), and a call without a login that carried them
+    was answered (60 formats up to 2160p). With yt-dlp's own it was cut off or answered with HTTP 429 nearly every
+    time, and replacing the User-Agent alone was not enough: the page came once of twice, and the call got 429."""
+    if str(cfg['ytdlp'].get('headers') or 'plain').strip().lower() != 'plain':
+        return None
+    return {'drop': ['Sec-Fetch-Mode', 'Accept-Language'], 'set': {'User-Agent': C.UA, 'Accept': '*/*'}}
 
 
-def cli(cfg, extra, ca=None, cookies=None):
+def _base(cfg):
+    return [str(x) for x in (cfg.get('tools') or {}).get('ytdlp') or []] or [sys.executable, '-m', 'yt_dlp']
+
+
+def headers_mode(cfg):
+    """How a call without a login is sent here: 'plain' (through ytdlp_run.py), 'replaced' (yt-dlp is a program of its
+    own here, tools.ytdlp: its command line replaces User-Agent and Accept and cannot leave the other two out) or
+    'ytdlp' (its own defaults)."""
+    if not plain_headers(cfg):
+        return 'ytdlp'
+    return 'plain' if _base(cfg)[-2:] == ['-m', 'yt_dlp'] else 'replaced'
+
+
+def cli(cfg, extra, ca=None, cookies=None, plain=False):
+    """The yt-dlp command. plain: a YouTube call without a login, sent with plain_headers(); a call that carries
+    cookies never is, it is left as it was answered so far."""
     y = cfg['ytdlp']
-    base = [str(x) for x in (cfg.get('tools') or {}).get('ytdlp') or []] or [sys.executable, '-m', 'yt_dlp']
+    base, replaced = _base(cfg), []
+    spec = plain_headers(cfg) if plain and not cookies else None
+    if spec and base[-2:] == ['-m', 'yt_dlp']:
+        base = base[:-2] + [str(LAUNCHER), '--smf-headers', json.dumps(spec, sort_keys=True)]
+    elif spec:
+        replaced = [x for name, value in spec['set'].items() for x in ('--add-headers', f'{name}:{value}')]
     # warnings stay on: yt-dlp only warns when YouTube answers a page with HTTP 429, and that is the real answer
     cmd = base + ['--no-playlist', '--no-progress', '--socket-timeout', str(y['socket_timeout_s']), '--retries', '2',
                   # a page the machine's proxy drops is dropped again: one more try, not three, on a shot's clock
@@ -281,7 +301,7 @@ def cli(cfg, extra, ca=None, cookies=None):
         cmd += ['--compat-options', 'no-certifi']
     if cookies:                                      # a private copy of one account's cookies (ytcookies.lease)
         cmd += ['--cookies', str(cookies)]
-    return cmd + [str(x) for x in y.get('extra_args') or []] + list(extra)
+    return cmd + replaced + [str(x) for x in y.get('extra_args') or []] + list(extra)
 
 
 def call(url, extra, timeout, cfg):
@@ -289,7 +309,7 @@ def call(url, extra, timeout, cfg):
     On each route the bot check moves on to the next player client (client_order), and so does a client that broke
     inside yt-dlp (client_error). When no client was answered, an account cookie is asked (ytcookies): the step with
     a login comes last, unless a cookie was answered a short while ago, then it comes first. A call without a login
-    carries the User-Agent of ytdlp.user_agent (user_agent()). A download that fails without a login, for a reason
+    carries plain request headers instead of yt-dlp's own (plain_headers()). A download that fails without a login, for a reason
     that is neither the bot check nor a broken client, is asked once with a login before the failure counts as an
     answer about the video: the address may be what was refused. The route counts as
     refused when nothing could read YouTube and the bot check answered at least once; clients that all broke are an
@@ -370,9 +390,8 @@ def call(url, extra, timeout, cfg):
         return YPL.pin(cfg) if yt and px is None and page['fails'] else None
 
     def once(px, ca_now, client, cookie=None, skip_page=False, player=None):
-        args = ((['--proxy', px] if px else []) + (agent_args(cfg) if yt and not cookie else [])
-                + youtube_args(client, skip_page, player) + list(extra) + [url])
-        r = C.run(cli(cfg, args, ca_now, cookie), max(3.0, t_end - time.monotonic()))
+        args = (['--proxy', px] if px else []) + youtube_args(client, skip_page, player) + list(extra) + [url]
+        r = C.run(cli(cfg, args, ca_now, cookie, plain=yt), max(3.0, t_end - time.monotonic()))
         r['err'] = C.scrub(r['err'])
         if yt and px is None and not skip_page:      # what this machine's own address gets for the watch page
             if PAGE_MARK in r['err'].lower():

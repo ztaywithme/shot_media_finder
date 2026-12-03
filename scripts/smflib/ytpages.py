@@ -5,11 +5,14 @@ doctor.py full:
     python ytpages.py --url URL [--ca system|certifi] [--timeout 10] [--ua UA] [--gap 1.0] [--all]
 
 Why: on a Muse machine (2026-12-02) the watch page came with two plain headers and not with the headers yt-dlp sends.
-Five requests with yt-dlp's set were cut off by the machine's proxy in the same ten seconds in which one with only
-User-Agent and Accept was answered, as plain HTTP was just before. yt-dlp's HTTP handler, the two parameters it adds
-to the address and its consent and PREF cookies made no difference there. Without that page a call without a login
-gets "Sign in to confirm you're not a bot", so every YouTube call there has to carry an account cookie. This asks
-which of yt-dlp's headers it is.
+yt-dlp's HTTP handler, the two parameters it adds to the address and its consent and PREF cookies made no
+difference there. Without that page a call without a login gets "Sign in to confirm you're not a bot".
+
+What the forms found there, in two runs of all of them (2026-12-03): the two plain headers were answered every time.
+In one run only yt-dlp's User-Agent stopped the page (7 requests of 7 cut off with it, 7 of 7 answered without). In
+the next, Sec-Fetch-Mode and yt-dlp's Accept stopped it as well, each added alone to the plain two, and the answer
+was HTTP 429 as often as a closed connection. So no single header is it: the skill sends the plain two and nothing
+else (ytdlp.plain_headers). doctor.py full asks the first two forms, to see whether that still holds.
 
 No login. One request per form, nothing but the page is asked, each with yt-dlp's address parameters and cookies:
 
@@ -23,9 +26,9 @@ No login. One request per form, nothing but the page is asked, each with yt-dlp'
   plain_headers_again   the plain form once more: answers that change while asking say nothing about a header
   as_ytdlp_again        the first form once more
 
-The other forms are asked only when the first one fails (--all: always, as doctor.py does). When all were asked,
-first_hop follows: the same request with yt-dlp's headers, then with the plain ones, sent with plain urllib and no
-redirect followed. It shows the first answer itself (a 302 to a "sorry" page, say), which yt-dlp never reports.
+as_ytdlp and plain_headers are always asked. --all asks the others too, and then first_hop: the same request with
+yt-dlp's headers, then with the plain ones, sent with plain urllib and no redirect followed. It shows the first
+answer itself, which yt-dlp never reports (on that machine: a closed connection, no redirect).
 
 An address on this machine is never asked through a proxy. Prints one JSON object on its last line; no part of a
 proxy address or a cookie is in it.
@@ -169,17 +172,17 @@ def run(args):
     forms = {'as_ytdlp': ask(first, args.url, ADDED)}
     out = {'ok': True, 'yt_dlp': version, 'handlers': have,
            'http_handler': 'Requests' if have and 'Requests' in have else 'Urllib',
-           # where the page's User-Agent comes from: yt-dlp's defaults (--add-headers replaces it), or the extractor
+           # where the page's User-Agent comes from: yt-dlp's defaults (ytdlp_run.py replaces it), or the extractor
            'agent_from': 'extractor' if page_agent() else 'defaults',
            'headers': {'ytdlp': named(theirs), 'plain': named(plain)}, 'forms': forms}
-    if forms['as_ytdlp']['ok'] and not args.all:
-        return out
-    for name, heads in list(todo.items())[1:]:
+    for name, heads in list(todo.items())[1:] if args.all else [('plain_headers', todo['plain_headers'])]:
         time.sleep(max(0.0, args.gap))
         try:
             forms[name] = ask(make(args, heads), args.url, ADDED)
         except Exception as e:  # noqa: BLE001
             forms[name] = {'ok': False, 'error': f'{type(e).__name__}: {e}'[:220]}
+    if not args.all:
+        return out
     out['first_hop'] = {}
     for name, heads in (('ytdlp', theirs), ('plain', plain)):
         time.sleep(max(0.0, args.gap))
@@ -194,7 +197,7 @@ def main():
     ap.add_argument('--timeout', type=float, default=10.0)
     ap.add_argument('--ua', default='Mozilla/5.0')
     ap.add_argument('--gap', type=float, default=1.0, help='seconds between two forms')
-    ap.add_argument('--all', action='store_true', help='ask every form even when the first one is answered')
+    ap.add_argument('--all', action='store_true', help='ask every form, and the first answer with no redirect followed')
     args = ap.parse_args()
     sys.stdout.write('\n' + json.dumps(run(args)) + '\n')
 

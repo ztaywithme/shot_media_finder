@@ -2549,15 +2549,15 @@ def test_player_script_named_when_no_page_tells_it():
         # plain HTTP got the page: it is then asked once the way yt-dlp asks it (where yt-dlp can be imported)
         through = pg['through_ytdlp']
         if through.get('ok'):
-            # every form, then the first answer with yt-dlp's headers and with the plain ones
-            assert len(through['forms']) == 12 and all(f['ok'] for f in through['forms'].values()), through
-            assert served[3:] == ['/watch'] * 14 and set(through['first_hop']) == {'ytdlp', 'plain'}, served
+            # two requests: with yt-dlp's own headers, then with the plain two
+            assert list(through['forms']) == ['as_ytdlp', 'plain_headers'] and all(f['ok'] for f in through['forms'].values()), through
+            assert served[3:] == ['/watch'] * 2 and 'first_hop' not in through, served
         else:
             assert through['error'].startswith('yt-dlp cannot be used') and len(served) == 3, through
         # the call without a login came first, asked as a shot asks; it was answered, so what the machine remembered
         # from the time such calls failed is gone
         alone, asked = pg['without_login'], calls()[0]
-        assert alone['answer'] == 'ok' and alone['user_agent'] == C.UA and alone['max_height'] == 1080 and alone['memory_cleared'], alone
+        assert alone['answer'] == 'ok' and alone['headers'] == 'replaced' and alone['max_height'] == 1080 and alone['memory_cleared'], alone
         assert asked[asked.index('--add-headers') + 1] == 'User-Agent:' + C.UA and '--cookies' not in asked and yt_arg(asked) is None, asked
         assert asked[-3:] == ['-J', '--skip-download', f'http://127.0.0.1:{srv.server_address[1]}/watch?v=GOODVIDEO01'], asked
         assert not Y.page_fails_now() and not YC.preferred() and not (st / 'yt_block.json').exists()
@@ -2579,10 +2579,11 @@ def test_player_script_named_when_no_page_tells_it():
             f.unlink(missing_ok=True)
 
 
-def test_calls_without_a_login_carry_the_skills_user_agent():
-    """On a Muse machine the watch page was cut off for yt-dlp's own User-Agent and answered for the skill's, and a call
-    without a login that carried the skill's was answered. Calls without a login carry it; a call with a login is
-    left as it was. The step with a login stays the fallback, also for a download that fails without one."""
+def test_calls_without_a_login_carry_plain_headers():
+    """On a Muse machine the watch page came with two plain headers and not with yt-dlp's own, and a call without a
+    login that carried the plain two was answered. Calls without a login carry them; a call with a login is left as
+    it was. The step with a login stays the fallback, also for a download that fails without one.
+    (The stand-in for yt-dlp is a program of its own, so the plain headers reach it as --add-headers.)"""
     import copy
     import shutil as sh
     from smflib import ytcookies as YC, ytdlp as Y
@@ -2590,7 +2591,7 @@ def test_calls_without_a_login_carry_the_skills_user_agent():
     cfg['tools']['ytdlp'] = [sys.executable, str(ROOT / 'tests' / 'fakes' / 'fake_ytdlp.py')]
     cfg['ytdlp'].update(pace_s=0, ca_certs='system', fallback_clients=['web_embedded'])
     own = copy.deepcopy(cfg)
-    own['ytdlp']['user_agent'] = ''                  # yt-dlp's own User-Agent, as before
+    own['ytdlp']['headers'] = 'ytdlp'                # yt-dlp's own headers, as before
     url, meta = 'https://www.youtube.com/watch?v=GOODVIDEO01', ['-J', '--skip-download']
     st = C.state_dir()
     pool, log = st / 'youtube_cookies', TMP / 'fake_agent.log'
@@ -2627,21 +2628,23 @@ def test_calls_without_a_login_carry_the_skills_user_agent():
         (pool / 'a.txt').write_text(f'# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t{exp}\tLOGIN_INFO\tx\n'
                                     f'.youtube.com\tTRUE\t/\tTRUE\t{exp}\t__Secure-3PAPISID\tx\n', encoding='utf-8')
 
-        # the page comes for the skill's User-Agent: the first call is answered, and no account is asked
+        # the page comes for the plain headers: the first call is answered, and no account is asked
         os.environ['SMF_FAKE_PAGE'] = 'agent'
+        assert Y.headers_mode(cfg) == 'replaced' and Y.headers_mode(own) == 'ytdlp'
         r, blocked = Y.call(url, meta, 30, cfg)
+        assert [a for a in calls()[0] if a.startswith(('User-Agent:', 'Accept:'))] == ['User-Agent:' + C.UA, 'Accept:*/*'], calls()
         assert r['rc'] == 0 and not blocked and r['attempts'] == ['direct: ok'], r['attempts']
         assert len(calls()) == 1 and agent(calls()[0]) == 'User-Agent:' + C.UA and '--cookies' not in calls()[0], calls()
         assert not Y.page_fails_now() and not YC.preferred()
 
-        # with yt-dlp's own User-Agent the same machine loses the page, is refused, and has to ask an account; the
-        # call with a login carries no User-Agent of the skill's
+        # with yt-dlp's own headers the same machine loses the page, is refused, and has to ask an account; the
+        # call with a login carries none of the plain headers
         fresh()
         r, blocked = Y.call(url, meta, 30, own)
         assert r['rc'] == 0 and r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 1: ok'], r['attempts']
         assert r['errors'][0]['page'] == ['connection_closed'] and Y.page_fails_now(), r['errors']
         assert [agent(c) for c in calls()] == [None, None, None] and '--cookies' in calls()[-1], calls()
-        # … and with the skill's, the call with a login that follows a refusal is still left as it was
+        # … and with the plain ones, the call with a login that follows a refusal is still left as it was
         fresh()
         os.environ.update(SMF_FAKE_PAGE='dropped', SMF_FAKE_NEEDS_LOGIN='1')
         r, blocked = Y.call(url, meta, 30, cfg)
@@ -2689,73 +2692,60 @@ def test_calls_without_a_login_carry_the_skills_user_agent():
 
 
 def test_watch_page_asked_the_way_ytdlp_asks():
-    """On a Muse machine the watch page came with two plain headers every time, and with the headers yt-dlp sends only
-    once in a while; yt-dlp's own call lost it every time. doctor asks the page through yt-dlp's network code as
-    yt-dlp does and with one header changed at a time, between two requests with plain headers, then looks at the
-    first answer with no redirect followed. Its notes say what follows the headers. One call without a login,
-    asked as a shot asks (the User-Agent of ytdlp.user_agent), says whether such a call is answered at all."""
+    """On a Muse machine the watch page came with two plain headers every time, and with yt-dlp's own headers nearly
+    never; which of yt-dlp's headers stopped it changed from one run to the next. doctor asks the page through
+    yt-dlp's network code with yt-dlp's headers and with the plain two, and says when they differ; the helper can ask
+    one header at a time, and the first answer with no redirect followed. One call without a login, asked as a shot
+    asks (plain headers, through ytdlp_run.py), says whether such a call is answered at all."""
     import copy
     import http.server
     import importlib.util
     import threading
     import urllib.parse
     import doctor as D
-    from smflib import ytdlp as Y
+    from smflib import ytdlp as Y, ytdlp_run as R
 
-    # the reading, from answers as smflib/ytpages.py gives them
+    # the reading of the two forms doctor asks, from answers as smflib/ytpages.py gives them
     no, yes = {'ok': False, 'error': 'TransportError: x'}, {'ok': True, 'status': 200}
-    heads = ('sec_fetch_mode', 'accept_language', 'accept', 'user_agent')
-    names = (['as_ytdlp', 'plain_headers'] + [f'plain_plus_{h}' for h in heads] + [f'ytdlp_minus_{h}' for h in heads]
-             + ['plain_headers_again', 'as_ytdlp_again'])
-    both = ('plain_headers', 'plain_headers_again')
-    unread = ': the answers do not follow the headers in this run'
-
-    def answers(*answered):
-        return {'http_handler': 'Requests', 'forms': {n: (yes if n in answered else no) for n in names}}
-
+    neither = {'http_handler': 'Requests', 'forms': {'as_ytdlp': no, 'plain_headers': no}}
     assert D.page_forms_reading(None) is None and D.page_forms_reading({'skipped': 'x'}) is None
     assert D.page_forms_reading({'ok': False, 'error': 'yt-dlp cannot be used from this Python'}) is None
-    # only the first form was asked, or every form was answered: nothing to say
-    assert D.page_forms_facts({'http_handler': 'Requests', 'forms': {'as_ytdlp': yes}}) is None
-    assert D.page_forms_reading({'http_handler': 'Requests', 'forms': {'as_ytdlp': no}}) is None
-    assert D.page_forms_facts(answers(*names)) == {'theirs': 2, 'plain': 2, 'stops': [], 'frees': list(heads)}
-    assert D.page_forms_reading(answers(*names)) is None
-    # nothing is answered, the plain form only once, or yt-dlp's own both times while others are not: no header is named
-    said = D.page_forms_reading(answers())
-    assert 'HTTP handler here: Requests' in said and "answered 0 of 2 times with yt-dlp's own headers, 0 of 2 with two plain" in said, said
-    assert said.endswith(unread), said
-    assert D.page_forms_reading(answers('plain_headers', 'plain_plus_accept')).endswith('1 of 2 with two plain headers (User-Agent, Accept: */*)' + unread)
-    assert D.page_forms_reading(answers(*both, 'as_ytdlp', 'as_ytdlp_again', 'plain_plus_accept')).endswith(unread)
-    # one header is it: the plain request is not answered with it, and yt-dlp's set is answered without it
-    one = answers(*both, 'plain_plus_accept_language', 'plain_plus_accept', 'plain_plus_user_agent', 'ytdlp_minus_sec_fetch_mode')
-    assert D.page_forms_facts(one) == {'theirs': 0, 'plain': 2, 'stops': ['sec_fetch_mode'], 'frees': ['sec_fetch_mode']}
-    said = D.page_forms_reading(one)
-    assert ("each of these was not answered: Sec-Fetch-Mode: navigate. yt-dlp's set was answered without: Sec-Fetch-Mode: "
-            'navigate') in said and 'less sure' not in said, said
-    # two headers each stop it
-    said = D.page_forms_reading(answers(*both, 'plain_plus_accept', 'plain_plus_user_agent'))
-    assert ("was not answered: Sec-Fetch-Mode: navigate; Accept-Language. yt-dlp's set was not answered with any one header "
-            'left out') in said, said
-    # as on that Muse machine: yt-dlp's own request came the first time and not the second
-    said = D.page_forms_reading(answers(*both, 'as_ytdlp', 'plain_plus_accept'))
-    assert 'answered 1 of 2 times' in said and "yt-dlp's own came once, so what follows is less sure" in said, said
-    none_stops = D.page_forms_reading(answers(*both, *[f'plain_plus_{h}' for h in heads]))
-    assert "Each of yt-dlp's headers, added alone to the two plain ones, was answered" in none_stops, none_stops
+    assert D.page_forms_reading({'forms': {'as_ytdlp': no}}) is None                # the plain form was not asked
+    assert D.page_forms_reading({'forms': {'as_ytdlp': yes, 'plain_headers': yes}}) is None
+    said = D.page_forms_reading({'forms': {'as_ytdlp': no, 'plain_headers': yes}})
+    assert said.endswith("answered with the two plain headers, not with yt-dlp's own. Calls without a login carry the plain "
+                         'ones (ytdlp.headers)'), said
+    assert 'the other way round' in D.page_forms_reading({'forms': {'as_ytdlp': yes, 'plain_headers': no}})
+    assert D.page_forms_reading(neither).endswith("answered neither with yt-dlp's own headers nor with the two plain ones")
 
-    # the first answer when no redirect is followed
-    assert D.first_hop_reading(None) is None and D.first_hop_reading({'forms': {}}) is None
-    page = {'answered': True, 'status': 200}
-    assert D.first_hop_reading({'first_hop': {'ytdlp': page, 'plain': page}}) is None
-    said = D.first_hop_reading({'first_hop': {'ytdlp': {'answered': True, 'status': 302, 'to': 'www.google.com/sorry/index'}, 'plain': page}})
-    assert said.endswith("with yt-dlp's headers the first answer is HTTP 302 to www.google.com/sorry/index, with two plain headers HTTP 200"), said
-    said = D.first_hop_reading({'first_hop': {'ytdlp': {'answered': False, 'error': 'x'}, 'plain': page}})
-    assert 'the first answer is no answer, with two plain headers HTTP 200' in said, said
-
-    # the one call without a login: asked as a shot asks, with the User-Agent of ytdlp.user_agent, read like any call
+    # what a call without a login sends, and what ytdlp_run.py does with yt-dlp's table of default headers
     plain_cfg = copy.deepcopy(C.config())
     plain_cfg['tools']['ytdlp'] = []
     plain_cfg['ytdlp'].update(pace_s=0, ca_certs='system')
-    watch, ran = 'https://www.youtube.com/watch?v=GOODVIDEO01', []
+    theirs_cfg, program = copy.deepcopy(plain_cfg), copy.deepcopy(plain_cfg)
+    theirs_cfg['ytdlp']['headers'] = 'ytdlp'         # yt-dlp's own headers, as before
+    program['tools']['ytdlp'] = ['yt-dlp']           # a yt-dlp that is a program of its own
+    spec = Y.plain_headers(plain_cfg)
+    assert plain_cfg['ytdlp']['headers'] == 'plain' and Y.plain_headers(theirs_cfg) is None
+    assert spec == {'drop': ['Sec-Fetch-Mode', 'Accept-Language'], 'set': {'User-Agent': C.UA, 'Accept': '*/*'}}, spec
+    assert [Y.headers_mode(c) for c in (plain_cfg, theirs_cfg, program)] == ['plain', 'ytdlp', 'replaced']
+    table = {'User-Agent': 'theirs', 'Accept': 'text/html', 'Accept-Language': 'en', 'Sec-Fetch-Mode': 'navigate'}
+    assert R.edit(dict(table), spec) == {'User-Agent': C.UA, 'Accept': '*/*'} and R.edit(dict(table), None) == table
+    assert R.edit(dict(table), {'drop': ['Not-There'], 'set': {'X-New': 1}}) == dict(table, **{'X-New': '1'})
+    url0 = 'https://www.youtube.com/watch?v=GOODVIDEO01'
+    started = Y.cli(plain_cfg, ['-J', url0], plain=True)
+    assert started[:4] == [sys.executable, str(Y.LAUNCHER), '--smf-headers', json.dumps(spec, sort_keys=True)], started
+    assert '-m' not in started and '--add-headers' not in started and started[-2:] == ['-J', url0], started
+    assert Y.cli(plain_cfg, ['-J', url0])[:3] == [sys.executable, '-m', 'yt_dlp']               # any other call: yt-dlp as it is
+    assert Y.cli(theirs_cfg, ['-J', url0], plain=True) == Y.cli(theirs_cfg, ['-J', url0])
+    with_login = Y.cli(plain_cfg, ['-J', url0], cookies='jar.txt', plain=True)                  # a login keeps yt-dlp's own
+    assert with_login[:3] == [sys.executable, '-m', 'yt_dlp'] and '--smf-headers' not in with_login and '--cookies' in with_login
+    replaced = Y.cli(program, ['-J', url0], plain=True)
+    assert replaced[0] == 'yt-dlp' and [x for x in replaced if x.startswith(('User-Agent:', 'Accept:'))] == [
+        'User-Agent:' + C.UA, 'Accept:*/*'] and replaced.count('--add-headers') == 2, replaced
+
+    # the one call without a login of doctor: asked as a shot asks, read like any other call
+    watch, ran = url0, []
     bot = "ERROR: [youtube] x: Sign in to confirm you're not a bot. Use --cookies for authentication."
 
     def canned(rc, out='', err=''):
@@ -2764,31 +2754,21 @@ def test_watch_page_asked_the_way_ytdlp_asks():
             return {'rc': rc, 'out': out, 'err': err, 'timed_out': False, 'dur': 1.24}
         return run
 
-    def agent_sent(cmd):
-        return cmd[cmd.index('--add-headers') + 1] if '--add-headers' in cmd else None
-
-    assert plain_cfg['ytdlp']['user_agent'] == 'skill' and Y.user_agent(plain_cfg) == C.UA
-    assert Y.agent_args(plain_cfg) == ['--add-headers', 'User-Agent:' + C.UA]
     info = json.dumps({'formats': [{'format_id': '313', 'height': 2160, 'vcodec': 'vp9'}, {'format_id': '18', 'height': 360, 'vcodec': 'avc1'},
                                    {'format_id': 'sb0', 'height': 180, 'vcodec': 'none'}]})
     w = D.without_login(plain_cfg, watch, canned(0, info))
-    assert w == {'user_agent': C.UA, 'answer': 'ok', 'page': None, 's': 1.2, 'formats': 3, 'max_height': 2160}, w
-    assert ran[-1][:3] == [sys.executable, '-m', 'yt_dlp'] and agent_sent(ran[-1]) == 'User-Agent:' + C.UA, ran[-1]
-    assert '--cookies' not in ran[-1] and ran[-1][-3:] == ['-J', '--skip-download', watch], ran[-1]
+    assert w == {'headers': 'plain', 'answer': 'ok', 'page': None, 's': 1.2, 'formats': 3, 'max_height': 2160}, w
+    assert ran[-1] == Y.cli(plain_cfg, ['-J', '--skip-download', watch], plain=True) and '--cookies' not in ran[-1], ran[-1]
     assert not any(a.startswith('youtube:') for a in ran[-1])               # no client and no player named
     said = D.without_login_reading(w)
-    assert said.startswith('a YouTube call without a login, with the User-Agent of ytdlp.user_agent, was answered on this '
-                           'machine: 3 formats up to 2160p. Shots ask this way first') and 'cleared' not in said, said
+    assert said.startswith('a YouTube call without a login, with the two plain headers of ytdlp.headers, was answered on '
+                           'this machine: 3 formats up to 2160p. Shots ask this way first') and 'cleared' not in said, said
     assert 'was cleared, so the YouTube probe below started as a shot does' in D.without_login_reading(dict(w, memory_cleared=True))
-    # yt-dlp's own User-Agent when the setting is empty; any other text is sent as it is
-    theirs_cfg, custom_cfg = copy.deepcopy(plain_cfg), copy.deepcopy(plain_cfg)
-    theirs_cfg['ytdlp']['user_agent'], custom_cfg['ytdlp']['user_agent'] = '', 'Custom/1.0'
-    assert Y.agent_args(theirs_cfg) == [] and Y.agent_args(custom_cfg) == ['--add-headers', 'User-Agent:Custom/1.0']
     w = D.without_login(theirs_cfg, watch, canned(1, '', bot))
-    assert agent_sent(ran[-1]) is None and w['user_agent'] is None and w['answer'] == 'bot_check' and w['page'] is None, w
+    assert ran[-1][:3] == [sys.executable, '-m', 'yt_dlp'] and w['headers'] == 'ytdlp' and w['answer'] == 'bot_check' and w['page'] is None, w
     assert w['said'].startswith('ERROR: [youtube] x: Sign in to confirm') and 'warnings' not in w, w
     said = D.without_login_reading(w)
-    assert said.startswith("a YouTube call without a login, with yt-dlp's own User-Agent, got its watch page and was still refused"), said
+    assert said.startswith("a YouTube call without a login, with yt-dlp's own headers, got its watch page and was still refused"), said
     lost = ('WARNING: [youtube] x: Unable to download webpage: HTTP Error 429: Too Many Requests (caused by <HTTPError 429: '
             'Too Many Requests>)\n' + bot)
     w = D.without_login(plain_cfg, watch, canned(1, '', lost))
@@ -2797,10 +2777,8 @@ def test_watch_page_asked_the_way_ytdlp_asks():
     w = D.without_login(plain_cfg, watch, canned(1, '', 'ERROR: [youtube] x: Video unavailable'))
     assert w['answer'] == 'error' and D.without_login_reading(w).endswith('ended with error: ERROR: [youtube] x: Video unavailable'), w
     assert D.without_login_reading({'skipped': 'x'}) is None
-    # a yt-dlp that is a program of its own is asked the same way
-    program = copy.deepcopy(plain_cfg)
-    program['tools']['ytdlp'] = ['yt-dlp']
-    assert D.without_login(program, watch, canned(0, info))['answer'] == 'ok' and ran[-1][0] == 'yt-dlp' and agent_sent(ran[-1])
+    w = D.without_login(program, watch, canned(0, info))
+    assert w['headers'] == 'replaced' and ran[-1][0] == 'yt-dlp' and 'with User-Agent and Accept replaced' in D.without_login_reading(w), w
 
     # what yt-dlp said about the page inside its own call (as on that Muse machine: HTTP 429, then the retry cut off),
     # set against the page asked on its own a moment earlier
@@ -2830,7 +2808,7 @@ def test_watch_page_asked_the_way_ytdlp_asks():
                                 {'watch_page': {'ok': False}, 'through_ytdlp': {'skipped': 'x'}})
     assert 'YouTube answered it with HTTP 403; then it was not fetched (youtube.errors' in said, said
     assert 'Plain HTTP did not get it either (youtube_pages.watch_page). While' in said and 'not closed' not in said, said
-    said = D.watch_page_reading({'errors': None}, {'watch_page': {'ok': True}, 'through_ytdlp': answers()})
+    said = D.watch_page_reading({'errors': None}, {'watch_page': {'ok': True}, 'through_ytdlp': neither})
     assert said.startswith('yt-dlp did not get the watch page from this machine a short while ago') and 'Plain HTTP' not in said, said
     if importlib.util.find_spec('yt_dlp') is None:
         return 'SKIP: yt_dlp not installed (the requests themselves were not made)'
@@ -2859,7 +2837,7 @@ def test_watch_page_asked_the_way_ytdlp_asks():
             browser = h.get('Sec-Fetch-Mode') is not None
             if drop['when'] == 'sorry' and browser:
                 return self.empty(302, '/sorry/index?continue=x')
-            if {'never': False, 'sorry': False, 'first': len(seen) == 1, 'mode': browser}[drop['when']]:
+            if drop['when'] == 'mode' and browser:
                 self.close_connection = True         # the connection is closed without an answer, as that proxy did
                 return
             body = b'<html>ytInitialPlayerResponse = {};</html>'
@@ -2873,37 +2851,54 @@ def test_watch_page_asked_the_way_ytdlp_asks():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     cfg = copy.deepcopy(plain_cfg)
     url = f'http://127.0.0.1:{srv.server_address[1]}/watch?v=GOODVIDEO01'
+    heads = ('sec_fetch_mode', 'accept_language', 'accept', 'user_agent')
+    names = (['as_ytdlp', 'plain_headers'] + [f'plain_plus_{h}' for h in heads] + [f'ytdlp_minus_{h}' for h in heads]
+             + ['plain_headers_again', 'as_ytdlp_again'])
+    cut_at_mode = ['plain_headers', 'plain_plus_accept_language', 'plain_plus_accept', 'plain_plus_user_agent',
+                   'ytdlp_minus_sec_fetch_mode', 'plain_headers_again']
 
-    def forms(when):
+    def forms(when, everything=False):
+        """The helper as doctor runs it (two forms), or with --all (every form, then the first answer)."""
         seen.clear()
         sorry.clear()
         drop['when'] = when
-        t = D.ytdlp_page_forms(cfg, url)
+        if everything:
+            r = C.run([sys.executable, ROOT / 'scripts' / 'smflib' / 'ytpages.py', '--url', url, '--ua', C.UA, '--gap', 0, '--all'], 120)
+            t = json.loads([ln for ln in r['out'].splitlines() if ln.startswith('{')][-1])
+        else:
+            t = D.ytdlp_page_forms(cfg, url)
         assert t.get('ok') and t['yt_dlp'] and t['http_handler'] in ('Requests', 'Urllib'), t
         return t, [k for k, v in t['forms'].items() if v.get('ok')]
 
-    cut_at_mode = ['plain_headers', 'plain_plus_accept_language', 'plain_plus_accept', 'plain_plus_user_agent',
-                   'ytdlp_minus_sec_fetch_mode', 'plain_headers_again']
     try:
-        # every form is asked whatever the first one gets, one request per form, each with exactly the headers its
-        # name says and with what yt-dlp adds to the address; then the first answer, with yt-dlp's headers and plain
+        # doctor: two requests, with yt-dlp's own headers and with the plain two, each with what yt-dlp adds to the address
         t, ok = forms('never')
-        assert ok == names and list(t['forms']) == names and len(seen) == len(names) + 2, (list(t['forms']), len(seen))
-        assert D.page_forms_reading(t) is None and D.first_hop_reading(t) is None, t
+        assert ok == ['as_ytdlp', 'plain_headers'] and list(t['forms']) == ok and len(seen) == 2 and 'first_hop' not in t, t
+        assert D.page_forms_reading(t) is None
         row, theirs = t['forms']['as_ytdlp'], t['headers']['ytdlp']
         assert row['status'] == 200 and row['watch_page'] is True and row['bytes'] == 42, row
         assert set(theirs) == {'User-Agent', 'Accept', 'Accept-Language', 'Sec-Fetch-Mode'} and theirs['User-Agent'] != C.UA, theirs
-        assert t['agent_from'] in ('defaults', 'extractor'), t
-        assert t['headers']['plain'] == {'User-Agent': C.UA, 'Accept': '*/*'}, t['headers']
-        sent = dict(zip(names + ['hop_ytdlp', 'hop_plain'], seen))
+        assert t['agent_from'] in ('defaults', 'extractor') and t['headers']['plain'] == {'User-Agent': C.UA, 'Accept': '*/*'}, t
         plain = {'query': {'v': 'GOODVIDEO01', 'bpctr': '9999999999', 'has_verified': '1'}, 'agent': C.UA, 'mode': None,
                  'language': None, 'accept': '*/*'}
+        whole_set = dict(plain, agent=theirs['User-Agent'], mode='navigate', language=theirs['Accept-Language'], accept=theirs['Accept'])
+        assert seen == [whole_set, plain], seen
+        # a request that carries Sec-Fetch-Mode is cut off: the plain one comes, and the note says so
+        t, ok = forms('mode')
+        assert ok == ['plain_headers'] and t['forms']['as_ytdlp']['error'] and len(seen) == 2, t
+        assert D.page_forms_reading(t).endswith('Calls without a login carry the plain ones (ytdlp.headers)')
+
+        # by hand, --all: every form, one request each, with exactly the headers its name says; then the first answer
+        # with yt-dlp's headers and with the plain ones, no redirect followed
+        t, ok = forms('never', everything=True)
+        assert ok == names and list(t['forms']) == names and len(seen) == len(names) + 2, (list(t['forms']), len(seen))
+        sent, theirs = dict(zip(names + ['hop_ytdlp', 'hop_plain'], seen)), t['headers']['ytdlp']   # its User-Agent is drawn anew in every run
+        whole_set = dict(plain, agent=theirs['User-Agent'], mode='navigate', language=theirs['Accept-Language'], accept=theirs['Accept'])
         assert sent['plain_headers'] == plain and sent['plain_headers_again'] == plain, sent['plain_headers']
         assert sent['plain_plus_sec_fetch_mode'] == dict(plain, mode='navigate'), sent['plain_plus_sec_fetch_mode']
         assert sent['plain_plus_accept_language'] == dict(plain, language=theirs['Accept-Language'])
         assert sent['plain_plus_accept'] == dict(plain, accept=theirs['Accept'])
         assert sent['plain_plus_user_agent'] == dict(plain, agent=theirs['User-Agent'])
-        whole_set = dict(plain, agent=theirs['User-Agent'], mode='navigate', language=theirs['Accept-Language'], accept=theirs['Accept'])
         assert sent['as_ytdlp'] == whole_set and sent['as_ytdlp_again'] == whole_set, sent['as_ytdlp']
         assert sent['ytdlp_minus_sec_fetch_mode'] == dict(whole_set, mode=None)
         assert sent['ytdlp_minus_accept_language'] == dict(whole_set, language=None)
@@ -2912,38 +2907,23 @@ def test_watch_page_asked_the_way_ytdlp_asks():
         assert sent['hop_ytdlp'] == whole_set and sent['hop_plain'] == plain, (sent['hop_ytdlp'], sent['hop_plain'])
         hop = t['first_hop']
         assert hop['ytdlp']['answered'] and hop['ytdlp']['status'] == 200 and 'to' not in hop['ytdlp'] and hop['plain']['status'] == 200, hop
-
-        # a request that carries Sec-Fetch-Mode is cut off: every form without it is answered, and the note names it
-        t, ok = forms('mode')
-        assert ok == cut_at_mode and t['forms']['as_ytdlp']['error'], t
-        assert D.page_forms_facts(t) == {'theirs': 0, 'plain': 2, 'stops': ['sec_fetch_mode'], 'frees': ['sec_fetch_mode']}, t
-        assert "yt-dlp's set was answered without: Sec-Fetch-Mode: navigate" in D.page_forms_reading(t)
-        assert t['first_hop']['ytdlp']['answered'] is False and t['first_hop']['ytdlp']['error'], t['first_hop']
-        assert D.first_hop_reading(t).endswith('the first answer is no answer, with two plain headers HTTP 200')
-
+        t, ok = forms('mode', everything=True)
+        assert ok == cut_at_mode and t['first_hop']['ytdlp']['answered'] is False and t['first_hop']['plain']['status'] == 200, t
         # a request that looks like a browser's is sent on to a "sorry" page that answers 429: yt-dlp follows and
         # reports the 429; the first answer shows that the page itself was not refused but sent elsewhere
-        t, ok = forms('sorry')
+        t, ok = forms('sorry', everything=True)
         assert ok == cut_at_mode and t['forms']['as_ytdlp']['status'] == 429 and sorry, t['forms']['as_ytdlp']
-        port = srv.server_address[1]
         assert t['first_hop']['ytdlp'] == dict(t['first_hop']['ytdlp'], answered=True, status=302, to='127.0.0.1/sorry/index'), t['first_hop']
-        assert D.first_hop_reading(t).endswith('the first answer is HTTP 302 to 127.0.0.1/sorry/index, with two plain headers HTTP 200'), port
 
-        # cut off once: every later form is answered, the repeat of yt-dlp's own included
-        t, ok = forms('first')
-        said = D.page_forms_reading(t)
-        assert ok == names[1:] and 'answered 1 of 2 times' in said and 'less sure' in said, said
-
-        # yt-dlp itself, asked as a call without a login is: its request carries the skill's User-Agent and is
-        # otherwise yt-dlp's own
-        for extra, own in (([], False), (Y.agent_args(cfg), True)):
+        # yt-dlp itself, started as a call without a login is: through ytdlp_run.py its requests carry the two plain
+        # headers and nothing else of its defaults; started as it is, they carry its own
+        for as_plain, want in ((False, ('navigate', theirs['Accept-Language'], theirs['Accept'])), (True, (None, None, '*/*'))):
             seen.clear()
             drop['when'] = 'never'
-            r = C.run(Y.cli(cfg, extra + ['--proxy', '', url]), 60)
+            r = C.run(Y.cli(cfg, ['--proxy', '', url], plain=as_plain), 60)
             assert seen and r['rc'] != 0 and 'Unsupported URL' in r['err'], r      # the page came; it is no video page
-            assert all((s['mode'], s['language'], s['accept']) == ('navigate', theirs['Accept-Language'], theirs['Accept'])
-                       for s in seen), seen
-            assert all((s['agent'] == C.UA) == own for s in seen), (own, seen)
+            assert all((s['mode'], s['language'], s['accept']) == want for s in seen), (as_plain, seen)
+            assert all((s['agent'] == C.UA) == as_plain for s in seen), (as_plain, seen)
     finally:
         srv.shutdown()
         srv.server_close()

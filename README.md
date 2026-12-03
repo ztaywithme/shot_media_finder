@@ -243,7 +243,7 @@ Vì vậy mục `youtube_pages` có thêm `through_ytdlp`: trang xem video đư�
 
 Bản đầu của bước này (commit `f521010`) hỏi thêm năm dạng: qua bộ `urllib` của yt-dlp, bỏ hai tham số yt-dlp thêm vào địa chỉ, chỉ hai header thường, bỏ cookie đồng ý, và hỏi lại dạng đầu. Lần chạy trên Muse ở commit `0b3fec3` cho kết quả rõ: cả năm yêu cầu mang bộ header mặc định của yt-dlp đều bị ngắt kết nối, còn dạng chỉ có hai header thường (`User-Agent`, `Accept: */*`) được trả lời, nằm giữa chuỗi. HTTP thường ngay trước đó cũng được trả lời. Vậy bộ `requests`, hai tham số địa chỉ và cookie đồng ý không phải nguyên nhân; nguyên nhân nằm trong bốn header mặc định của yt-dlp. Gộp ba lần chạy trên Muse, yêu cầu mang bộ header đó chỉ được trả lời 1 trên khoảng 10 lần, yêu cầu hai header thường được trả lời 4 trên 4.
 
-Từ đó các dạng được viết lại để tách từng header. yt-dlp gửi bốn header mặc định: `User-Agent` (kiểu Chrome, chọn ngẫu nhiên mỗi lần chạy), `Accept` cho HTML, `Accept-Language` và `Sec-Fetch-Mode: navigate`. Doctor hỏi 12 dạng, mỗi dạng một yêu cầu:
+Từ đó các dạng được viết lại để tách từng header. yt-dlp gửi bốn header mặc định: `User-Agent` (kiểu Chrome, chọn ngẫu nhiên mỗi lần chạy), `Accept` cho HTML, `Accept-Language` và `Sec-Fetch-Mode: navigate`. Trình trợ giúp `scripts/smflib/ytpages.py` có 12 dạng, mỗi dạng một yêu cầu:
 
 | Dạng | Gửi gì |
 |---|---|
@@ -254,50 +254,50 @@ Từ đó các dạng được viết lại để tách từng header. yt-dlp g�
 | `plain_headers_again` | Hỏi lại dạng hai header thường, làm đối chứng ở cuối |
 | `as_ytdlp_again` | Hỏi lại dạng đầu |
 
-Mục `headers` ghi đúng các giá trị đã gửi. Ghi chú của doctor nêu mỗi bộ được trả lời mấy trên 2 lần. Nó chỉ nêu tên header khi cả hai lần đối chứng đều được trả lời và bộ của yt-dlp không được trả lời cả hai lần; nếu không, câu trả lời không đi theo header và ghi chú nói vậy.
+Sau 12 dạng là `first_hop`: cùng yêu cầu đó, một lần với bộ header của yt-dlp và một lần với hai header thường, gửi bằng `urllib` và không đi theo chuyển hướng, để thấy câu trả lời đầu tiên mà yt-dlp không báo. Mục `headers` ghi đúng các giá trị đã gửi; `http_handler` cho biết yt-dlp đi qua bộ mạng nào (`Requests` trên Muse).
 
-Sau 12 dạng là mục `first_hop`: cùng yêu cầu đó, một lần với bộ header của yt-dlp và một lần với hai header thường, gửi bằng `urllib` và không đi theo chuyển hướng. Mục này cho thấy câu trả lời đầu tiên của YouTube, thứ mà yt-dlp không báo: `status`, và `to` là nơi bị chuyển tới nếu có. Lý do: trang "sorry" của Google trả HTTP 429, nên nếu YouTube chuyển yêu cầu trông giống trình duyệt sang trang đó thì yt-dlp chỉ báo 429 hoặc mất kết nối, như đã thấy trên Muse. Đây mới là giả thuyết; `first_hop` để kiểm tra nó.
+#### Kết quả: không có header nào là thủ phạm duy nhất
 
-`http_handler` cho biết yt-dlp trên máy đó đi qua bộ nào (`Requests` trên Muse; `Urllib` khi máy không có `requests` đủ mới). Bước này chỉ chạy khi HTTP thường tải được trang.
+Hai lần chạy đủ 12 dạng trên Muse, cùng ngày 03/12/2026, cho hai bức tranh khác nhau:
 
-#### Kết quả: chỉ `User-Agent` gây ra
+| Dạng | Commit `3fd3f36` (yt-dlp chọn Chrome/155) | Commit `d381bcd` (yt-dlp chọn Chrome/152) |
+|---|---|---|
+| Hai header thường (2 lần) | Được trả lời cả 2 | Được trả lời cả 2 |
+| Thêm `Accept-Language` | Được trả lời | Được trả lời |
+| Thêm `Sec-Fetch-Mode` | Được trả lời | HTTP 429 |
+| Thêm `Accept` cho HTML | Được trả lời | HTTP 429 |
+| Thêm `User-Agent` của yt-dlp | Bị ngắt kết nối | HTTP 429 |
+| Bộ yt-dlp, thay `User-Agent` bằng của skill | Được trả lời | HTTP 429 |
+| Bộ yt-dlp nguyên vẹn (2 lần), và bớt một trong ba header kia | Bị ngắt kết nối | HTTP 429 hoặc bị ngắt kết nối |
 
-Lần chạy trên Muse ở commit `3fd3f36` (03/12/2026) tách được nguyên nhân. Mười bốn yêu cầu trang xem video chia đúng theo `User-Agent`, không lệch lần nào:
+Sau lần đầu, kết luận rút ra là chỉ `User-Agent` gây ra; lần thứ hai cho thấy kết luận đó vội. Điều đứng vững qua mọi lần chạy là: **yêu cầu chỉ có hai header thường luôn được trả lời** (13 yêu cầu trong 6 lần chạy doctor), còn hễ thêm thứ làm nó giống trình duyệt thì kết quả thất thường. `first_hop` cho thấy khi hỏng, kết nối bị ngắt ngay ở yêu cầu đầu, không có chuyển hướng. Chưa biết proxy của máy ảo hay YouTube là bên từ chối.
 
-| `User-Agent` | Kết quả |
-|---|---|
-| Của yt-dlp (lần đó là Chrome/155 trên Windows) | 7 trên 7 bị ngắt kết nối, kể cả `first_hop` |
-| Của skill (Chrome/126 trên Linux) | 7 trên 7 được trả lời |
+Lệnh yt-dlp thật cũng theo đúng điều đó: mang hai header thường thì được trả lời (commit `3fd3f36`: 60 định dạng, tới 2160p); chỉ thay `User-Agent` mà giữ ba header kia thì trang bị HTTP 429 và lệnh bị bot check (commit `d381bcd`).
 
-Ba header kia (`Sec-Fetch-Mode`, `Accept-Language`, `Accept`) không ảnh hưởng. `first_hop` cho thấy kết nối bị ngắt ngay ở yêu cầu đầu, không có chuyển hướng nào, nên giả thuyết về trang "sorry" ở trên là sai.
+#### Lệnh không đăng nhập mang hai header thường
 
-yt-dlp chọn ngẫu nhiên một phiên bản Chrome từ 151 đến 157 cho `User-Agent` mỗi lần chạy. Ở lần chạy trước nó chọn 151 và được trả lời; lần này chọn 155 và bị ngắt cả 7 lần. Nhiều khả năng đó là lý do các lần trước trông ngẫu nhiên, nhưng mới có một quan sát cho mỗi phiên bản. Chưa biết proxy của máy ảo hay YouTube là bên ngắt kết nối.
-
-Cũng trong lần chạy đó, một lệnh yt-dlp không đăng nhập mang `User-Agent` của skill được trả lời: 60 định dạng, tới 2160p.
-
-#### Lệnh không đăng nhập mang `User-Agent` của skill
-
-Từ đó cách hỏi YouTube đổi như sau:
-
-- **`ytdlp.user_agent`** trong `config/thresholds.yml`: `skill` (mặc định) là `User-Agent` mà skill dùng cho mọi yêu cầu của chính nó; để trống là dùng của yt-dlp; giá trị khác được gửi nguyên văn. Skill truyền nó bằng tùy chọn có sẵn `--add-headers` của yt-dlp.
-- **Chỉ lệnh không đăng nhập mang `User-Agent` này.** Lệnh có cookie giữ nguyên như trước, vì nó đang chạy ổn và chưa được thử với `User-Agent` khác.
+- **`ytdlp.headers`** trong `config/thresholds.yml`: `plain` (mặc định) là lệnh YouTube không đăng nhập gửi đúng hai header thường và bỏ hẳn phần còn lại của bộ mặc định; `ytdlp` là giữ bộ của yt-dlp.
+- **Cách làm:** dòng lệnh của yt-dlp thay được giá trị một header (`--add-headers`) nhưng không bỏ được header. Vì vậy lệnh không đăng nhập khởi động yt-dlp qua `scripts/smflib/ytdlp_run.py`: file này sửa bảng header mặc định của yt-dlp rồi chạy đúng dòng lệnh của yt-dlp; yt-dlp không bị sửa. Nếu `tools.ytdlp` trỏ tới một chương trình riêng thay cho module Python, skill chỉ thay được `User-Agent` và `Accept`; báo cáo ghi trường hợp đó là `replaced`.
+- **Lệnh có cookie giữ nguyên** bộ header của yt-dlp, vì nó đang chạy ổn và chưa được thử với bộ khác.
 - **Thứ tự:** hỏi không đăng nhập trước; cookie chỉ được hỏi khi lần đó hỏng. Sau một lần cookie được trả lời, cookie vẫn được hỏi trước trong 30 phút như cũ.
 - **Tải video:** nếu một lệnh tải hỏng khi không đăng nhập, vì lý do không phải bot check hay client sập, nó được hỏi lại một lần bằng cookie trước khi lỗi đó được coi là câu trả lời về video. Trước đây lỗi tải kết thúc luôn lệnh gọi, nên cookie không bao giờ đến lượt. Nếu máy không có cookie thì vẫn như cũ.
 
-File `scripts/smflib/ytdlp_run.py` của bản trước (sửa bảng header mặc định của yt-dlp để bỏ hẳn một header) đã bị gỡ: chỉ cần thay `User-Agent`, và dòng lệnh của yt-dlp làm được việc đó.
+Commit `d381bcd` từng gỡ `ytdlp_run.py` và chỉ thay `User-Agent` bằng `--add-headers`; lần chạy trên Muse ở bản đó cho thấy như vậy không đủ, nên file được đưa trở lại.
 
-#### Lần gọi không đăng nhập trong doctor
+#### Các bước kiểm tra trong doctor
 
-`youtube_pages.without_login` là đúng một lệnh yt-dlp đọc siêu dữ liệu, hỏi theo cách shot hỏi lần đầu: không cookie, `User-Agent` theo `ytdlp.user_agent`, không nêu client hay phiên bản player. Lệnh chạy ngay sau khi HTTP thường tải được trang, trước mọi yêu cầu khác tới YouTube trong bước này.
+`doctor.py full` làm ba việc trong mục `youtube_pages`, đều không đăng nhập:
 
-- `user_agent` là giá trị đã gửi (`null` là của yt-dlp).
-- `answer` là `ok` (kèm số định dạng và độ cao lớn nhất), `bot_check`, `reload_page`, `no_player`, `client_error`, `timeout` hoặc `error`. `page` cho biết trong lệnh đó yt-dlp có lấy được trang không.
-- Khi `answer` là `ok`, doctor xóa những gì máy còn nhớ từ lúc các lệnh như vậy hỏng (trang không tải được, hỏi cookie trước, IP đang bị nghỉ) và ghi `memory_cleared: true`. Nhờ vậy bước thử YouTube ngay sau đó bắt đầu như một shot: không đăng nhập trước.
-- `youtube.section_attempts` nay luôn có, để thấy đoạn 5 giây được tải bằng đường nào (ví dụ `direct: ok`, hoặc `direct: error` rồi `direct cookie 2: ok`).
+- **`watch_page`, `iframe_api`, `player_script`:** tải bằng HTTP thường, như đã mô tả ở trên.
+- **`without_login`:** đúng một lệnh yt-dlp đọc siêu dữ liệu, hỏi theo cách shot hỏi lần đầu (không cookie, header theo `ytdlp.headers`, không nêu client hay phiên bản player). Lệnh chạy ngay sau khi HTTP thường tải được trang.
+  - `headers` là `plain`, `replaced` hoặc `ytdlp`.
+  - `answer` là `ok` (kèm số định dạng và độ cao lớn nhất), `bot_check`, `reload_page`, `no_player`, `client_error`, `timeout` hoặc `error`. `page` cho biết trong lệnh đó yt-dlp có lấy được trang không.
+  - Khi `answer` là `ok`, doctor xóa những gì máy còn nhớ từ lúc các lệnh như vậy hỏng (trang không tải được, hỏi cookie trước, IP đang bị nghỉ) và ghi `memory_cleared: true`. Nhờ vậy bước thử YouTube ngay sau đó bắt đầu như một shot: không đăng nhập trước.
+- **`through_ytdlp`:** hai yêu cầu qua bộ mạng của yt-dlp, `as_ytdlp` và `plain_headers`, để theo dõi xem điều `ytdlp.headers` dựa vào còn đúng không. Ghi chú chỉ xuất hiện khi hai dạng cho kết quả khác nhau. Muốn xem đủ 12 dạng và `first_hop` thì chạy tay: `bash run smflib/ytpages.py --url <địa chỉ video> --all`.
 
-Lịch sử của bước này: bản `272a01e` chọn header theo kết quả các dạng thử và chạy yt-dlp nguyên trạng khi `as_ytdlp` được trả lời; lần chạy trên Muse rơi đúng trường hợp đó và lệnh lại mất trang. Bản `3fd3f36` cho lệnh luôn mang hai header thường qua `ytdlp_run.py`, và được trả lời.
+`youtube.section_attempts` nay luôn có, để thấy đoạn 5 giây được tải bằng đường nào (ví dụ `direct: ok`, hoặc `direct: error` rồi `direct cookie 2: ok`).
 
-Trên máy Windows, với yt-dlp 2026.11.23 và bộ `requests` như trên Muse: cả 12 dạng đều được YouTube trả lời, `first_hop` là HTTP 200 với cả hai bộ header. Lệnh không đăng nhập với `--add-headers User-Agent:…` trả 61 định dạng tới 2160p, và tải thử phần đầu một định dạng 480p thành công. Tải đoạn không đăng nhập trên Muse thì chưa được kiểm chứng ở thời điểm viết.
+Trên máy Windows, với yt-dlp 2026.11.23 và bộ `requests` như trên Muse: cả 12 dạng đều được YouTube trả lời, `first_hop` là HTTP 200 với cả hai bộ header. Lệnh không đăng nhập qua `ytdlp_run.py` gửi đúng hai header thường, trả 61 định dạng tới 2160p, và tải thử phần đầu một định dạng 480p thành công. Tải đoạn không đăng nhập trên Muse thì chưa được kiểm chứng ở thời điểm viết.
 
 Mục `youtube.errors` nay có cả khi lần hỏi cuối thành công, để xem được các lần hỏi trước đó đã nói gì.
 

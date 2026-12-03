@@ -116,11 +116,13 @@ ytdlp:
   block_cooldown_s: 300            # after a bot check / HTTP 429 YouTube is skipped for this long
   socket_timeout_s: 20
   extractor_retries: 1             # yt-dlp's own retries of a page it could not fetch (its default is 3)
-  # The User-Agent of YouTube calls without a login: skill = that of the skill's own fetches, "" = yt-dlp's own,
-  # anything else is sent as it is. yt-dlp's own is a Chrome one with a version drawn at random in every run; on a
-  # Muse machine (2026-12-03) the watch page was cut off with it and answered with the skill's (7 requests of 7 each
-  # way), and a call without a login that carried the skill's was answered. Calls with a login keep yt-dlp's own.
-  user_agent: skill
+  # The request headers of YouTube calls without a login: plain = the two of the skill's own fetches (its User-Agent
+  # and Accept: */*) and nothing else; ytdlp = yt-dlp's own defaults (a Chrome User-Agent with a version drawn at
+  # random in every run, Accept for HTML, Accept-Language, Sec-Fetch-Mode: navigate). On a Muse machine the watch
+  # page came with the plain two every time (13 requests in 6 runs) and a call without a login that carried them was
+  # answered; with yt-dlp's own it was cut off or got HTTP 429 nearly every time, and a call that only replaced the
+  # User-Agent got 429 (2026-12-03). Calls with a login keep yt-dlp's own. See scripts/smflib/ytdlp_run.py.
+  headers: plain
   # When the watch page cannot be fetched (the machine's proxy drops it, or YouTube answers it with HTTP 429) a call
   # with a login leaves the page out for this long and is asked first. A call without a login always asks for it: without the page
   # YouTube answers "Sign in to confirm you're not a bot" even to an address it has nothing against.
