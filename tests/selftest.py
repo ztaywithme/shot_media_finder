@@ -1051,8 +1051,11 @@ def test_finish_asks_for_unfinished_work():
     # straight after their metadata, and its result could not tell them from the one that was looked at.)
     rc, j = cli('shot.py', 'judge', '--cand', 'v08', '--stage', 'coarse', '--reject', 'OFF_INTENT')
     assert rc == 1 and j['error'] == 'obs_needed', 'a video that was looked at is rejected with a word on what was seen'
-    rc, j = cli('shot.py', 'judge', '--cand', 'v08', '--stage', 'coarse', '--reject', 'OFF_INTENT',
-                '--obs', 'a single-well deck on a bench; no second door anywhere')
+    said = ('a single-well deck on a bench; no second door anywhere. The camera stays wide on the whole rack for the '
+            'length of the video, and the only hand that enters the frame presses the power key of the amplifier above '
+            'the deck, never a key of the deck itself, so nothing here shows a cassette door at all')
+    assert len(said) > 250
+    rc, j = cli('shot.py', 'judge', '--cand', 'v08', '--stage', 'coarse', '--reject', 'OFF_INTENT', '--obs', said)
     assert rc == 0 and j['frames_seen'] is True and j['note'] is None, j
     rc, j = cli('shot.py', 'judge', '--cand', 'v09', '--stage', 'coarse', '--reject', 'OFF_INTENT')
     assert rc == 0 and j['frames_seen'] is False and 'by metadata' in j['note'], j
@@ -1076,7 +1079,7 @@ def test_finish_asks_for_unfinished_work():
         'judge:WRONG_SUBJECT (by title)', 'judge:OFF_INTENT (by title)'], r['rejected'][6:]
     assert (r['rejected_total'], r['rejected_by_metadata'], r['rejected_by_title']) == (12, 1, 4), r
     seen = {x['cand_id']: x.get('observation') for x in r['rejected']}       # what the judge said it saw travels along
-    assert seen['v08'] == 'a single-well deck on a bench; no second door anywhere' and seen['v09'] is None, seen
+    assert seen['v08'] == said and seen['v09'] is None, 'the whole sentence, not its first 200 characters'
 
     # Unread candidates whose titles name the shot's subject are not dismissed wholesale while there is time to look
     # at them. (Real shots closed with 91 and 150 s left after dismissing demos of the very machine they wanted.)

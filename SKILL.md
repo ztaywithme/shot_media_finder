@@ -49,7 +49,9 @@ Find one real video clip for a shot of a visual plan. If no clip passes, find on
 3. When someone in the video would say the subject or the action aloud, `video_subs.py --cand vNN --terms "name,action,other wording"`. Hits give spans to look at.
    Always do this for a shot that must show something being done (a key pressed or let up, a tape loaded, a needle lowered): a presenter names the step while doing it, and the sheets of step 4 are seconds apart, so a short action falls between their cells. A term matches whole words only: name the forms it is spoken in (`"pause,paused,release,released,let go"`). Put your windows of step 5 around the hits even when the coarse sheet shows nothing there; `video_fine.py` then shows that stretch second by second. `subtitles: none` or `unavailable` is not an error: go on with step 4.
 4. `video_coarse.py --cand vNN` (add `--spans a-b,c-d` for a long video, using chapters or subtitle spans). Read every sheet. Each cell is labelled with source seconds.
-5. Name up to 3 windows that could serve the shot: `shot.py judge --cand vNN --stage coarse --windows 120-140,300-318`. If nothing fits: `--reject WRONG_SUBJECT` (or another code).
+5. Name up to 3 windows that could serve the shot: `shot.py judge --cand vNN --stage coarse --windows 120-140,300-318`.
+   A stretch that shows what the line is about and breaks nothing the brief requires is a window, even when it misses part of `shot_idea`: an empty cassette well where a loaded one was wished, the other of two doors, a channel logo in a corner. It goes on to the fine frames and is scored in step 7; see "Required and hoped for" below.
+   Reject here (`--reject WRONG_SUBJECT` or another code, with `--obs`) only when no stretch of the video shows what the line is about, or when the video breaks something required.
 6. `video_fine.py --cand vNN`. You get one frame per second. A red cell marked CUT starts a new take. `takes` lists continuous takes and their length.
 7. Choose `--in` and `--out` inside one take, at least as long as `shot_needs_s` when the footage allows, then judge:
    `shot.py judge --cand vNN --stage final --in 124 --out 131.5 --nf 0.8 --fi 0.8 --eq 0.7 --tf 0.8 --usable-as representative --source-kind original --ai-imagery no --obs "what is seen"`
@@ -112,6 +114,19 @@ Hard codes (`--hard A,B`), each one rejects: `WRONG_SUBJECT`, `WRONG_MODEL`, `WR
 - No `era_level` in the brief (a shot that comes without a plan's evidence contract): `era` counts as required for evidence and representative shots.
 
 `must_show` is what the take has to show for the shot to make its point. `must_show_any` lists the forms it may take: one of them is enough.
+
+### Required and hoped for
+
+The brief separates what a take must have from what the plan hopes for.
+
+- Required: `hard_constraints`, `must_not`, `unit_must_avoid`, `must_show` (one form of `must_show_any`), the period when `era_level` is `required`, the exact item when `exact_required` is true. A take that breaks one of these is rejected with its hard code.
+- Hoped for: `shot_idea`, `framing`, `motion_intent`, `soft_prefs`. They describe the best take, not the only one.
+
+A take that has everything required and misses something hoped for is not rejected by hand. Judge it at the final stage: give the scores it deserves (`--nf` lower for what the idea loses, `--eq` for what the picture loses), the soft codes that apply (`WATERMARK` for a logo in a corner, `WEAK_COMPOSITION`, …), and say in `--obs` what is there and what is missing. The thresholds then decide, and whoever reads the result sees the score next to your words. Never raise a score to make such a take pass, and never reject it to spare the scoring.
+
+Two real shots ended with nothing this way: one wanted the second door of a two-well deck swinging shut on a cassette, and takes of that door closing on an empty well, and of the first door closing on a cassette, were rejected before they were scored; the other lost a car receding down a road at dusk to a channel logo in a corner.
+
+As a `--reject` code at the coarse stage, `OFF_INTENT` means one thing: no stretch of this video shows what the line is about.
 
 Soft codes (`--soft A,B`), each one lowers the score: `WATERMARK`, `BURNED_IN_TEXT`, `LOW_RESOLUTION`, `LITERAL_KEYWORD` (the picture is only the noun that is spoken, while the line means something else), `OFF_INTENT`, `WEAK_COMPOSITION`, `INSUFFICIENT_PROVENANCE`.
 
