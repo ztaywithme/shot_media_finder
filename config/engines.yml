@@ -88,6 +88,10 @@ video:
   # Videos read before the next search round is asked for (two more per media wanted beyond the first). It is not a
   # limit of the shot: after the last round the unread candidates are read while the clock allows.
   deep_read_max: 6
+  # Shots of one plan that may take their clip from the same source video (shots opened with --plan, results on this
+  # machine). A video that has that many is dropped from the search results of the next shot. 0 = no limit.
+  # Takes of one video never overlap, whatever this says.
+  max_shots_per_source: 2
   queries_per_round: 3
   # Round 2 is searched with queries the judge rewrote after seeing round 1, so it asks YouTube again, next to the
   # other sites. It used to ask only Vimeo, Dailymotion, Commons and archive.org: on a Muse machine (2026-12-03, a

@@ -404,20 +404,22 @@ def test_one_stretch_of_film_serves_one_shot_of_a_plan():
     plan = {'beats': [{'units': [
         {'unit_id': 'u1', 'shots': [dict(SHOT, shot_id=a), dict(SHOT, shot_id=b, allowed_sources=['youtube_real', 'archive_scan']),
                                     dict(SHOT, shot_id=c)]},
-        {'unit_id': 'u2', 'shots': [dict(SHOT, shot_id=d), dict(SHOT, shot_id='reuse_e')]}]}]}
+        {'unit_id': 'u2', 'shots': [dict(SHOT, shot_id=d), dict(SHOT, shot_id='reuse_e'), dict(SHOT, shot_id='reuse_f')]}]}]}
     plan_file = TMP / 'reuse_plan.json'
     plan_file.write_text(json.dumps(plan), encoding='utf-8')
     video = 'https://www.youtube.com/watch?v=AAAAAAAAAAA'
 
-    def clip(t0, t1):
-        return {'kind': 'video', 'key': f'yt:AAAAAAAAAAA@{t0}-{t1}', 'in_s': t0, 'out_s': t1, 'source_url': video, 'title': 'Deck demo'}
+    def clip(t0, t1, vid='AAAAAAAAAAA'):
+        return {'kind': 'video', 'key': f'yt:{vid}@{t0}-{t1}', 'in_s': t0, 'out_s': t1, 'title': 'Deck demo',
+                'source_url': f'https://www.youtube.com/watch?v={vid}'}
 
     # what the other shots of the plan ended with; an alternate beyond the wanted number was not chosen
     results = {a: {'status': 'video', 'wanted': 1, 'media': clip(87.5, 93.2), 'alternates': [clip(200.0, 206.0)]},
                c: {'status': 'image', 'wanted': 1, 'media': {'kind': 'image', 'key': 'img:ffffffffffffffff', 'title': 'Den',
                                                              'source_url': 'https://a.org/one.jpg'}},
-               d: {'status': 'video', 'wanted': 1, 'media': clip(300.0, 306.0)},
-               'reuse_e': {'status': 'not_found', 'wanted': 1, 'media': None},
+               d: {'status': 'video', 'wanted': 1, 'media': clip(300.0, 306.0, 'FULLVIDEO01')},     # two shots have
+               'reuse_e': {'status': 'video', 'wanted': 1, 'media': clip(10.0, 16.0, 'FULLVIDEO01')},  # this video
+               'reuse_f': {'status': 'not_found', 'wanted': 1, 'media': None},
                b: {'status': 'video', 'wanted': 1, 'media': clip(95.0, 99.0)}}     # this shot's own earlier result
     for sid, r in results.items():
         C.write_json(SS.shot_dir(sid) / 'result.json', dict(r, shot_id=sid))
@@ -441,7 +443,7 @@ def test_one_stretch_of_film_serves_one_shot_of_a_plan():
     try:
         base = f'http://127.0.0.1:{srv.server_address[1]}'
         rc, j = cli('shot.py', 'begin', '--plan', plan_file, '--shot-id', b, '--min-media', 1)
-        assert rc == 0 and j['lanes'] == ['video', 'image'] and j['media_of_other_shots'] == 3, j
+        assert rc == 0 and j['lanes'] == ['video', 'image'] and j['media_of_other_shots'] == 4, j
         # the brief names those of the shot's own unit; the scripts check all of them
         assert j['brief']['used_by_other_shots'] == [
             {'shot_id': a, 'kind': 'video', 'title': 'Deck demo', 'url': video, 'in_s': 87.5, 'out_s': 93.2},
@@ -463,6 +465,11 @@ def test_one_stretch_of_film_serves_one_shot_of_a_plan():
                     'url': video, 'title': 'Deck demo', 'duration_s': 600, 'coarse': {'mode': 'storyboard'}, 'fine': fine},
             'v02': {'cand_id': 'v02', 'lane': 'video', 'state': 'coarse', 'key': 'yt:AAAAAAAAAAA', 'duration_s': 600,
                     'url': video, 'title': 'Deck demo', 'coarse': {'mode': 'storyboard'}},
+            'v03': {'cand_id': 'v03', 'lane': 'video', 'state': 'new', 'key': 'yt:FULLVIDEO01', 'title': 'Deck demo',
+                    'url': 'https://www.youtube.com/watch?v=FULLVIDEO01'},
+            'v04': {'cand_id': 'v04', 'lane': 'video', 'state': 'fine', 'key': 'yt:FULLVIDEO01', 'max_height': 1080,
+                    'url': 'https://www.youtube.com/watch?v=FULLVIDEO01', 'title': 'Deck demo', 'duration_s': 600,
+                    'coarse': {'mode': 'storyboard'}, 'fine': fine},
             'i01': image('i01', 'https://b.org/same-picture.jpg', 0xfffffffffffffffe),     # one bit from the used one
             'i02': image('i02', 'https://a.org/one.jpg', 0x00ff00ff00ff00ff),              # its very address
             'i03': image('i03', 'https://b.org/other.jpg', 0x0f0f0f0f0f0f0f0f),
@@ -473,8 +480,7 @@ def test_one_stretch_of_film_serves_one_shot_of_a_plan():
         put_state(b, st)
 
         rc, j = cli('shot.py', 'judge', '--cand', 'v02', '--stage', 'coarse', '--windows', '85-100')
-        assert rc == 0 and j['used_in_other_shots'] == [{'shot_id': a, 'in_s': 87.5, 'out_s': 93.2},
-                                                        {'shot_id': d, 'in_s': 300.0, 'out_s': 306.0}], j
+        assert rc == 0 and j['used_in_other_shots'] == [{'shot_id': a, 'in_s': 87.5, 'out_s': 93.2}], j
         assert 'outside' in j['note'], j
         final = ['--stage', 'final', '--nf', .8, '--fi', .8, '--eq', .7, '--tf', .8, '--usable-as', 'representative',
                  '--source-kind', 'original', '--ai-imagery', 'no', '--obs', 'two wells turning']
@@ -484,6 +490,21 @@ def test_one_stretch_of_film_serves_one_shot_of_a_plan():
         assert state_of(b)['cands']['v01']['state'] == 'fine', 'a refused take leaves the candidate as it was'
         rc, j = cli('shot.py', 'judge', '--cand', 'v01', '--in', 93.3, '--out', 100.5, *final)   # the same video, later
         assert rc == 0 and j['verdict']['accepted'], j
+
+        # One source video serves two shots of a plan at most (video.max_shots_per_source). Three shots within 37 s
+        # of a film had taken 21 s of one 113-second video, none of it overlapping.
+        s = SS.load(b, tick=False)
+        assert s.cfg['video']['max_shots_per_source'] == 2
+        assert s.source_full('yt:FULLVIDEO01') == [d, 'reuse_e'] and s.source_full('yt:AAAAAAAAAAA') == []
+        kept, dropped = s.without_used_up([{'key': 'yt:FULLVIDEO01'}, {'key': 'yt:AAAAAAAAAAA'}, {'key': 'yt:NEWVIDEO001'}])
+        assert dropped == 1 and [x['key'] for x in kept] == ['yt:AAAAAAAAAAA', 'yt:NEWVIDEO001'], 'the search drops it'
+        rc, j = cli('video_meta.py', '--cand', 'v03')     # one that is in the state already is not read: no call is made
+        assert rc == 0 and j['videos'] == [{'id': 'v03', 'rejected': 'source_used_in_2_shots',
+                                            'used_in_shots': [d, 'reuse_e']}], j
+        rc, j = cli('shot.py', 'judge', '--cand', 'v04', '--in', 100, '--out', 106, *final)
+        assert rc == 1 and (j['error'], j['shots']) == ('source_used_in_other_shots', [d, 'reuse_e']), j
+        steps = [x['note'] for x in state_of(b)['steps'] if x['step'] == 'video_meta']
+        assert steps == ['0 read, 1 used up by other shots'], steps
 
         rc, j = cli('image_thumbs.py')                    # a picture another shot has is not laid out again
         assert rc == 0 and (j['thumbnails'], j['used_in_other_shots']) == (1, 1) and j['candidates'][0]['id'] == 'i11', j
@@ -1015,8 +1036,8 @@ def test_finish_asks_for_unfinished_work():
              'title': f'deck demo {n}', 'url': f'https://www.youtube.com/watch?v=BBBBBBBBB{n:02d}'}
         if n in (2, 10, 11, 12):
             c['state'] = 'new'
-        elif n == 8:                                     # its sheets were made: the judge has seen frames
-            c.update(state='coarse', coarse={'mode': 'storyboard', 'step_s': 5.0, 'sheets': []})
+        elif n == 8:                                     # fine frames were made, without a coarse pass: frames were seen
+            c.update(state='fine', fine=[{'t0': 90.0, 't1': 110.0, 'cuts': [], 'takes': [[90, 110, 20]]}])
         elif n == 9:                                     # its metadata was read, no sheet was made
             c['state'] = 'meta'
         else:

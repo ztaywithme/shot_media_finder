@@ -281,6 +281,20 @@ class Shot:
                 out.append({'shot_id': u.get('shot_id'), 'in_s': u['in_s'], 'out_s': u['out_s']})
         return out
 
+    def source_full(self, key):
+        """The other shots of the plan that already have a clip of this video, when they are as many as one source
+        video may serve (video.max_shots_per_source); else []. Three shots within 37 s of a film had taken 21 s of
+        one 113-second video: nothing overlapped, and the film leaned on one small channel's work."""
+        cap = int(self.cfg['video'].get('max_shots_per_source') or 0)
+        shots = sorted({str(u.get('shot_id')) for u in self.d.get('used_elsewhere') or []
+                        if u.get('kind') == VIDEO and key and u.get('key') == key})
+        return shots if cap and len(shots) >= cap else []
+
+    def without_used_up(self, cands):
+        """Video candidates without those whose video is full (source_full). → (kept, number dropped)"""
+        kept = [c for c in cands if not self.source_full(c.get('key'))]
+        return kept, len(cands) - len(kept)
+
     def used_picture(self, dhash, urls, max_bits):
         """The other shot of the plan that already has this picture: the same address, or the same picture by its
         hash (at most max_bits apart). → shot id or None"""

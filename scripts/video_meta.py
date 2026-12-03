@@ -91,6 +91,12 @@ def main():
         out = []
         for cid in ids:
             c = s.cand(cid)
+            full = s.source_full(c.get('key'))
+            if full:                                     # the video serves enough shots of the plan: not read at all
+                why = f'source_used_in_{len(full)}_shots'
+                c.update(state='rejected', reject_reason=why)
+                out.append({'id': cid, 'rejected': why, 'used_in_shots': full})
+                continue
             # one read: the wait between two YouTube calls, then the call itself
             need = 8 + (float(cfg['ytdlp'].get('pace_s') or 0) if Y.is_youtube(c['url']) else 0)
             if st.left() < need:
@@ -122,7 +128,9 @@ def main():
             out.append(p)
         blocked_now = any(o.get('error') == 'source_blocked' for o in out)
         unread = [o['id'] for o in out if o.get('skipped')]
-        st.note = f'{len(out) - len(unread)} read' + (f', {len(unread)} left unread' if unread else '')
+        used_up = len([o for o in out if o.get('used_in_shots')])
+        st.note = (f'{len(out) - len(unread) - used_up} read' + (f', {len(unread)} left unread' if unread else '')
+                   + (f', {used_up} used up by other shots' if used_up else ''))
         ok_ids = [o['id'] for o in out if not o.get('error') and not o.get('rejected') and not o.get('skipped')]
         nxt = (f'video_subs.py --cand {ok_ids[0]} --terms "…" (when someone in the video would say the subject or the '
                f'action aloud: always for a shot that must show something being done), then video_coarse.py --cand '

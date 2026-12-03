@@ -425,6 +425,8 @@ Cùng plan, mỗi shot 1 media, chỉ lane video, 03/12/2026.
 | 25 (`b001_u06_s05`) | `e24754b` | `not_found` |
 | 25, tìm lại | `bf391d1` | `not_found` |
 | 85 (`b004_u03_s05`) | `804bd42` | clip, điểm 0,727, từ lượt 1; cùng video với shot 82 |
+| 85, tìm lại | `67a1994` | clip từ cùng video, đoạn không còn chồng lên shot 82 |
+| 87 (`b004_u04_s02`) | `67a1994` | clip, điểm 0,723, lại từ video đó |
 
 **YouTube không cần đăng nhập trong shot thật.** Mục `youtube` của hai lần chạy ở `e24754b` ghi 14 lần hỏi (10 và 4), tất cả `without_login`, không bot check, không lần nào dùng cookie. Đường lùi sang cookie vì thế vẫn chưa chạy thật lần nào.
 
@@ -454,10 +456,18 @@ Nay `shot.py begin --plan …` đọc kết quả của các shot khác trong pl
 - **Ảnh:** ảnh mà shot khác đã có (cùng địa chỉ, hoặc cùng ảnh theo mã băm) không được bày lên tấm thumbnail nữa và bị `judge` từ chối (`picture_used_in_another_shot`).
 - **Báo trước:** `brief.used_by_other_shots` nêu media của các shot cùng unit; `video_meta.py` và `judge --stage coarse` nêu `used_in_other_shots`, các khoảng đã dùng của video đang đọc.
 - "Tìm lại shot x" không tính kết quả cũ của chính shot đó. Media dự phòng nằm ngoài số lượng được yêu cầu không tính là đã dùng.
+- **Mỗi video nguồn phục vụ tối đa hai shot của plan** (`video.max_shots_per_source` trong `config/engines.yml`; 0 là không giới hạn). Video đã đủ số shot thì bị bỏ khỏi kết quả tìm kiếm của shot kế tiếp (`dropped.source_used_up`), `video_meta.py` loại nó mà không đọc, và `judge` từ chối nó (`source_used_in_other_shots`).
 
 Giới hạn: quy tắc chỉ thấy các shot đã chạy trên cùng máy Muse, và chỉ áp dụng khi shot được mở từ plan (`--plan`), không áp dụng cho shot giao bằng file riêng. Kết quả đã có không tự đổi: muốn shot 85 hết trùng thì phải "Tìm lại shot 85". Thư mục trạng thái nhận ra shot bằng `shot_id`, nên hai plan khác nhau dùng chung `shot_id` trên một máy sẽ lẫn kết quả của nhau; điều này có từ trước và chưa sửa.
 
-Chưa kiểm chứng trên Muse.
+Đã chạy trên Muse ở commit `67a1994`:
+
+- "Tìm lại shot 85" cho clip ở giây 95,5–104,0 của cùng video, ngoài đoạn của shot 82; Muse đi thẳng tới video mà brief nêu tên, không xem ứng viên nào khác.
+- Shot 87 (unit khác) cũng lấy video đó, giây 40,0–47,0, ngoài cả hai đoạn kia: việc kiểm tra trên cả plan chạy đúng.
+
+Sau hai lần đó, ba shot nằm trong 37 giây phim lấy 21 giây từ một video dài 113 giây của một kênh nhỏ. Không khung hình nào trùng, nhưng người xem thấy cùng một cảnh ba lần và phim dựa nhiều vào một nguồn; mức trần hai shot mỗi video được thêm vì vậy. Mức trần chưa chạy trên Muse. Trên máy Windows, bước tìm kiếm thật của shot 87 (SearXNG tại chỗ) cho 24 ứng viên, trong đó có đúng video ấy; khi thư mục trạng thái có kết quả của shot 82 và 85 thì còn 23 ứng viên, `dropped.source_used_up` là 1 và ứng viên vắng mặt chính là video ấy. Với kết quả đang có, shot 87 phải được "Tìm lại" thì mới đổi sang video khác.
+
+Lần chạy shot 87 cũng cho thấy hướng dẫn "luôn đọc phụ đề cho shot đòi một hành động" chưa được làm theo đều: Muse không chạy `video_subs.py` dù video được chọn có phụ đề tự động. Chưa sửa.
 
 ## Chạy bài thử
 

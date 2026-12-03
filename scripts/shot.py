@@ -325,7 +325,10 @@ def cmd_plan(args):
 def unseen_mark(c):
     """What a video's reject reason ends in when no frame of it was looked at: it was ruled out by its title (never
     read) or by its metadata (read, but no sheet was made). '' when its frames were seen, and for pictures."""
-    if c.get('lane') != SS.VIDEO or c.get('coarse'):
+    # frames are seen on the sheets of video_coarse.py or on those of video_fine.py: windows can be named without a
+    # coarse pass (around subtitle hits, beside a stretch another shot has), and a real shot went from the metadata
+    # straight to the fine frames
+    if c.get('lane') != SS.VIDEO or c.get('coarse') or c.get('fine'):
         return ''
     return ' (by title)' if c.get('state') == 'new' else ' (by metadata)'
 
@@ -487,6 +490,12 @@ def cmd_judge(args):
                         'hint': 'Choose --in/--out inside one continuous take, or add --allow-cut when the cut is intended.'},
                        SS.EXIT_ERROR)
             b = min(b, a + float(cfg['video']['clip_max_s']))
+            full = s.source_full(c['key'])
+            if full:                                 # one source video serves a few shots of a plan, not many
+                c.update(state='rejected', reject_reason=f'source_used_in_{len(full)}_shots')
+                s.emit({'ok': False, 'error': 'source_used_in_other_shots', 'shots': full,
+                        'hint': 'This video already serves as many shots of the plan as one source may '
+                                '(video.max_shots_per_source). Go on to another video.'}, SS.EXIT_ERROR)
             clash = s.used_takes(c['key'], a, b)
             if clash:                                # one stretch of film does not serve two shots of a plan
                 s.emit({'ok': False, 'error': 'take_used_in_another_shot', 'used': clash,

@@ -298,6 +298,14 @@ def main():
             allowed_hosts=cfg['video']['allowed_hosts'] if lane == SS.VIDEO else None,
             shot_dur=(shot.get('dur') or shot.get('target_s')) if lane == SS.VIDEO else None, limits=limits)
         if lane == SS.VIDEO:
+            # a video that already serves as many shots of the plan as one source may is not offered again
+            offered = kept
+            kept, used_up = s.without_used_up(offered)
+            if used_up:
+                dropped['source_used_up'] = used_up
+                for c in offered:                    # kept_per_engine counts what is left
+                    if c not in kept and count.get(c.get('engine')):
+                        count[c['engine']] -= 1
             kept = searx.rank_videos(kept, searx.tokens((shot.get('subject') or {}).get('entity'), shot.get('shot_idea'),
                                                         *queries))
         ids = [s.new_cand(lane, round=rnd, **c) for c in kept]
