@@ -201,29 +201,46 @@ def find(queries, cfg, left):
     if held:
         return [], dict(info, reason=held[0], paused_min=held[1])
     todo = [q for q in queries if q][:max(1, int(bc['queries']))]
-    t = min(float(bc['timeout_s']), float(left()) - 2)
-    if not todo or t < 4:
+
+    def time_for_one():
+        return min(float(bc['timeout_s']), float(left()) - 2)
+
+    if not todo or time_for_one() < 4:
         return [], dict(info, reason='no_time' if todo else 'no_queries')
 
     def one(q):
-        try:
-            found, cached = search(q, cfg, t)
-            return q, found, cached, None
-        except Failure as e:
-            return q, [], False, e
+        """→ (query, rows, from cache, Failure or None, sent again: bool). A request that got no answer is sent once
+        more when the step has the time: on a Muse machine the first request to Pexels ran into its timeout, and the
+        two sent a minute later were answered at once."""
+        again = False
+        while True:
+            try:
+                found, cached = search(q, cfg, time_for_one())
+                return q, found, cached, None, again
+            except Failure as e:
+                if e.kind != 'unreachable' or again or time_for_one() < 4:
+                    return q, [], False, e, again
+                again = True
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(todo)) as ex:
         answers = list(ex.map(one, todo))
-    fails = [e for _q, _r, _c, e in answers if e]
-    good = [(q, r, c) for q, r, c, e in answers if not e]
+    fails = [a[3] for a in answers if a[3]]
+    good = [a[:3] for a in answers if not a[3]]
+    retried = sum(1 for a in answers if a[4])
     if fails:
-        e = fails[0]
-        wait = float(bc['cooldown_s']) if e.kind in ('rate_limit', 'bad_key') else float(bc['retry_s'])
-        pause(e.kind, e.detail, wait)
-        info.update(reason=e.kind, detail=e.detail or None, paused_min=max(1, round(wait / 60)))
+        refused = [e for e in fails if e.kind in ('rate_limit', 'bad_key')]
+        e = (refused or fails)[0]
+        info.update(reason=e.kind, detail=e.detail or None)
+        # A refusal pauses the service for long. Any other failure pauses it for a short while, and only when no
+        # query of this round got through: a service that answered the query next to it is there.
+        if refused or not good:
+            wait = float(bc['cooldown_s'] if refused else bc['retry_s'])
+            pause(e.kind, e.detail, wait)
+            info['paused_min'] = max(1, round(wait / 60))
+    info['retried'] = retried or None
     if not good:
         return [], {a: b for a, b in info.items() if b is not None}
-    info.update(used=True, searches=sum(1 for _q, _r, c in good if not c) + len(fails),
+    info.update(used=True, searches=sum(1 for _q, _r, c in good if not c) + len(fails) + retried,
                 cached=sum(1 for _q, _r, c in good if c) or None, results=sum(len(r) for _q, r, _c in good))
     return [(q, r) for q, r, _c in good], {a: b for a, b in info.items() if b is not None}
 
@@ -254,21 +271,35 @@ def state_word(cfg):
 
 def doctor(cfg, query=None):
     """Can this machine use Pexels? One live search, then the first bytes of one clip file (the files come from
-    another host than the search). A search that works ends a pause."""
+    another host than the search). A search that works ends a pause.
+
+    One request without an answer is no verdict: it is sent a second time, as find() does. (On a Muse machine the
+    probe's only request timed out and the report said the search does not work; the shot run right after it got
+    its clip from Pexels.) `first_try` tells of a first request that failed before the second was answered."""
     bc = settings(cfg)
     out = {'enabled': bool(bc.get('enabled', True)), 'keys': len(keys())}
     if not out['enabled'] or not out['keys']:
         return out
     q = query or bc['doctor_query']
-    try:
+    found, failed, took = None, [], 0.0
+    for _try in (1, 2):
         t0 = time.monotonic()
-        found, _cached = search(q, cfg, float(bc['timeout_s']), cache=False)
-        out.update(ok=True, query=q, results=len(found), seconds=round(time.monotonic() - t0, 1),
-                   first=(found[0]['title'][:70] if found else None))
-        block_file().unlink(missing_ok=True)
-    except Failure as e:
-        out.update(ok=False, error=e.kind, detail=e.detail or None)
+        try:
+            found, _cached = search(q, cfg, float(bc['timeout_s']), cache=False)
+            took = round(time.monotonic() - t0, 1)
+            break
+        except Failure as e:
+            failed.append({'error': e.kind, 'detail': e.detail or None, 'seconds': round(time.monotonic() - t0, 1)})
+            if e.kind != 'unreachable':
+                break
+    if found is None:
+        out.update(ok=False, error=failed[-1]['error'], detail=failed[-1]['detail'], tries=len(failed),
+                   seconds=[f['seconds'] for f in failed])
         return out
+    out.update(ok=True, query=q, results=len(found), seconds=took, first=(found[0]['title'][:70] if found else None))
+    if failed:
+        out['first_try'] = {a: b for a, b in failed[0].items() if b is not None}
+    block_file().unlink(missing_ok=True)
     if found:
         small = stock.pick(found[0]['_info']['direct_files'], 240)
         try:

@@ -859,13 +859,21 @@ def main():
             report.setdefault('notes', []).append(
                 'no Pexels key in <state>/pexels_key.txt: shots whose plan allows `stock_video` get no stock footage')
         elif stock_px.get('ok') is False:
+            tries = int(stock_px.get('tries') or 1)
             report.setdefault('notes', []).append(
                 f"Pexels' video search does not work here: {stock_px.get('error')}"
-                + (f" ({stock_px['detail']})" if stock_px.get('detail') else ''))
+                + (f" ({stock_px['detail']})" if stock_px.get('detail') else '')
+                + (f', in {tries} tries' if tries > 1 else ''))
         elif (stock_px.get('file') or {}).get('ok') is False:
             report.setdefault('notes', []).append(
                 f"Pexels answers the search, but its clip files cannot be fetched from this machine: "
                 f"{stock_px['file'].get('error')}")
+        elif stock_px.get('first_try'):
+            ft = stock_px['first_try']
+            report.setdefault('notes', []).append(
+                f"Pexels' video search answered on the second try only (the first: {ft.get('error')}"
+                + (f" ({ft['detail']})" if ft.get('detail') else '') + f" after {ft.get('seconds')} s); a shot sends "
+                'such a search a second time as well')
         from smflib import ytproxy
         if ytproxy.lines():
             # can this machine use the proxies of <state>/proxies.txt at all? Nothing is sent to YouTube for this

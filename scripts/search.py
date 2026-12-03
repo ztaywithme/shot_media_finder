@@ -370,7 +370,7 @@ def main():
             if stock_info.get('used'):
                 stock_info['kept'] = count.get(pexels.ENGINE, 0)
             L.setdefault('stock', []).append({'round': rnd, **{k: stock_info[k] for k in
-                                                              ('source', 'used', 'reason', 'searches', 'kept')
+                                                              ('source', 'used', 'reason', 'searches', 'retried', 'kept')
                                                               if k in stock_info}})
 
         if off_query:

@@ -2098,7 +2098,7 @@ def test_stock_footage_from_pexels():
     import urllib.parse
     close_active()
     good, bad, limited = 'G' * 56, 'B' * 56, 'L' * 56
-    seen = {'api': [], 'files': []}
+    seen = {'api': [], 'files': [], 'dropped': []}
 
     class H(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -2117,6 +2117,13 @@ def test_stock_footage_from_pexels():
             elif u.path == '/videos/search':                         # Pexels' search
                 key = self.headers.get('Authorization') or ''
                 seen['api'].append((key, urllib.parse.parse_qs(u.query)))
+                # a request that gets no answer: every one of a query with "dead" in it, the first one of a query
+                # with "slow" in it
+                asked = urllib.parse.parse_qs(u.query).get('query', [''])[0]
+                if 'dead' in asked or ('slow' in asked and asked not in seen['dropped']):
+                    seen['dropped'].append(asked)
+                    self.close_connection = True
+                    return
                 if key == limited:
                     code, body = 429, json.dumps({'error': 'Rate limit exceeded'}).encode()
                 elif key != good:
@@ -2244,6 +2251,52 @@ def test_stock_footage_from_pexels():
         rc, j = cli('search.py', '--lane', 'video', env=env)
         assert rc == 0 and j['stock'] == {'source': 'pexels', 'used': False, 'reason': 'no_key'} and len(seen['api']) == calls, j
         assert cli('shot.py', 'finish', '--force', env=env)[0] == 0
+
+        # A request without an answer is sent once more. (On a Muse machine the first request to Pexels timed out;
+        # the two of the shot that ran a minute later were answered at once.)
+        env['PEXELS_API_KEY'] = good
+        block = st_dir / 'pexels_block.json'
+        flaky = dict(road, shot_id='stock_s05', allowed_sources=['stock_video', 'youtube_real'],
+                     search_hints=['slow country road evening', 'red car far away'])
+        assert cli('shot.py', 'begin', '--shot', shot_file(flaky), env=env)[0] == 0
+        rc, j = cli('search.py', '--lane', 'video', env=env)
+        got = j['stock']
+        assert rc == 0 and (got['used'], got['searches'], got['retried'], got['results']) == (True, 3, 1, 4), got
+        assert 'reason' not in got and 'paused_min' not in got, got
+        assert sorted(q['query'][0] for _k, q in seen['api'][calls:]) == ['red car far away'] + ['slow country road evening'] * 2
+        assert not block.exists(), 'a second try that was answered pauses nothing'
+        # one query never gets an answer, the one next to it does: the service is there, so it is not paused
+        calls = len(seen['api'])
+        rc, j = cli('search.py', '--lane', 'video', '--queries', 'dead end road', 'red car far away', env=env)
+        assert rc == 0 and j['stock']['used'] is True and j['stock']['reason'] == 'unreachable', j['stock']
+        assert j['stock']['retried'] == 1 and 'paused_min' not in j['stock'] and not block.exists(), j['stock']
+        assert [q['query'][0] for _k, q in seen['api'][calls:]] == ['dead end road'] * 2, 'the other query came from the cache'
+        # no query gets an answer, twice each: only now is Pexels left alone for a short while
+        calls = len(seen['api'])
+        rc, j = cli('search.py', '--lane', 'video', '--round', '2', '--queries', 'dead calm lake', 'dead leaves falling', env=env)
+        assert rc == 0 and j['stock'] == {'source': 'pexels', 'used': False, 'reason': 'unreachable', 'paused_min': 5,
+                                          'retried': 2, **({'detail': j['stock']['detail']} if 'detail' in j['stock'] else {})}, j['stock']
+        assert len(seen['api']) == calls + 4 and block.exists(), seen['api'][calls:]
+        r = cli('shot.py', 'finish', '--force', env=env)[1]['result']
+        assert [(x['used'], x.get('retried'), x.get('reason')) for x in r['search']['video']['stock']] == [
+            (True, 1, None), (True, 1, 'unreachable'), (False, 2, 'unreachable')], r['search']['video']['stock']
+
+        # doctor.py's probe: one request without an answer is no verdict there either
+        from smflib import pexels
+        cfg = C.deep_merge(C.config(), {'video': {'stock': {'pexels': {'url': base}}}})
+        old = {k: os.environ.get(k) for k in ('SMF_STATE', 'PEXELS_API_KEY')}
+        os.environ.update(SMF_STATE=str(st_dir), PEXELS_API_KEY=good)
+        try:
+            calls = len(seen['api'])
+            d = pexels.doctor(cfg, 'slow river at dawn')
+            assert d['ok'] is True and d['results'] == 2 and d['first_try']['error'] == 'unreachable', d
+            assert d['file']['ok'] is True and len(seen['api']) == calls + 2 and not block.exists(), d
+            d = pexels.doctor(cfg, 'dead of night street')
+            assert d['ok'] is False and (d['error'], d['tries']) == ('unreachable', 2) and len(d['seconds']) == 2, d
+            assert 'first_try' not in d and 'file' not in d, d
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
     finally:
         srv.shutdown()
 

@@ -167,7 +167,9 @@ video:
       max_duration_s: 180              # longer clips are left out: a clip's file is fetched whole
       timeout_s: 12
       cooldown_s: 3600                 # after a rate limit or refused keys it is not asked for this long
-      retry_s: 300                     # after a network or server error
+      # After a network or server error, when no query of the round got an answer. A request without an answer is
+      # sent a second time first.
+      retry_s: 300
   direct_max_mb: 250                   # a stock clip's file over this is not fetched; a smaller rendition is taken
   # Results on other hosts are dropped: yt-dlp support and footage quality are unknown there.
   # dailymotion.com is not here: yt-dlp 2026.11.23 reads it only with browser impersonation ("The extractor is
