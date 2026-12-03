@@ -6,6 +6,7 @@ commands up to time.max_gap_s. A VM restart in the middle of a shot therefore co
 from __future__ import annotations
 
 import os
+import sys
 import time
 
 from . import common as C
@@ -90,8 +91,15 @@ def new_state(shot, unit_context, exclude, lanes, limit, cap):
     }
 
 
+def _youtube_tally():
+    """ytdlp.tally() when the running script uses yt-dlp at all, else nothing."""
+    module = sys.modules.get('smflib.ytdlp')
+    return module.tally() if module else {}
+
+
 class Step:
-    """One guarded step. Use as a context manager; it frees the step lock and charges the clock on exit."""
+    """One guarded step. Use as a context manager; it frees the step lock and charges the clock on exit, and adds
+    what the step's YouTube calls came to (ytdlp.tally) to the shot's count."""
 
     def __init__(self, shot, name, lane, timeout):
         self.shot, self.name, self.lane = shot, name, lane
@@ -99,6 +107,7 @@ class Step:
         self.deadline = time.monotonic() + self.timeout
         self.note = None
         self.t0 = time.monotonic()
+        self.yt0 = _youtube_tally()
 
     def left(self, margin=0.0):
         return max(0.0, self.deadline - time.monotonic() - margin)
@@ -112,6 +121,10 @@ class Step:
         s.d['running'] = None
         s.d['steps'].append({'step': self.name, 'lane': self.lane, 'ok': bool(ok),
                              'dur': round(time.monotonic() - self.t0, 2), 'note': self.note})
+        for key, n in _youtube_tally().items():
+            if n - self.yt0.get(key, 0):
+                total = s.d.setdefault('youtube', {})
+                total[key] = int(total.get(key) or 0) + n - self.yt0.get(key, 0)
         if et is not None and et is not SystemExit:
             self.note = f'{et.__name__}: {ev}'
             s.d['steps'][-1]['note'] = self.note[:300]

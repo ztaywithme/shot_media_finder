@@ -84,8 +84,17 @@ def answer(no, result):
     out = {'shot_no': no, 'shot_id': result.get('shot_id'), 'found': found, 'status': result.get('status'),
            'wanted': wanted, 'count': len(media), 'complete': len(media) >= wanted,
            'stopped_by': result.get('stopped_by') or ('enough' if found else result.get('reason')),
-           'reason': None if found else result.get('reason'), 'media': media}
+           'reason': None if found else result.get('reason'), 'youtube': result.get('youtube'), 'media': media}
     return {k: v for k, v in out.items() if v is not None}
+
+
+YOUTUBE_COUNTS = ('calls', 'without_login', 'with_login', 'through_proxy', 'not_answered', 'bot_checks')
+
+
+def youtube_calls(d):
+    """How the shot's YouTube calls were answered, added up over its steps (ytdlp.tally); None when it made none."""
+    got = d.get('youtube') or {}
+    return {k: int(got.get(k) or 0) for k in YOUTUBE_COUNTS} if got.get('calls') else None
 
 
 def shot_limits(shot, lanes, cfg, want, given=None):
@@ -590,6 +599,9 @@ def cmd_finish(args):
                           **({'youtube_backup': L['backup']} if L.get('backup') else {})}
                    for lane, L in d['lanes'].items()},
         'time': {'limit_s': d['limit_s'], 'used_s': round(s.used(), 1), 'stopped_by': 'time_limit' if timed else None},
+        # YouTube calls of the shot: how many were answered without a login, with one (an account cookie), through a
+        # proxy or not at all, and how often the bot check refused a step
+        'youtube': youtube_calls(d),
         'skill_commit': skill_commit(),
         'finished_at': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
     }

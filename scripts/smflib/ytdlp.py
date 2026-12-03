@@ -338,6 +338,12 @@ def call(url, extra, timeout, cfg):
         r['attempts'], r['errors'] = list(trail), list(errors)
         _LAST.clear()
         _LAST.update(attempts=r['attempts'], errors=r['errors'], blocked=bool(blocked))
+        if yt:                                       # how this call was answered, for tally()
+            ok = next((a for a in reversed(trail) if a.endswith(': ok')), None)
+            how = ('not_answered' if ok is None else 'with_login' if ' cookie ' in ok
+                   else 'through_proxy' if ok.startswith('proxy') else 'without_login')
+            for key, n in (('calls', 1), (how, 1), ('bot_checks', sum(a.endswith(': bot_check') for a in trail))):
+                _TALLY[key] = _TALLY.get(key, 0) + n
         return r, blocked
 
     def failed(label, verdict, r):
@@ -576,6 +582,16 @@ def call(url, extra, timeout, cfg):
 
 
 _LAST = {}
+_TALLY = {}
+
+
+def tally():
+    """What the YouTube calls of this process came to so far, as counts. `calls`: things asked of YouTube (the
+    metadata of a video, a section, a whole video), each counted once however many steps it took. Of those:
+    `without_login`, `with_login` (the answer needed an account cookie), `through_proxy`, `not_answered`.
+    `bot_checks`: how often the bot check refused a step on the way. A shot adds these up over its steps
+    (shotstate.Step) and reports them in its result, so that one can see how much the accounts are used."""
+    return dict(_TALLY)
 
 
 def last_call():

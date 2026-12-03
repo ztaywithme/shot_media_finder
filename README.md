@@ -93,6 +93,13 @@ Mục `answer`:
 - `media` luôn là danh sách, cái tốt nhất đứng đầu, video trước ảnh, nhiều nhất `wanted` phần tử. Mỗi phần tử có `source_url` (địa chỉ gốc) và `file` (file trên máy Muse); video có thêm `in_s` và `out_s`.
 - `complete` là `true` khi đủ số lượng. `stopped_by` cho biết vì sao dừng: `enough` (đủ), `time_limit` (hết giờ), `exhausted` (đã tìm hết các lượt), `blocked` hoặc `incomplete`.
 - Không tìm được gì: `found` là `false`, `count` là 0, `media` là `[]`, có thêm `reason`.
+- `youtube` có mặt khi shot có hỏi YouTube, để thấy tài khoản được dùng nhiều hay ít:
+
+  ```json
+  {"calls": 9, "without_login": 8, "with_login": 1, "through_proxy": 0, "not_answered": 0, "bot_checks": 2}
+  ```
+
+  `calls` là số lần hỏi YouTube (siêu dữ liệu của một video, một đoạn tải về, một clip: mỗi thứ tính một lần, dù phải qua mấy bước). `without_login` là số lần được trả lời không cần đăng nhập, `with_login` là số lần phải dùng cookie tài khoản, `through_proxy` là qua proxy, `not_answered` là không được trả lời. `bot_checks` là số bước bị bot check từ chối trên đường đi. Siêu dữ liệu lấy lại từ bộ nhớ đệm không tính, vì không hỏi YouTube.
 
 ### Nhiều media cho một shot
 

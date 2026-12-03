@@ -1296,8 +1296,14 @@ def test_video_lane_end_to_end():
         assert rc == 0 and j['videos'][0]['error'] == 'source_blocked' and j['youtube_blocked'] is True, j
         assert C.read_json(st_dir / 'yt_block.json')['until'] > time.time(), 'a bot check starts the cooldown'
 
-        r = cli('shot.py', 'finish', env=env)[1]['result']
+        finished = cli('shot.py', 'finish', env=env)[1]
+        r = finished['result']
         assert r['status'] == 'video' and r['lanes'] == {'video': 'found', 'image': 'not_allowed'}, r
+        # how the shot's YouTube calls were answered: the metadata of one video, its section and its clip without a
+        # login; the metadata of the other not at all, the bot check refusing both clients
+        assert r['youtube'] == {'calls': 4, 'without_login': 3, 'with_login': 0, 'through_proxy': 0, 'not_answered': 1,
+                                'bot_checks': 2}, r['youtube']
+        assert finished['answer']['youtube'] == r['youtube'], finished['answer']
         m = r['media']
         assert m['key'] == 'yt:GOODVIDEO01@120.0-127.0' and m['uploader'] == 'Archive Films' and m['source_kind'] == 'original', m
         assert pathlib.Path(m['file']).name == 'clip.mp4' and pathlib.Path(m['file']).stat().st_size == 20000
@@ -2699,10 +2705,17 @@ def test_calls_without_a_login_carry_plain_headers():
         (pool / 'a.txt').write_text(f'# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t{exp}\tLOGIN_INFO\tx\n'
                                     f'.youtube.com\tTRUE\t/\tTRUE\t{exp}\t__Secure-3PAPISID\tx\n', encoding='utf-8')
 
+        def counted(before):
+            """What Y.tally() gained since `before`."""
+            now = Y.tally()
+            return {k: now[k] - before.get(k, 0) for k in now if now[k] - before.get(k, 0)}
+
         # the page comes for the plain headers: the first call is answered, and no account is asked
         os.environ['SMF_FAKE_PAGE'] = 'agent'
         assert Y.headers_mode(cfg) == 'replaced' and Y.headers_mode(own) == 'ytdlp'
+        before = Y.tally()
         r, blocked = Y.call(url, meta, 30, cfg)
+        assert counted(before) == {'calls': 1, 'without_login': 1}, counted(before)
         assert [a for a in calls()[0] if a.startswith(('User-Agent:', 'Accept:'))] == ['User-Agent:' + C.UA, 'Accept:*/*'], calls()
         assert r['rc'] == 0 and not blocked and r['attempts'] == ['direct: ok'], r['attempts']
         assert len(calls()) == 1 and agent(calls()[0]) == 'User-Agent:' + C.UA and '--cookies' not in calls()[0], calls()
@@ -2731,7 +2744,9 @@ def test_calls_without_a_login_carry_plain_headers():
         fresh()
         os.environ.update(SMF_FAKE_PAGE='agent', SMF_FAKE_NEEDS_LOGIN='1')
         pin = cfg['ytdlp']['player']['pin']
+        before = Y.tally()
         r, blocked = Y.call(url, meta, 30, cfg)
+        assert counted(before) == {'calls': 1, 'with_login': 1, 'bot_checks': 2}, counted(before)
         assert r['rc'] == 0 and r['attempts'] == ['direct: bot_check', 'direct web_embedded: bot_check', 'direct cookie 1: ok'], r['attempts']
         login_arg = next(a for a in calls()[-1] if a.startswith('youtube:'))
         assert login_arg == f'youtube:player_client=default,-web_embedded;player_skip=webpage;player_js_version={pin}', login_arg
@@ -2749,8 +2764,10 @@ def test_calls_without_a_login_carry_plain_headers():
         os.environ['SMF_FAKE_DL_NEEDS_LOGIN'] = '1'
         r, blocked = Y.call(url, meta, 30, cfg)
         assert r['attempts'] == ['direct: ok'], r['attempts']
+        before = Y.tally()
         r, blocked = Y.call(url, download(), 30, cfg)
         assert r['rc'] == 0 and not blocked and r['attempts'] == ['direct: error', 'direct cookie 1: ok'], r['attempts']
+        assert counted(before) == {'calls': 1, 'with_login': 1}, counted(before)      # the login got it: one call, answered
         assert r['errors'][0]['said'].startswith('ERROR: unable to download video data: HTTP Error 403'), r['errors']
         assert (out / 'x.mp4').exists() and YC.preferred()
         r, blocked = Y.call(url, download(), 30, cfg)
@@ -2770,8 +2787,10 @@ def test_calls_without_a_login_carry_plain_headers():
         # no account on the machine: the failed download is the answer, as before
         fresh()
         sh.rmtree(pool)
+        before = Y.tally()
         r, blocked = Y.call(url, download(480), 30, cfg)
         assert r['rc'] != 0 and not blocked and r['attempts'] == ['direct: error'], r['attempts']
+        assert counted(before) == {'calls': 1, 'not_answered': 1}, counted(before)
     finally:
         for k, v in keep.items():
             os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
