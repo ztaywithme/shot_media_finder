@@ -282,6 +282,20 @@ def cmd_plan(args):
 
 
 # ------------------------------------------------------------------ shortlist
+def unseen_mark(c):
+    """What a video's reject reason ends in when no frame of it was looked at: it was ruled out by its title (never
+    read) or by its metadata (read, but no sheet was made). '' when its frames were seen, and for pictures."""
+    if c.get('lane') != SS.VIDEO or c.get('coarse'):
+        return ''
+    return ' (by title)' if c.get('state') == 'new' else ' (by metadata)'
+
+
+def unseen_rank(reason):
+    """0 for a candidate that was looked at, 1 for one ruled out by its metadata, 2 by its title or thumbnail."""
+    reason = str(reason or '')
+    return 2 if reason.endswith(('(by title)', '(by thumbnail)')) else 1 if reason.endswith('(by metadata)') else 0
+
+
 def cmd_shortlist(args):
     s = SS.load(args.shot_id)
     keep = [x.strip() for x in (args.keep or '').split(',') if x.strip()]
@@ -298,7 +312,7 @@ def cmd_shortlist(args):
             s.d['lanes'][SS.VIDEO]['order'] = keep
         for cid, code in rejects.items():
             c = s.cand(cid)
-            c.update(state='rejected', reject_reason=f'judge:{code}')
+            c.update(state='rejected', reject_reason=f'judge:{code}' + unseen_mark(c))
         gone = []
         if rest:                                     # the titles alone rule them out: nothing is downloaded for them
             for c in s.cands(SS.VIDEO, 'new'):
@@ -378,8 +392,16 @@ def cmd_judge(args):
         if c['lane'] != SS.VIDEO:
             s.emit({'ok': False, 'error': 'wrong_stage', 'hint': 'coarse is a video stage; images use --stage full.'}, SS.EXIT_ERROR)
         if args.reject:
-            c.update(state='rejected', reject_reason='judge:' + ','.join(scoring.codes(args.reject)), observation=args.obs)
-            s.emit({'ok': True, 'cand': c['cand_id'], 'state': 'rejected', 'next': 'next candidate (video_meta.py) or shot.py status'})
+            # no sheet was made for it: the judge has read its title and description and seen no frame. The reason
+            # says so, so that a result shows which videos were looked at
+            mark = unseen_mark(c)
+            c.update(state='rejected', reject_reason='judge:' + ','.join(scoring.codes(args.reject)) + mark,
+                     observation=args.obs)
+            s.emit({'ok': True, 'cand': c['cand_id'], 'state': 'rejected', 'frames_seen': not mark,
+                    'note': ('Rejected without a look at its frames; the result will say "by metadata". That is right '
+                             'for another subject or another kind of video. A video of the right kind is looked at '
+                             'first: video_coarse.py.') if mark else None,
+                    'next': 'next candidate (video_meta.py) or shot.py status'})
         try:
             wins = parse_windows(args.windows)
         except ValueError as e:
@@ -491,13 +513,14 @@ def work_left(s, outcomes):
             half = [c['cand_id'] for c in s.cands(lane, VIDEO_PENDING)]
             new = [c['cand_id'] for c in s.cands(lane, 'new')]
             if half:
-                todo.append(f"video {', '.join(half[:4])}: read on (video_coarse.py, video_fine.py), or reject with "
-                            f'shot.py judge --cand {half[0]} --stage coarse --reject CODE')
+                todo.append(f"video {', '.join(half[:4])}: look at their frames and judge them (video_coarse.py, then "
+                            f'video_fine.py); shot.py judge --cand {half[0]} --stage coarse --reject CODE when '
+                            'nothing in them fits')
             elif new:
-                todo.append(f'{len(new)} video candidates were never read: read the ones whose titles could serve '
-                            f'(video_meta.py --cand {new[0]}) and dismiss the others by their titles with shot.py '
-                            'shortlist --lane video --keep vNN,vNN --reject-rest OFF_INTENT (without --keep it '
-                            'dismisses all of them)')
+                todo.append(f'{len(new)} video candidates were never read: read the ones whose titles name the right '
+                            f'kind of thing (video_meta.py --cand {new[0]}, then their frames). Only another subject '
+                            'or another kind of video is dismissed by its title: shot.py shortlist --lane video '
+                            '--keep vNN,vNN --reject-rest OFF_INTENT')
             else:
                 todo.append(f'video search {rounds} was not run: search.py --lane video --queries "…"')
         else:
@@ -587,10 +610,14 @@ def cmd_finish(args):
         for old_file in out_shot.iterdir():
             if old_file.is_file() and MEDIA_FILE.match(old_file.name):
                 old_file.unlink(missing_ok=True)
-    rejected = [{'cand_id': c['cand_id'], 'kind': c['lane'], 'engine': c.get('engine'), 'url': c.get('url'),
-                 'title': (c.get('title') or '')[:90],
-                 'reason': (c.get('verdict') or {}).get('reject_reason') or c.get('reject_reason')}
-                for c in s.cands(state=('rejected', 'blocked', 'source_blocked'))][:40]
+    # the candidates that were looked at come first: the list holds 40, and a shot can dismiss more than that by title
+    rejected = sorted(({'cand_id': c['cand_id'], 'kind': c['lane'], 'engine': c.get('engine'), 'url': c.get('url'),
+                        'title': (c.get('title') or '')[:90],
+                        'reason': (c.get('verdict') or {}).get('reject_reason') or c.get('reject_reason')}
+                       for c in s.cands(state=('rejected', 'blocked', 'source_blocked'))),
+                      key=lambda r: unseen_rank(r['reason']))
+    unseen = [unseen_rank(r['reason']) for r in rejected]
+    rejected_total, rejected = len(rejected), rejected[:40]
     unread = [{'cand_id': c['cand_id'], 'kind': c['lane'], 'engine': c.get('engine'), 'url': c.get('url'),
                'title': (c.get('title') or '')[:90], 'state': c.get('state')}
               for c in s.cands(state=('new', 'thumbed', 'reserve', 'shortlisted', 'meta', 'coarse', 'windowed', 'fine',
@@ -605,7 +632,10 @@ def cmd_finish(args):
         # the next best; those within `wanted` have their file in the out folder too (clip_2.mp4, image_3.jpg)
         'alternates': [media_entry(s, c, out_shot if n <= want else None, n)
                        for n, c in enumerate(chosen[1:], 2)][:max(4, want - 1)],
-        'lanes': outcomes, 'rejected': rejected, 'unread': unread, 'unread_total': unread_total,
+        'lanes': outcomes, 'rejected': rejected,
+        # all rejected candidates, and how many of them were ruled out with no frame looked at
+        'rejected_total': rejected_total, 'rejected_by_metadata': unseen.count(1), 'rejected_by_title': unseen.count(2),
+        'unread': unread, 'unread_total': unread_total,
         # `youtube_backup`: the rounds in which the `youtube` engine gave nothing, and whether SerpApi stood in for it
         'search': {lane: {'rounds_done': L['rounds_done'], 'rounds_total': L['rounds_total'],
                           'queries': L.get('queries') or [], 'unresponsive_engines': L.get('unresponsive') or [],

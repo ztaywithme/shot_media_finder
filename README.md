@@ -423,6 +423,7 @@ Cùng plan, mỗi shot 1 media, chỉ lane video, 03/12/2026.
 | 43 (`b002_u04_s06`) | `6fd925c` | clip, điểm 0,798, dùng làm bằng chứng |
 | 65, tìm lại | `e24754b` | đúng clip cũ: cùng video, cùng đoạn, cùng điểm |
 | 25 (`b001_u06_s05`) | `e24754b` | `not_found` |
+| 25, tìm lại | `bf391d1` | `not_found` |
 
 **YouTube không cần đăng nhập trong shot thật.** Mục `youtube` của hai lần chạy ở `e24754b` ghi 14 lần hỏi (10 và 4), tất cả `without_login`, không bot check, không lần nào dùng cookie. Đường lùi sang cookie vì thế vẫn chưa chạy thật lần nào.
 
@@ -433,7 +434,14 @@ Cùng plan, mỗi shot 1 media, chỉ lane video, 03/12/2026.
 - **Bước phụ đề (`video_subs.py`) không được dùng lần nào** trong các shot trên, vì SKILL.md chỉ gợi ý nó khi chủ thể là thứ người ta nói thành tiếng. Với một hành động ngắn, storyboard cách nhau vài giây nên không thấy được, còn người làm video thường nói ra đúng lúc làm. Thử trên máy Windows với YouTube thật, không đăng nhập: phụ đề của bốn trong năm video hướng dẫn nêu đúng chỗ (một video có câu nhắc việc nhả pause ở giây 1344, ngón tay bấm phím ở giây 1347); lần tải phụ đề thứ năm bị HTTP 429. Nay SKILL.md bảo luôn chạy bước này cho shot đòi một việc đang được làm, và đặt cửa sổ xem kỹ quanh chỗ phụ đề trúng.
 - **Brief thiếu `must_show_any`**: plan ghi ba dạng hình được chấp nhận cho shot này, skill chỉ đưa cho Muse một câu `must_show`. 31 shot của plan có mục này. Nay brief có cả hai, và từ mặc định của `video_subs.py` lấy từ chúng.
 
-Chưa kiểm chứng trên Muse: cả bốn thay đổi trên. Riêng phụ đề, lần duy nhất được ghi nhận trên Muse (01/12/2026, trước khi sửa phần YouTube) YouTube trả 429; nếu vẫn vậy thì bước này báo `unavailable` và shot đi tiếp như cũ. Cũng chưa biết shot 25 có clip nào đạt hay không: hai video đã được xem khung hình trên máy Windows đều có đồng hồ dạng vạch chứ không phải kim.
+Lần tìm lại ở `bf391d1` (có cả bốn thay đổi) vẫn `not_found`, và cho thấy:
+
+- **Muse làm theo ba hướng dẫn mới:** `video_subs.py` chạy 4 lần, không còn lý do `WRONG_ERA`, `unread_total` là 0. Sáu lần hỏi YouTube đều không đăng nhập.
+- **Phụ đề lấy được trên Muse, nhưng chỉ 2 trong 4 lần** (`16 hits`, `0 hits`, hai lần `unavailable: HTTPError`). Một trong hai video lỗi tái hiện được trên máy Windows: video có nhiều bản lồng tiếng tự động, và yt-dlp liệt kê dưới `en` phụ đề của từng bản lồng tiếng **dịch máy sang tiếng Anh** (`lang=ar&tlang=en`, …) trước phụ đề tiếng Anh gốc. Skill lấy mục đầu tiên; YouTube trả HTTP 429 cho bản dịch, còn bản gốc tải được trong 0,2 giây. Nay `ytdlp.sub_tracks()` chỉ lấy phụ đề tiếng Anh gốc của video (của người đăng trước, tự động sau), bản dịch chỉ khi không có gì khác; bản của người đăng lỗi thì thử bản tự động; ghi chú của bước nêu mã lỗi (`subtitles unavailable: HTTP 429`).
+- **Shot kết thúc ở giây 189 trên 420:** Muse đọc 10 video rồi loại 49 video còn lại theo tiêu đề, trong đó có vài tiêu đề đúng loại (bản demo của đầu cassette đời 1979, bản demo ghi âm). Năm trong sáu video đã đọc ở lượt 1 bị loại ngay sau bước siêu dữ liệu, không qua bước xem khung hình (lượt 1 chỉ có một bước `video_coarse`); kết quả không cho biết đó là những video nào, vì lý do loại ghi giống nhau dù có xem khung hình hay không. Nay lý do loại của một video chưa được xem khung hình kết thúc bằng `(by metadata)` (đã đọc siêu dữ liệu) hoặc `(by title)` (chưa đọc), lệnh `judge` trả `frames_seen`, và SKILL.md nói rõ: chỉ loại theo tiêu đề hay siêu dữ liệu khi đó là chủ đề khác hoặc loại video khác (giải thích, sửa chữa, hiệu ứng âm thanh, bản xem thử stock); bản demo, bản test, bài hướng dẫn về đúng loại thiết bị thì xem khung hình trước khi loại, và giờ còn lại là để xem thêm video.
+- **`rejected` trong `result.json` chỉ ghi 40 mục đầu**, nên 19 ứng viên cuối không thấy lý do. Nay các video đã được xem hình đứng trước, rồi tới loại theo siêu dữ liệu, rồi theo tiêu đề; `rejected_total`, `rejected_by_metadata` và `rejected_by_title` đếm tất cả.
+
+Chưa kiểm chứng trên Muse: bản sửa chọn phụ đề, và việc Muse có xem khung hình của video đúng loại trước khi loại hay không (đó là lời hướng dẫn; con số `rejected_by_metadata` và `rejected_by_title` của lần chạy sau sẽ cho biết). Cũng chưa biết shot 25 có clip nào đạt hay không: hai video đã được xem khung hình trên máy Windows đều có đồng hồ dạng vạch chứ không phải kim; hai lần chạy, mỗi lần có một bản demo đầu Akai được chấm tới bước cuối và trượt ở `narrative_fidelity` 0,6 (ngưỡng 0,65).
 
 ## Chạy bài thử
 
@@ -447,7 +455,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 49 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 50 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.
@@ -523,7 +531,7 @@ Mặt trái đã thấy: tập nào có "Be it enacted" ở ít trang cũng đư
 Câu trích không có nguyên văn trong tài liệu (ví dụ điều khoản được diễn đạt lại) thì phải dựa vào truy vấn Muse tự viết. Ảnh quét từ vi phim của các tập điều trần giữ được ít chi tiết hơn kích thước tệp: trang S. 1739 đo được 611 điểm ảnh ở cạnh ngắn, trang S. 1758 được 879, trong khi tệp rộng hơn 2600; skill ghi nhận bằng mã mềm `SOFT_UPSCALED`, không loại. Sách còn bản quyền chỉ cho mượn trên archive.org bị bỏ qua, vì trang của chúng không tải được.
 
 Giới hạn đã biết:
-- Phụ đề YouTube không lấy được từ máy Muse (YouTube trả 429). Ghi nhận ngày 01/12/2026, trước khi sửa phần YouTube; chưa thử lại từ đó. Bước phụ đề báo `unavailable` khi không tải được, nên shot vẫn chạy.
+- Phụ đề YouTube không phải lúc nào cũng lấy được từ máy Muse. Ngày 01/12/2026 YouTube trả 429; ngày 03/12/2026, trong một shot, 2 trong 4 lần lấy được (xem mục shot 25: một nguyên nhân là skill lấy nhầm bản dịch máy, đã sửa). Bước phụ đề báo `unavailable` khi không tải được, nên shot vẫn chạy.
 - Chạy nhiều shot liên tiếp trên một máy làm các engine bị giới hạn tần suất và SearXNG tạm ngưng chúng: đến shot thứ năm, 7 trong 13 engine ảnh không trả lời. Các truy vấn của một lượt nay được gửi lần lượt, cách nhau một giây, thay vì cùng lúc.
 
 Chưa chạy:

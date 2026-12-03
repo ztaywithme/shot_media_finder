@@ -17,6 +17,7 @@ import argparse
 import pathlib
 import re
 import sys
+import urllib.error
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from smflib import common as C          # noqa: E402
@@ -55,22 +56,32 @@ def main():
         if not j:
             s.emit({'ok': False, 'error': 'no_metadata', 'hint': f'Run video_meta.py --cand {args.cand} first.'}, SS.EXIT_ERROR)
         nxt = f'video_coarse.py --cand {args.cand}'
-        url, kind = Y.sub_track(j)
-        if not url:
+        tracks = Y.sub_tracks(j)
+        if not tracks:
             c['subs'] = 'none'
             s.emit({'ok': True, 'subtitles': 'none', 'next': nxt})
         cache = Y.info_path(c['key']).with_name('subs.vtt')
+        text, kind, failed = None, tracks[0][1], []
         if cache.exists():
             text = cache.read_text(encoding='utf-8', errors='replace')
         else:
-            try:
-                raw, _u, _ct = C.http_get(url, timeout=min(15, st.left(2)), max_bytes=3_000_000)
-                text = raw.decode('utf-8', 'replace')
-                cache.write_text(text, encoding='utf-8')
-            except Exception as e:  # noqa: BLE001
+            for url, track_kind in tracks:              # the uploader's track, then the automatic one
+                if failed and st.left() < 5:
+                    break
+                try:
+                    raw, _u, _ct = C.http_get(url, timeout=min(15, st.left(2)), max_bytes=3_000_000)
+                    text, kind = raw.decode('utf-8', 'replace'), track_kind
+                    cache.write_text(text, encoding='utf-8')
+                    break
+                except urllib.error.HTTPError as e:
+                    failed.append(f'HTTP {e.code}')
+                except Exception as e:  # noqa: BLE001
+                    failed.append(type(e).__name__)
+            if text is None:
                 c['subs'] = 'unavailable'
-                st.note = f'subtitles unavailable: {type(e).__name__}'
-                s.emit({'ok': True, 'subtitles': 'unavailable', 'detail': f'{type(e).__name__}: {e}'[:160], 'next': nxt})
+                st.note = 'subtitles unavailable: ' + ', '.join(failed)
+                s.emit({'ok': True, 'subtitles': 'unavailable', 'detail': ', '.join(failed), 'tracks_tried': len(failed),
+                        'next': nxt})
         cues = vtt.parse(text)
         terms = [t.strip() for t in (args.terms or '').split(',') if t.strip()] or default_terms(s.d['shot'])
         hits, spans = vtt.match(cues, terms, pad=10.0, dur=c.get('duration_s'))

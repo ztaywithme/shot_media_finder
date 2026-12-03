@@ -125,7 +125,8 @@ def main():
         ok_ids = [o['id'] for o in out if not o.get('error') and not o.get('rejected') and not o.get('skipped')]
         nxt = (f'video_subs.py --cand {ok_ids[0]} --terms "…" (when someone in the video would say the subject or the '
                f'action aloud: always for a shot that must show something being done), then video_coarse.py --cand '
-               f'{ok_ids[0]}') if ok_ids else (
+               f'{ok_ids[0]}: a video of the right kind is rejected from its frames, not from what is written about '
+               f'it') if ok_ids else (
             'YouTube cannot be used from this machine right now (see detail): read non-YouTube candidates, or go to '
             'the image lane' if blocked_now
             else 'video_meta.py (next video) or search.py --lane video')

@@ -314,6 +314,82 @@ def test_brief_says_how_strict_the_plan_is():
     assert VS.default_terms(SHOT) == ['component', 'stereo', 'cassette', 'deck'], VS.default_terms(SHOT)
 
 
+def test_subtitles_of_a_dubbed_video():
+    """The subtitles read are the video's own English. A video with dubbed audio tracks lists the captions of every
+    dub, translated into English, ahead of its own; YouTube refuses those with HTTP 429, and the first entry used to
+    be taken. When the uploader's track cannot be fetched, the automatic one is."""
+    import http.server
+    import threading
+    from smflib import ytdlp as Y
+    close_active()
+    seen = []
+    vtt_text = ('WEBVTT\n\n00:02:44.000 --> 00:02:47.000\nI am going to pause it there\n\n'
+                '00:03:00.000 --> 00:03:02.000\nand then let the pause go\n')
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            path, _, query = self.path.partition('?')
+            seen.append(self.path)
+            code = 200 if path == '/own.vtt' else 429 if 'tlang=' in query else 404
+            body = vtt_text.encode() if code == 200 else b''
+            self.send_response(code)
+            self.send_header('Content-Type', 'text/vtt')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f'http://127.0.0.1:{srv.server_address[1]}'
+
+        def track(path, lang, into=None):
+            return {'ext': 'vtt', 'url': f'{base}/{path}?fmt=vtt&lang={lang}' + (f'&tlang={into}' if into else '')}
+
+        # what yt-dlp lists for a video with dubbed audio: under `en`, the dubs translated into English come first
+        dubbed = {'automatic_captions': {
+            'en': [{'ext': 'json3', 'url': f'{base}/x.json?lang=ar&tlang=en'}, track('dub.vtt', 'ar', 'en'),
+                   track('dub.vtt', 'bn', 'en'), track('own.vtt', 'en')],
+            'en-orig': [track('own.vtt', 'en')], 'fr': [track('dub.vtt', 'en', 'fr')]}}
+        assert Y.sub_tracks(dubbed) == [(f'{base}/own.vtt?fmt=vtt&lang=en', 'automatic_captions')], Y.sub_tracks(dubbed)
+        both = dict(dubbed, subtitles={'en-US': [track('gone.vtt', 'en-US')]})
+        assert [kind for _url, kind in Y.sub_tracks(both)] == ['subtitles', 'automatic_captions'], "the uploader's first"
+        only_translated = {'automatic_captions': {'en': [track('dub.vtt', 'ar', 'en'), track('dub.vtt', 'bn', 'en')]}}
+        assert Y.sub_tracks(only_translated) == [(f'{base}/dub.vtt?fmt=vtt&lang=ar&tlang=en', 'automatic_captions')]
+        assert Y.sub_track({}) == (None, None) and Y.sub_track(both)[1] == 'subtitles'
+
+        sid = 't_subs'
+        cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid, allowed_sources=['youtube_real'])))
+        st = state_of(sid)
+        for cid, info in (('v01', dubbed), ('v02', both), ('v03', only_translated)):
+            key = f'yt:SUBSTRACK{cid}'
+            st['cands'][cid] = {'cand_id': cid, 'lane': 'video', 'state': 'meta', 'key': key, 'round': 1,
+                                'engine': 'youtube', 'title': 'how to record on a cassette deck',
+                                'url': f'https://www.youtube.com/watch?v=SUBSTRACK{cid}', 'duration_s': 369}
+            C.write_json(Y.info_path(key), dict(info, id=cid, duration=369))
+        st['lanes']['video'].update(started=True, rounds_done=1, rounds_total=2)
+        put_state(sid, st)
+
+        rc, j = cli('video_subs.py', '--cand', 'v01', '--terms', 'pause')
+        assert rc == 0 and j['subtitles'] == 'auto' and len(j['hits']) == 2, j
+        assert j['spans'] == [{'a': 154.0, 'b': 190.0, 'label': '2:34-3:10'}], j['spans']
+        assert seen == ['/own.vtt?fmt=vtt&lang=en'], f'a translated track was asked for: {seen}'
+        del seen[:]
+        rc, j = cli('video_subs.py', '--cand', 'v02', '--terms', 'pause')     # the uploader's track is gone
+        assert rc == 0 and j['subtitles'] == 'auto' and len(j['hits']) == 2, j
+        assert [p.partition('?')[0] for p in seen] == ['/gone.vtt', '/own.vtt'], seen
+        rc, j = cli('video_subs.py', '--cand', 'v03', '--terms', 'pause')     # nothing but a translation, refused
+        assert rc == 0 and (j['subtitles'], j['detail'], j['tracks_tried']) == ('unavailable', 'HTTP 429', 1), j
+        notes = [x['note'] for x in state_of(sid)['steps'] if x['step'] == 'video_subs']
+        assert notes == ['2 hits', '2 hits', 'subtitles unavailable: HTTP 429'], notes   # the step says which error
+    finally:
+        srv.shutdown()
+        close_active()
+
+
 def test_takes():
     assert ff.takes(100, 140, [120.0, 99.0, 150.0]) == [[100, 120.0, 20.0], [120.0, 140, 20.0]]
     assert ff.takes(0, 10, []) == [[0, 10, 10]]
@@ -805,34 +881,60 @@ def test_finish_asks_for_unfinished_work():
     rc, j = cli('shot.py', 'finish')
     r = j['result']
     assert rc == 0 and r['status'] == 'not_found' and r['reason'] == 'exhausted' and r['lanes']['video'] == 'none', r
-    assert [x['reason'] for x in r['rejected']] == ['judge:OFF_INTENT', 'judge:OFF_INTENT (by title)', 'judge:OFF_INTENT (by title)']
+    assert [x['reason'] for x in r['rejected']] == ['judge:OFF_INTENT (by metadata)', 'judge:OFF_INTENT (by title)',
+                                                    'judge:OFF_INTENT (by title)'], r['rejected']
+    assert (r['rejected_total'], r['rejected_by_metadata'], r['rejected_by_title']) == (3, 1, 2), r
     assert all(x['engine'] == 'bing videos' for x in r['rejected']) and r['unread_total'] == 0, r['rejected']
 
-    # The number of videos read does not close the lane. Nine read, three unread and time left: finish asks for them.
+    # The number of videos read does not close the lane. Eight read, four unread and time left: finish asks for them.
     # (Six read used to end the shot as `exhausted`; a real shot stopped that way with 49 unread and 164 s left.)
     sid = 't009_s03'
     cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid)))
     st = state_of(sid)
     st['lanes_allowed'] = ['video']
     st['lanes']['video'].update(started=True, rounds_done=2, rounds_total=2)
-    st['cands'] = {f'v{n:02d}': {'cand_id': f'v{n:02d}', 'lane': 'video', 'key': f'yt:BBBBBBBBB{n:02d}', 'round': 2,
-                                 'engine': 'youtube', 'title': f'deck demo {n}',
-                                 'url': f'https://www.youtube.com/watch?v=BBBBBBBBB{n:02d}',
-                                 **({'state': 'rejected', 'reject_reason': 'judge:OFF_INTENT'} if n <= 9 else {'state': 'new'})}
-                   for n in range(1, 13)}
+    st['cands'] = {}
+    for n in range(1, 13):
+        c = {'cand_id': f'v{n:02d}', 'lane': 'video', 'key': f'yt:BBBBBBBBB{n:02d}', 'round': 2, 'engine': 'youtube',
+             'title': f'deck demo {n}', 'url': f'https://www.youtube.com/watch?v=BBBBBBBBB{n:02d}'}
+        if n in (2, 10, 11, 12):
+            c['state'] = 'new'
+        elif n == 8:                                     # its sheets were made: the judge has seen frames
+            c.update(state='coarse', coarse={'mode': 'storyboard', 'step_s': 5.0, 'sheets': []})
+        elif n == 9:                                     # its metadata was read, no sheet was made
+            c['state'] = 'meta'
+        else:
+            c.update(state='rejected', reject_reason='judge:OFF_INTENT', coarse={'mode': 'storyboard'})
+        st['cands'][c['cand_id']] = c
     put_state(sid, st)
     assert SS.load(sid, tick=False).read_max() == 6
+    rc, j = cli('shot.py', 'finish')                     # the two half-read ones come first
+    assert rc == 1 and 'v08, v09' in j['todo'][0] and 'look at their frames' in j['todo'][0], j['todo']
+    # A rejection says whether frames were looked at. (A real shot rejected five of the six videos it had read
+    # straight after their metadata, and its result could not tell them from the one that was looked at.)
+    rc, j = cli('shot.py', 'judge', '--cand', 'v08', '--stage', 'coarse', '--reject', 'OFF_INTENT')
+    assert rc == 0 and j['frames_seen'] is True and j['note'] is None, j
+    rc, j = cli('shot.py', 'judge', '--cand', 'v09', '--stage', 'coarse', '--reject', 'OFF_INTENT')
+    assert rc == 0 and j['frames_seen'] is False and 'by metadata' in j['note'], j
     rc, j = cli('shot.py', 'finish')
-    assert rc == 1 and j['error'] == 'work_left' and '3 video candidates were never read' in j['todo'][0], j
-    assert 'video_meta.py --cand v10' in j['todo'][0] and '--keep' in j['todo'][0], j['todo']
+    assert rc == 1 and j['error'] == 'work_left' and '4 video candidates were never read' in j['todo'][0], j
+    assert 'video_meta.py --cand v02' in j['todo'][0] and '--keep' in j['todo'][0], j['todo']
     rc, j = cli('shot.py', 'shortlist', '--lane', 'video', '--keep', 'v11', '--reject-rest', 'OFF_INTENT')
-    assert rc == 0 and j['order'] == ['v11'] and j['rejected_by_title'] == 2, j
+    assert rc == 0 and j['order'] == ['v11'] and j['rejected_by_title'] == 3, j
     rc, j = cli('shot.py', 'finish')                     # the one that was kept is still to be read
     assert rc == 1 and '1 video candidates were never read' in j['todo'][0] and '--cand v11' in j['todo'][0], j['todo']
-    rc, j = cli('shot.py', 'shortlist', '--lane', 'video', '--reject-rest', 'OFF_INTENT')
-    assert rc == 0 and j['rejected_by_title'] == 1, j
+    rc, j = cli('shot.py', 'shortlist', '--lane', 'video', '--reject', 'v11:WRONG_SUBJECT')
+    assert rc == 0, j
     rc, j = cli('shot.py', 'finish')
-    assert rc == 0 and j['result']['reason'] == 'exhausted' and j['result']['unread_total'] == 0, j['result']
+    r = j['result']
+    assert rc == 0 and r['reason'] == 'exhausted' and r['unread_total'] == 0, r
+    # the result lists the videos that were looked at first, and counts the ones that were not
+    assert [x['cand_id'] for x in r['rejected']] == ['v01', 'v03', 'v04', 'v05', 'v06', 'v07', 'v08', 'v09', 'v02', 'v10',
+                                                     'v11', 'v12'], [x['cand_id'] for x in r['rejected']]
+    assert [x['reason'] for x in r['rejected']][6:] == [
+        'judge:OFF_INTENT', 'judge:OFF_INTENT (by metadata)', 'judge:OFF_INTENT (by title)', 'judge:OFF_INTENT (by title)',
+        'judge:WRONG_SUBJECT (by title)', 'judge:OFF_INTENT (by title)'], r['rejected'][6:]
+    assert (r['rejected_total'], r['rejected_by_metadata'], r['rejected_by_title']) == (12, 1, 4), r
 
     sid = 't009_s02'                                     # --force closes it as it is
     cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid)))

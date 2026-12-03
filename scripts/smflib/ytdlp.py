@@ -17,6 +17,7 @@ import pathlib
 import re
 import sys
 import time
+import urllib.parse
 
 from . import common as C
 from . import ff
@@ -628,16 +629,34 @@ def max_height(j):
     return max(hs) if hs else (int(j['height']) if j.get('height') else None)
 
 
-def sub_track(j):
-    """English subtitles: the uploader's first, then automatic ones. → (vtt url, kind) or (None, None)"""
+def sub_tracks(j):
+    """English subtitle tracks to try, best first, as [(vtt url, kind)]: the uploader's, then the automatic ones.
+    Only tracks in the video's own English; a translation into English only when there is no other.
+
+    A video with dubbed audio tracks lists under `en` the automatic captions of every dub, each translated into
+    English (`lang=ar&tlang=en`, …), ahead of its own English ones. YouTube answers such a translated track with
+    HTTP 429 while the video's own track comes at once (seen 2026-12-03 on a Windows machine and a Muse machine;
+    taking the first `en` entry made the subtitles of those videos "unavailable")."""
+    own, translated, seen = [], [], set()
     for kind in ('subtitles', 'automatic_captions'):
         tracks = j.get(kind) or {}
-        for lang in list(tracks):
-            if lang == 'en' or lang.startswith('en-'):
-                for f in tracks[lang] or []:
-                    if f.get('ext') == 'vtt' and f.get('url'):
-                        return f['url'], kind
-    return None, None
+        # `en-orig` is what was spoken, as the captioner heard it: before `en`, which may be a rewording
+        for lang in sorted((k for k in tracks if k == 'en' or k.startswith('en-')), key=lambda k: k != 'en-orig'):
+            for f in tracks[lang] or []:
+                if f.get('ext') != 'vtt' or not f.get('url'):
+                    continue
+                q = urllib.parse.parse_qs(urllib.parse.urlsplit(str(f['url'])).query)
+                spoken, into = (q.get('lang') or [''])[0].lower(), (q.get('tlang') or [''])[0].lower()
+                if (kind, spoken, into) in seen:       # the same track under two names (`en` and `en-orig`)
+                    continue
+                seen.add((kind, spoken, into))
+                (translated if into else own).append((f['url'], kind))
+    return own or translated[:1]
+
+
+def sub_track(j):
+    """The first of sub_tracks(): → (vtt url, kind) or (None, None)"""
+    return next(iter(sub_tracks(j)), (None, None))
 
 
 # ------------------------------------------------------------------ downloads
