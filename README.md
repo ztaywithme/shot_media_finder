@@ -448,6 +448,43 @@ Cũng lần đó, `doctor.py full` báo `stock_pexels.ok: false` (`unreachable`,
 
 Tắt: đặt `video.stock.pexels.enabled: false` trong `config.local.yml`.
 
+## Wikimedia: hỏi bằng tên của skill
+
+Chính sách robot của Wikimedia (wikitech.wikimedia.org/wiki/Robot_policy và chính sách User-Agent của Wikimedia Foundation) yêu cầu một script:
+
+- tự xưng tên kèm cách liên hệ người vận hành, và không dùng User-Agent của trình duyệt;
+- giữ tối đa 2 yêu cầu cùng lúc tới máy chủ ảnh;
+- khi nhận HTTP 429, chờ đúng thời gian ghi trong `Retry-After`;
+- chỉ xin bản gốc hoặc các cỡ ảnh Wikimedia vốn tạo sẵn (20, 40, 60, 120, 250, 330, 500, 960, 1280, 1920, 3840 px), và ưu tiên các cỡ đó hơn bản gốc.
+
+Trước đây skill gửi mọi yêu cầu dưới User-Agent kiểu Chrome. Ở shot 162 trên Muse, cả 29 ảnh của các engine lưu trữ hỏng ở bước thumbnail. Đo từ máy Windows (03 và 04/12/2026):
+
+| Yêu cầu | Dưới tên trình duyệt | Dưới tên của skill |
+|---|---|---|
+| Thumbnail 330 px ở `thumb.wikimedia.org` (địa chỉ SearXNG trả về) | 429 cả 4 lần, `Retry-After` 10 | 200 |
+| Thumbnail ở `upload.wikimedia.org` | 2 trong 6 lần được trả lời | 200 |
+| Ảnh gốc 5,3 MB | chưa đo | 200 |
+| Trang file trên Commons | chưa đo | 200 |
+
+Nay mọi yêu cầu của skill tới Wikimedia đi qua `scripts/smflib/wikimedia.py`; cấu hình nằm ở mục `wikimedia` của `config/engines.yml`.
+
+- **Tên gửi đi:** `shot_media_finder-bot/<commit đang cài> (https://github.com/ztaywithme/shot_media_finder) python-urllib/<phiên bản>`. Liên hệ là trang công khai của skill, do chủ skill chọn. Tên này chỉ tới các máy chủ của Wikimedia (`wikimedia.hosts`); mọi máy chủ khác nhận header như trước. Yêu cầu tới Wikimedia không mang `Referer` hay cookie. Một chuyển hướng rời khỏi Wikimedia được hỏi lại bằng header thường, nên tên không theo sang máy chủ khác; chuyển hướng dẫn vào Wikimedia được hỏi lại bằng tên.
+- **Hai yêu cầu cùng lúc, tính trên cả máy:** hai file khoá trong `<state>/wikimedia/`, dùng chung cho mọi lệnh của mọi shot. Chỗ của một tiến trình đã chết không còn hiệu lực.
+- **Khi nhận 429:** khoảng chờ trong `Retry-After` được ghi vào `<state>/wikimedia/pause.json` và mọi lệnh trên máy tuân theo. Khoảng chờ tới 10 giây (`wikimedia.wait_max_s`) thì bước đang chạy chờ rồi hỏi lại một lần. Lâu hơn thì không lệnh nào hỏi Wikimedia cho tới khi hết hạn; ảnh của nó trong bước đó bị loại kèm lý do.
+- **Cỡ ảnh:** thumbnail được xin ở 330 px. Địa chỉ mang cỡ lạ (320 px, 800 px) được đổi sang cỡ chuẩn nhỏ hơn gần nhất. Bước thumbnail không tải bản gốc thay cho thumbnail. Ảnh gốc rộng hơn 3840 px được lấy ở 3840 px (`fetched_from: wikimedia 3840px`). Ảnh gốc nhỏ hơn được lấy nguyên bản; chỉ khi bản gốc không tải được (vượt `image.max_bytes`, hoặc định dạng Pillow không đọc được) skill mới thử một cỡ chuẩn.
+- **Video trên Commons:** yt-dlp chạy dưới cùng tên đó, không kèm các header nó chép của trình duyệt, và giữ một trong hai chỗ trong lúc chạy.
+- **Không có liên hệ** (`wikimedia.contact: ""` trong `config.local.yml`): không yêu cầu nào tới Wikimedia. Engine `wikicommons.images` và `wikicommons.videos` bị bỏ khỏi lượt tìm, kết quả nằm trên máy chủ Wikimedia do engine khác tìm thấy bị loại (`dropped.wikimedia_no_contact`), và `search.py` ghi `wikimedia` trong câu trả lời.
+- **doctor:** `checks.wikimedia` là `named` hoặc `no contact: not asked`. `doctor.py full` xin một thumbnail 120 px và ghi kết quả vào `wikimedia.ok`.
+- **Bài thử** không bao giờ gọi máy chủ thật của Wikimedia (biến môi trường `SMF_NO_WIKIMEDIA`); chúng dùng một máy chủ giả trên máy.
+
+Đã thử với máy chủ thật từ máy Windows ngày 04/12/2026, qua code của skill: yêu cầu thử của doctor, thumbnail 330 px ở cả hai máy chủ, một địa chỉ 320 px được đổi thành 250 px, bản 3840 px của ảnh gốc 5,3 MB (3840×2562, 3,0 MB), và một lệnh yt-dlp đọc metadata của một video Commons. Mọi yêu cầu được trả lời ngay, không lần nào nhận 429.
+
+Chưa kiểm chứng:
+
+- **Trên Muse.** Máy ảo ra mạng qua proxy dùng chung; Wikimedia có thể xử địa chỉ đó khác. `doctor.py full` và `failed_why` sẽ cho biết.
+- **SearXNG.** Yêu cầu tìm kiếm của SearXNG tới API của Commons đi bằng User-Agent của chính SearXNG, không qua phần này.
+- **Video Commons trong nhánh video.** Với yt-dlp 2025.10.22 trên máy Windows, video Commons được thử chỉ có một định dạng và không có thời lượng. Nhánh video có dùng được video như vậy hay không thì chưa rõ.
+
 ## Shot thật đầu tiên trên Muse sau khi sửa phần YouTube
 
 Shot 65 của một plan 201 shot (`b003_u05_s02`: đầu cassette đầu thập niên 80 đang ghi, băng quay, kim VU chạy; chỉ lane video, 1 media), commit `98b0cb7`, 03/12/2026.
@@ -588,9 +625,9 @@ Lần chạy này lộ ra ba lỗi, đã sửa:
 
 - **Hai lệnh chạy cùng lúc ghi đè lên nhau.** Ở shot 23, Muse gửi `shot.py judge` (loại một video) cùng lúc với `video_coarse.py` của video khác. Mỗi lệnh đọc cả file trạng thái, sửa rồi ghi lại cả file; bước chạy lâu hơn ghi sau và xoá mất phán quyết: kết quả có 1 video bị loại thay vì 2. Nay mỗi shot có một khoá lệnh (`shots/<shot>/command.lock`, giữ từ lúc lệnh đọc trạng thái tới khi tiến trình kết thúc). `judge`, `shortlist` và `status` chờ bước đang chạy xong rồi mới làm việc trên trạng thái bước đó để lại. Một bước thứ hai vẫn bị từ chối ngay với `step_running` như trước. Khoá của tiến trình đã chết, hoặc cũ hơn 10 phút, không còn hiệu lực.
 - **SearXNG tắt giữa lượt.** Giữa shot 193 và shot 157, SearXNG ngừng chạy. Shot 157 được tìm chỉ bằng dự phòng SerpApi và Pexels, và kết quả không ghi điều đó. Nay khi không có gì nghe ở cổng của SearXNG, `search.py` tự khởi động nó (cùng script mà `doctor.py preflight` dùng) rồi hỏi lại các truy vấn của lượt. Câu trả lời của `search.py` và mục `search.<lane>.searxng` của kết quả ghi lượt nào SearXNG không trả lời và việc khởi động ra sao. Tắt: `searxng.autostart: false`. Bài thử không bao giờ chạy script khởi động thật (biến môi trường `SMF_NO_SEARXNG_START`): script đó dừng SearXNG đang chạy trước khi khởi động.
-- **Thumbnail hỏng không nói vì sao.** Ở shot 162, cả 29 ảnh của hai engine lưu trữ (`wikicommons.images`, `openverse`) bị loại với `thumbnail_failed`, không kèm lý do. Nay lý do đi kèm (`thumbnail_failed:HTTP 429`), và `image_thumbs.py` trả `failed_why` đếm theo máy chủ và câu trả lời. Mỗi máy chủ nhận tối đa 4 yêu cầu cùng lúc (2 với Wikimedia); máy chủ trả 429 với `Retry-After` tới 3 giây được hỏi lại một lần sau khoảng chờ đó, còn không thì không bị hỏi nữa trong bước ấy.
+- **Thumbnail hỏng không nói vì sao.** Ở shot 162, cả 29 ảnh của hai engine lưu trữ (`wikicommons.images`, `openverse`) bị loại với `thumbnail_failed`, không kèm lý do. Nay lý do đi kèm (`thumbnail_failed:HTTP 429`), và `image_thumbs.py` trả `failed_why` đếm theo máy chủ và câu trả lời. Mỗi máy chủ nhận tối đa 4 yêu cầu cùng lúc; máy chủ trả 429 với `Retry-After` tới 3 giây được hỏi lại một lần sau khoảng chờ đó, còn không thì không bị hỏi nữa trong bước ấy.
 
-Về Wikimedia, đo từ máy Windows cùng ngày: máy chủ ảnh thu nhỏ mà engine `wikicommons.images` trỏ tới (`thumb.wikimedia.org`) trả 429 cho từng yêu cầu của skill, kèm lời nhắc tuân theo chính sách robot của họ. Chính sách đó (wikitech.wikimedia.org/wiki/Robot_policy và chính sách User-Agent của Wikimedia Foundation) yêu cầu script tự xưng tên kèm thông tin liên hệ, không dùng User-Agent của trình duyệt, tối đa 2 kết nối cùng lúc tới máy chủ ảnh, và chờ theo `Retry-After`. Skill hiện gửi User-Agent kiểu trình duyệt, nên ảnh của Wikimedia chưa lấy được; phần User-Agent chưa đổi vì cần người dùng quyết định thông tin liên hệ. Lý do thumbnail của Openverse hỏng trên Muse chưa rõ (từ máy Windows chúng tải được); lần chạy tới sẽ ghi lý do.
+Ảnh của Wikimedia hỏng vì skill gửi User-Agent kiểu trình duyệt, điều chính sách robot của Wikimedia cấm. Việc này đã sửa ở commit sau; xem mục "Wikimedia: hỏi bằng tên của skill". Lý do thumbnail của Openverse hỏng trên Muse chưa rõ (từ máy Windows chúng tải được); lần chạy tới sẽ ghi lý do.
 
 Tên chương trình gửi tới Pexels trong header `User-Agent` nay là một tên chung (`stock-footage-search-script`), không còn chứa tên của skill.
 
@@ -606,7 +643,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 57 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 58 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.

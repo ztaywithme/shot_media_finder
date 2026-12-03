@@ -37,6 +37,9 @@ os.environ.pop('PEXELS_API_KEY', None)                # nor Pexels: no key of th
 # Nor is the SearXNG of this machine ever started or stopped from a test: with this set, only a `searxng.start_cmd`
 # that a test writes into its own config is run (smflib.common.searxng_start).
 os.environ['SMF_NO_SEARXNG_START'] = '1'
+# Nor is Wikimedia: with this set only a stand-in server on this machine is asked under the skill's name
+# (smflib/wikimedia.py); an address on Wikimedia's own servers is refused before any request is made.
+os.environ['SMF_NO_WIKIMEDIA'] = '1'
 # Nor is YouTube asked which player script is current (smflib/ytplayer.py): that address is a closed port too.
 (C.state_dir() / 'config.local.yml').write_text('searxng:\n  url: "http://127.0.0.1:9"\nresult:\n  min_media: 1\n'
                                                 'video:\n  youtube_backup:\n    url: "http://127.0.0.1:9"\n'
@@ -2443,6 +2446,291 @@ def test_thumbnails_say_why_and_leave_a_refusing_host_alone():
     finally:
         closed.shutdown()
         flaky.shutdown()
+
+
+def test_wikimedia_is_asked_by_name():
+    """What Wikimedia's robot policy asks of a script: its own name with a contact and never a browser's User-Agent,
+    two requests at a time on the whole machine, the pause a 429 names kept by every command, only sizes Wikimedia
+    renders, and nothing at all without a contact. (Under the skill's browser-like User-Agent Wikimedia's thumbnail
+    host answered every request with 429; asked by name it answered at once.)"""
+    try:
+        import yaml
+        from PIL import Image
+        import numpy  # noqa: F401
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    import gzip
+    import http.server
+    import threading
+    import urllib.error
+    from smflib import wikimedia as WM
+    from smflib import ytdlp as Y
+    sys.path.insert(0, str(SCRIPTS))
+    import search as S
+    close_active()
+
+    # ---- addresses (the shipped config)
+    cfg = C.config(reload=True)
+    ua = WM.agent(cfg)
+    assert ua.startswith('shot_media_finder-bot/') and '(https://github.com/ztaywithme/shot_media_finder) python-urllib/' in ua, ua
+    assert 'Mozilla' not in ua and WM.agent(C.deep_merge(cfg, {'wikimedia': {'contact': ' '}})) is None
+    assert WM.ours('https://upload.wikimedia.org/x') and WM.ours('//en.wikipedia.org/wiki/X') and WM.ours('https://thumb.wikimedia.org/')
+    assert not any(WM.ours(u) for u in ('https://notwikimedia.org/', 'https://a.org/upload.wikimedia.org/x', 'ia:abc', None))
+    up = 'https://upload.wikimedia.org/wikipedia/commons'
+    o, t = f'{up}/7/76/Old_Shop_%281984%29.jpg', f'{up}/thumb/7/76/Old_Shop_%281984%29.jpg/330px-Old_Shop_%281984%29.jpg'
+    assert WM.rendition(o, 330) == t and WM.original(t) == o and WM.original(o) == o
+    assert WM.original(t.replace('//upload.', '//thumb.')) == o, 'originals live on the upload host'
+    assert WM.tidy(t) == t and WM.tidy(o) == o and WM.tidy(t.replace('330px', '800px')) == t.replace('330px', '500px')
+    assert WM.tidy(t.replace('330px', '9000px')) == t.replace('330px', '3840px') and WM.tidy('https://a.org/x/800px-y.jpg').endswith('800px-y.jpg')
+    assert WM.thumb_address(o) == t and WM.thumb_address(t.replace('330px', '320px')) == t.replace('330px', '250px')
+    assert WM.rendition(f'{up}/a/ab/Map.tif', 1920) == f'{up}/thumb/a/ab/Map.tif/1920px-Map.tif.jpg'
+    assert WM.rendition(f'{up}/a/ab/Logo.svg', 1920) is None and WM.thumb_address(f'{up}/a/ab/Logo.svg') == f'{up}/a/ab/Logo.svg'
+    long_name = 'L' * 170 + '.png'
+    assert WM.rendition(f'{up}/a/ab/{long_name}', 500) == f'{up}/thumb/a/ab/{long_name}/500px-thumbnail.png'
+    assert WM.parts('https://commons.wikimedia.org/wiki/File:X.jpg') is None and WM.parts(f'{up}/archive/7/76/2020-X.jpg') is None
+    paged = f'{up}/thumb/a/ab/Scan.pdf/page3-800px-Scan.pdf.jpg'
+    assert WM.tidy(paged) == paged.replace('800px', '500px') and WM.parts(paged)['prefix'] == 'page3-'
+
+    def tries(w, src=o):
+        return [(u.rsplit('/', 1)[-1].split('-')[0], n) for u, n in WM.full_addresses({'img_src': src, 'declared_w': w}, cfg)]
+    assert tries(6000) == [('3840px', 'wikimedia 3840px'), ('1920px', 'wikimedia 1920px')], 'no original wider than 3840'
+    assert tries(3000) == [('Old_Shop_%281984%29.jpg', 'img_src'), ('1920px', 'wikimedia 1920px')], tries(3000)
+    assert tries(900) == [('Old_Shop_%281984%29.jpg', 'img_src')], tries(900)
+    assert [n for _u, n in tries(None, t.replace('330px', '800px'))] == ['img_src', 'wikimedia 3840px', 'wikimedia 1920px']
+    assert WM.full_addresses({'img_src': f'{up}/a/ab/Logo.svg', 'declared_w': 9000}, cfg) == [(f'{up}/a/ab/Logo.svg', 'img_src')]
+    # a test never reaches Wikimedia's own servers: refused before any request
+    t0 = time.monotonic()
+    try:
+        C.http_get(o, timeout=5)
+        raise AssertionError('the real host was asked')
+    except WM.Refused as e:
+        assert str(e) == WM.OFF_HERE and time.monotonic() - t0 < 2
+
+    # ---- a stand-in for Wikimedia's servers, and another host
+    shop, busy = _blocks(1600, 1200, 31), _blocks(1600, 1200, 32)
+    pics = {'Shop.jpg': (_jpeg(shop), _jpeg(shop.resize((320, 240)))), 'Busy.jpg': (_jpeg(busy), _jpeg(busy.resize((320, 240))))}
+    page = b'<html><head><title>File:Shop.jpg</title></head><body>' + b'a shop of records ' * 200 + b'</body></html>'
+    seen, lock, state = {'w': [], 'o': []}, threading.Lock(), {'busy': 0, 'other': None}
+
+    def handler(kind):
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def answer(self, code, body, ctype, **headers):
+                self.send_response(code)
+                for k, v in headers.items():
+                    self.send_header(k.replace('_', '-'), v)
+                self.send_header('Content-Type', ctype)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                with lock:
+                    seen[kind].append({'path': self.path, 'ua': self.headers.get('User-Agent'),
+                                       'referer': self.headers.get('Referer'), 'cookie': self.headers.get('Cookie')})
+                    if 'Busy.jpg' in self.path:
+                        state['busy'] += 1
+                    n = state['busy']
+                name = self.path.rsplit('/', 1)[-1]
+                if kind == 'o':
+                    if self.path == '/in':
+                        return self.answer(302, b'', 'text/plain', Location=state['wiki'] + '/wikipedia/commons/7/76/Shop.jpg')
+                    return self.answer(200, b'landed', 'text/plain')
+                if self.path == '/out':
+                    return self.answer(302, b'', 'text/plain', Location=state['other'] + '/landed')
+                if self.path.startswith('/wiki/'):
+                    if 'gzip' in (self.headers.get('Accept-Encoding') or ''):
+                        return self.answer(200, gzip.compress(page), 'text/html; charset=UTF-8', Content_Encoding='gzip')
+                    return self.answer(200, page, 'text/html; charset=UTF-8')
+                if 'Closed.jpg' in self.path or ('Busy.jpg' in self.path and n == 1):
+                    return self.answer(429, b'Too many requests', 'text/html',
+                                       Retry_After='30' if 'Closed.jpg' in self.path else '1')
+                for file, (full, small) in pics.items():
+                    if name.endswith(file):
+                        return self.answer(200, small if name[:1].isdigit() and int(name.split('px-')[0]) < 1000 else full, 'image/jpeg')
+                self.send_error(404)
+
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    wiki, other = handler('w'), handler('o')
+    W, O = (f'http://127.0.0.1:{s.server_address[1]}' for s in (wiki, other))
+    state.update(wiki=W, other=O)
+    com = f'{W}/wikipedia/commons'
+    st_dir, fakes, log = TMP / 'state_wikimedia', ROOT / 'tests' / 'fakes', TMP / 'fake_calls_wikimedia.log'
+    st_dir.mkdir()
+
+    def configure(**wm):
+        (st_dir / 'config.local.yml').write_text(yaml.safe_dump({
+            'searxng': {'url': 'http://127.0.0.1:9'}, 'result': {'min_media': 1}, 'ytdlp': {'pace_s': 0},
+            'tools': {'ytdlp': [sys.executable, str(fakes / 'fake_ytdlp.py')]},
+            'wikimedia': {'hosts': [W.split('//')[1]], 'wait_max_s': 3, **wm}}), encoding='utf-8')
+        return C.config(reload=True)
+
+    def asked(kind='w'):
+        with lock:
+            return len(seen[kind])
+
+    old = {k: os.environ.get(k) for k in ('SMF_STATE', 'SMF_OUT', 'SMF_FAKE_LOG', 'SMF_FAKE_BASE')}
+    os.environ.update(SMF_STATE=str(st_dir), SMF_OUT=str(TMP / 'out_wikimedia'), SMF_FAKE_LOG=str(log), SMF_FAKE_BASE=W)
+    try:
+        cfg = configure()
+        ua = WM.agent(cfg)
+        assert WM.ours(com + '/7/76/Shop.jpg') and not WM.ours(O + '/landed') and not WM.ours('http://127.0.0.1:9/search')
+
+        # by name, without the Referer; a size that is not rendered becomes one that is
+        data, _u, ct = C.http_get(f'{com}/thumb/7/76/Shop.jpg/320px-Shop.jpg', headers={'Referer': 'https://a.org/page', 'Cookie': 'a=b'})
+        got = seen['w'][-1]
+        assert data == pics['Shop.jpg'][1] and ct == 'image/jpeg' and got['path'].endswith('/250px-Shop.jpg'), got
+        assert got['ua'] == ua and got['referer'] is None and got['cookie'] is None, got
+        # another host gets what it always got
+        C.http_get(O + '/landed', headers={'Referer': 'https://a.org/page'})
+        assert seen['o'][-1]['ua'] == C.UA and seen['o'][-1]['referer'] == 'https://a.org/page', seen['o'][-1]
+        # a page is asked for compressed and comes unpacked
+        assert C.http_get(W + '/wiki/File:Shop.jpg')[0] == page
+        # the name does not leave Wikimedia with a redirect, and a redirect onto it is asked by name
+        assert C.http_get(W + '/out')[0] == b'landed' and seen['o'][-1]['ua'] == C.UA, seen['o'][-1]
+        assert C.http_get(O + '/in')[0] == pics['Shop.jpg'][0] and seen['w'][-1]['ua'] == ua and seen['o'][-1]['ua'] == C.UA
+
+        # 429 with a short Retry-After: the pause is the machine's; a call that has the patience waits it out
+        try:
+            C.http_get(com + '/a/ab/Busy.jpg')
+            raise AssertionError('429 expected')
+        except urllib.error.HTTPError as e:
+            assert e.code == 429
+        assert 0 < WM.paused() <= 1.0 and (st_dir / 'wikimedia' / 'pause.json').exists()
+        n = asked()
+        try:
+            C.http_get(com + '/7/76/Shop.jpg')
+            raise AssertionError('asked during the pause')
+        except WM.Refused as e:
+            assert 'pause' in str(e) and asked() == n, e
+        t0 = time.monotonic()
+        assert C.http_get(com + '/a/ab/Busy.jpg', patience=3)[0] == pics['Busy.jpg'][0] and time.monotonic() - t0 >= 0.4
+        # … with a long one: nobody asks before it is over, patience or not
+        try:
+            C.http_get(com + '/a/ab/Closed.jpg')
+            raise AssertionError('429 expected')
+        except urllib.error.HTTPError as e:
+            assert e.code == 429
+        n = asked()
+        assert 25 < WM.paused() <= 30
+        try:
+            C.http_get(com + '/7/76/Shop.jpg', patience=30)
+            raise AssertionError('asked during the pause')
+        except WM.Refused:
+            assert asked() == n
+        r, blocked = Y.call(W + '/wiki/File:Clip.webm', ['-J'], 30, cfg)        # yt-dlp is not started either
+        assert r['rc'] == 1 and 'pause' in r['err'] and not blocked and not log.exists(), r
+        WM.forget()
+
+        # two at a time on the whole machine
+        a, b = WM._take(2, time.monotonic() + 1), WM._take(2, time.monotonic() + 1)
+        assert a and b and a != b and WM._take(2, time.monotonic() + 0.3) is None
+        n, t0 = asked(), time.monotonic()
+        try:
+            C.http_get(com + '/7/76/Shop.jpg', timeout=3)
+            raise AssertionError('a third request went out')
+        except WM.Refused as e:
+            assert 'at work' in str(e) and asked() == n and time.monotonic() - t0 < 3, e
+        WM._give(a)
+        assert C.http_get(com + '/7/76/Shop.jpg', timeout=3)[0] == pics['Shop.jpg'][0]
+        WM._give(b)
+        for i in (0, 1):                             # places of a process that is gone are nobody's
+            (st_dir / 'wikimedia' / f'slot{i}.lock').write_text(json.dumps({'pid': 2 ** 22 + 4321, 't': time.time()}), encoding='utf-8')
+        assert C.http_get(com + '/7/76/Shop.jpg', timeout=3)[0] and not list((st_dir / 'wikimedia').glob('slot*.lock'))
+
+        # yt-dlp on a Wikimedia page: under the same name, in place of the headers it copies from a browser
+        r, blocked = Y.call(W + '/wiki/File:Clip.webm', ['-J'], 30, cfg)
+        sent = json.loads(log.read_text(encoding='utf-8').splitlines()[-1])
+        assert r['rc'] == 0 and sent[sent.index('--add-headers') + 1] == f'User-Agent:{ua}', sent
+        assert not list((st_dir / 'wikimedia').glob('slot*.lock')), 'the place is given back'
+        plain = C.deep_merge(cfg, {'tools': {'ytdlp': None}})
+        cmd = Y.cli(plain, ['-J', 'u'], agent=ua)
+        spec = json.loads(cmd[cmd.index('--smf-headers') + 1])
+        assert spec == {'drop': ['Sec-Fetch-Mode', 'Accept-Language'], 'set': {'User-Agent': ua, 'Accept': '*/*'}}, spec
+        assert '--smf-headers' not in Y.cli(plain, ['-J', 'https://vimeo.com/1']), 'other sites keep yt-dlp as it was'
+
+        # ---- the steps of a shot
+        with lock:
+            state['busy'] = 0
+        sid = 'wikimedia_s01'
+        assert cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid, allowed_sources=['press_photo'])))[0] == 0
+        st = state_of(sid)
+        common = {'lane': 'image', 'state': 'new', 'host': 'upload.wikimedia.org', 'engine': 'wikicommons.images',
+                  'engines': ['wikicommons.images'], 'round': 1, 'page_url': W + '/wiki/File:Shop.jpg'}
+        st['cands']['i01'] = dict(common, cand_id='i01', key='img:shop', title='Record shop', url=com + '/7/76/Shop.jpg',
+                                  img_src=com + '/7/76/Shop.jpg', declared_w=6000, declared_h=4500,
+                                  thumbnail_src=f'{com}/thumb/7/76/Shop.jpg/330px-Shop.jpg')
+        # no thumbnail address: the thumbnail size is asked for, never the original in its place
+        st['cands']['i02'] = dict(common, cand_id='i02', key='img:busy', title='Busy shop', url=com + '/a/ab/Busy.jpg',
+                                  img_src=com + '/a/ab/Busy.jpg', declared_w=1600, declared_h=1200, thumbnail_src=None)
+        put_state(sid, st)
+        n = asked()
+        rc, j = cli('image_thumbs.py')
+        assert rc == 0 and (j['thumbnails'], j['failed'], j['failed_why']) == (2, 0, None), j
+        paths = sorted(x['path'] for x in seen['w'][n:])
+        assert paths == ['/wikipedia/commons/thumb/7/76/Shop.jpg/330px-Shop.jpg'] + ['/wikipedia/commons/thumb/a/ab/Busy.jpg/330px-Busy.jpg'] * 2, paths
+        assert all(x['ua'] == ua and x['referer'] is None for x in seen['w'][n:]), seen['w'][n:]
+        assert cli('shot.py', 'shortlist', '--lane', 'image', '--keep', 'i01,i02')[0] == 0
+        n = asked()
+        rc, j = cli('image_full.py')
+        got = {r['id']: r for r in j['images']}
+        assert rc == 0 and sorted(j['passed']) == ['i01', 'i02'], j
+        # the original said to be 6000 px wide is taken at 3840 px; the smaller one is the original itself
+        assert (got['i01']['fetched_from'], got['i02']['fetched_from']) == ('wikimedia 3840px', 'img_src'), got
+        paths = sorted(x['path'] for x in seen['w'][n:])
+        assert paths == ['/wikipedia/commons/a/ab/Busy.jpg', '/wikipedia/commons/thumb/7/76/Shop.jpg/3840px-Shop.jpg'], paths
+        assert all(x['ua'] == ua and x['referer'] is None for x in seen['w'][n:])
+        assert Image.open(got['i01']['view']).size == (1280, 960)
+
+        # ---- without a contact nothing is asked of Wikimedia
+        cfg = configure(contact='')
+        n, calls = asked(), len(log.read_text(encoding='utf-8').splitlines())
+        assert WM.agent(cfg) is None and WM.state_word(cfg).startswith('no contact')
+        try:
+            C.http_get(com + '/7/76/Shop.jpg')
+            raise AssertionError('asked without a contact')
+        except WM.Refused as e:
+            assert str(e) == WM.NO_CONTACT
+        r, blocked = Y.call(W + '/wiki/File:Clip.webm', ['-J'], 30, cfg)
+        assert r['rc'] == 1 and r['err'] == WM.NO_CONTACT and Y.last_call()['attempts'] == ['direct: not asked'], r
+        assert asked() == n and len(log.read_text(encoding='utf-8').splitlines()) == calls
+        shot = dict(SHOT, allowed_sources=['commons'])
+        groups = S.round_groups(cfg, 'image', shot) + S.round_groups(cfg, 'video', shot)
+        assert not any(e.startswith('wikicommons') for g in groups for e in g['engines']), groups
+        full = S.round_groups(C.deep_merge(cfg, {'wikimedia': {'contact': 'x'}}), 'image', shot)
+        assert full[0]['name'] == 'archive' and 'wikicommons.images' in full[0]['engines'], full
+        rows = [{'engine': 'bing images', 'title': 'A shop', 'img_src': com + '/7/76/Shop.jpg', 'url': 'https://a.org/p'},
+                {'engine': 'bing images', 'title': 'A shop', 'img_src': 'https://a.org/s.jpg', 'url': 'https://a.org/q',
+                 'thumbnail_src': f'{com}/thumb/7/76/Shop.jpg/330px-Shop.jpg'},
+                {'engine': 'bing images', 'title': 'Another', 'img_src': 'https://a.org/t.jpg', 'url': 'https://a.org/r'}]
+        kept, _count, dropped = searx.process(rows, 'image', 5, {}, None, set())
+        assert [c['img_src'] for c in kept] == ['https://a.org/t.jpg'] and dropped == {'wikimedia_no_contact': 2}, dropped
+        kept, _count, dropped = searx.process([{'engine': 'wikicommons.videos', 'title': 'A clip', 'url': W + '/wiki/File:Clip.webm'}],
+                                              'video', 5, {}, None, set(), allowed_hosts=['127.0.0.1'])
+        assert not kept and dropped == {'wikimedia_no_contact': 1}, dropped
+        # a thumbnail step that still holds such a candidate says why it is not fetched, once, and asks nothing
+        st = state_of(sid)
+        for n_ in (3, 4):
+            st['cands'][f'i0{n_}'] = dict(common, cand_id=f'i0{n_}', key=f'img:x{n_}', title=f'Shop {n_}',
+                                          url=f'{com}/7/76/X{n_}.jpg', img_src=f'{com}/7/76/X{n_}.jpg', thumbnail_src=None)
+        put_state(sid, st)
+        rc, j = cli('image_thumbs.py')
+        assert rc == 1 and j['error'] == 'no_thumbnails' and j['failed_why'] == {f"{W.split('//')[1]}: {WM.NO_CONTACT}": 2}, j
+        assert asked() == n
+        rc, j = cli('search.py', '--lane', 'image')
+        assert j.get('error') == 'searxng_down' or j.get('wikimedia') == WM.NO_CONTACT, j
+        assert cli('shot.py', 'finish', '--force')[0] == 0
+    finally:
+        for k, v in old.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        C.config(reload=True)
+        wiki.shutdown()
+        other.shutdown()
 
 
 def test_searxng_that_is_not_running_is_started():

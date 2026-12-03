@@ -205,16 +205,59 @@ def pid_alive(pid):
 
 
 # ------------------------------------------------------------------ HTTP
-def http_get(url, timeout=15, max_bytes=5_000_000, headers=None):
-    """→ (bytes, final_url, content_type). Raises on any error; never reads more than max_bytes."""
-    h = {'User-Agent': UA, 'Accept': '*/*'}
-    h.update(headers or {})
-    req = urllib.request.Request(url, headers=h)
-    with urllib.request.urlopen(req, timeout=max(1.0, float(timeout))) as r:
+class Crossing(Exception):
+    """A redirect that leads onto Wikimedia's servers, or away from them: the request is made anew for that side."""
+
+    def __init__(self, url):
+        super().__init__(url)
+        self.url = url
+
+
+class _Redirects(urllib.request.HTTPRedirectHandler):
+    """Wikimedia is asked by name and other hosts are not (smflib/wikimedia.py): a redirect from one side to the other
+    is not followed with the headers of the side it came from."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        from . import wikimedia
+        if wikimedia.ours(newurl) != wikimedia.ours(req.full_url):
+            try:
+                fp.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise Crossing(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch(url, timeout, max_bytes, headers):
+    """One GET with exactly these headers → (bytes, final_url, content_type). An answer sent gzip-compressed is
+    unpacked; neither form is read beyond max_bytes."""
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.build_opener(_Redirects).open(req, timeout=max(1.0, float(timeout))) as r:
         data = r.read(max_bytes + 1)
+        if len(data) <= max_bytes and (r.headers.get('Content-Encoding') or '').lower() == 'gzip':
+            import zlib
+            data = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(data, max_bytes + 1)
         if len(data) > max_bytes:
             raise ValueError(f'response larger than {max_bytes} bytes')
         return data, r.geturl(), (r.headers.get('Content-Type') or '').lower()
+
+
+def http_get(url, timeout=15, max_bytes=5_000_000, headers=None, patience=0.0):
+    """→ (bytes, final_url, content_type). Raises on any error; never reads more than max_bytes.
+    An address on Wikimedia's servers is asked the way its robot policy wants (smflib/wikimedia.py: by name, two at a
+    time on the whole machine, in a size it renders); wikimedia.Refused is raised when it is not to be asked now.
+    `patience`: the seconds this call may wait out a pause Wikimedia asked for, on top of `timeout`."""
+    from . import wikimedia
+    for _ in range(4):
+        try:
+            if wikimedia.ours(url):
+                return wikimedia.get(url, timeout, max_bytes, headers, patience)
+            h = {'User-Agent': UA, 'Accept': '*/*'}
+            h.update(headers or {})
+            return fetch(url, timeout, max_bytes, h)
+        except Crossing as e:
+            url = e.url
+    raise ValueError('redirected to and fro between Wikimedia and other hosts')
 
 
 def tail(text, n=300):

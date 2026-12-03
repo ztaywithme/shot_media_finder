@@ -16,6 +16,7 @@ import io
 import pathlib
 import re
 import sys
+import urllib.error
 import urllib.parse
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -24,6 +25,7 @@ from smflib import searx                # noqa: E402
 from smflib import sheets               # noqa: E402
 from smflib import shotstate as SS      # noqa: E402
 from smflib import stills               # noqa: E402
+from smflib import wikimedia as WM      # noqa: E402
 
 OG = (re.compile(r'<meta[^>]+property=["\']og:image(?::secure_url)?["\'][^>]+content=["\']([^"\']+)', re.I),
       re.compile(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image', re.I))
@@ -70,10 +72,40 @@ def og_image(page, timeout):
     return None
 
 
+def fetch_wikimedia(c, cfg, left):
+    """A picture on Wikimedia's servers: the addresses of wikimedia.full_addresses(), best first (the original, or the
+    widest size Wikimedia renders when the original is wider than that). Its page's og:image is not tried: that is a
+    1200 px copy. → like fetch()."""
+    im = cfg['image']
+    said = []
+    for url, note in WM.full_addresses(c, cfg):
+        if left() < 4:
+            said.append('no time')
+            break
+        try:
+            raw, _u, ct = C.http_get(url, timeout=min(25, max(2, left())), max_bytes=int(im['max_bytes']),
+                                     patience=min(float(cfg['wikimedia'].get('wait_max_s', 10)), max(0.0, left() - 12)))
+            return raw, open_image(raw, ct), note
+        except NotAPicture as e:
+            said.append(f'{note}: {e}'[:120])
+        except WM.Refused as e:
+            said.append(str(e))
+            break                                    # Wikimedia is not to be asked now: no other size either
+        except urllib.error.HTTPError as e:
+            said.append(f'{note}: HTTP {e.code}')
+            if e.code == 429:
+                break
+        except Exception as e:  # noqa: BLE001
+            said.append(f'{note}: {type(e).__name__}: {e}'[:120])
+    return None, None, '; '.join(said)[:240] or 'no address'
+
+
 def fetch(c, cfg, left):
     """→ (raw bytes, PIL image, source note) or (None, None, error)."""
     im = cfg['image']
     src = c.get('img_src') or ''
+    if src.startswith('http') and WM.ours(src, cfg):
+        return fetch_wikimedia(c, cfg, left)
     try:
         if src.startswith('ia:'):
             src = searx.ia_best_image(src[3:], int(im['max_bytes']), min(15, max(2, left())))

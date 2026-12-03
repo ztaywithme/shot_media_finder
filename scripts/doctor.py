@@ -105,9 +105,10 @@ def preflight(cfg):
     checks['youtube_cooldown_s'] = round(left) if left > 0 else 0
     if left > 0:
         checks['youtube_cooldown_why'] = block.get('why') or 'ip'
-    from smflib import pexels, serpapi, ytcookies, ytproxy
+    from smflib import pexels, serpapi, wikimedia, ytcookies, ytproxy
     checks['youtube_backup'] = serpapi.state_word(cfg)       # the stand-in for the `youtube` engine; files only
     checks['stock_pexels'] = pexels.state_word(cfg)          # stock footage for `stock_video` shots; files only
+    checks['wikimedia'] = wikimedia.state_word(cfg)          # asked by name, or not at all; the config only
     checks['youtube_cookies'] = ytcookies.state_word(cfg)    # account cookies in <state>/youtube_cookies/; counts only
     checks['youtube_proxies'] = ytproxy.state_word(cfg)      # the lines of <state>/proxies.txt; counts only, no probe
     return checks, problems
@@ -850,6 +851,17 @@ def main():
         from smflib import serpapi
         backup = report['youtube_backup'] = serpapi.doctor(cfg, cfg['doctor']['test_video_query'])
         checks['youtube_backup'] = serpapi.state_word(cfg)
+        # Wikimedia: one thumbnail asked by name (its robot policy; smflib/wikimedia.py)
+        from smflib import wikimedia
+        wm = report['wikimedia'] = wikimedia.doctor(cfg)
+        if not wm.get('named'):
+            report.setdefault('notes', []).append(
+                'no contact for Wikimedia (wikimedia.contact): its engines are left out and its pictures are not offered')
+        elif wm.get('ok') is False:
+            report.setdefault('notes', []).append(
+                f"Wikimedia does not answer this machine's named request: {wm.get('error')}"
+                + (f" (Retry-After {wm['retry_after']})" if wm.get('retry_after') else '')
+                + '; its pictures will fail at the thumbnail step with that reason')
         # stock footage: one live search at Pexels and the first bytes of one clip file (another host)
         from smflib import pexels
         stock_px = report['stock_pexels'] = pexels.doctor(cfg)

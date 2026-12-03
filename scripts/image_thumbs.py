@@ -24,6 +24,7 @@ from smflib import iatext               # noqa: E402
 from smflib import sheets               # noqa: E402
 from smflib import shotstate as SS      # noqa: E402
 from smflib import stills               # noqa: E402
+from smflib import wikimedia as WM      # noqa: E402
 
 
 def scanned(c):
@@ -48,17 +49,17 @@ def main():
                     'hint': ('Shortlist more from the reserve (shot.py shortlist --keep …), or ' if reserve else '')
                             + 'search.py --lane image for the next round.'}, SS.EXIT_ERROR)
         tdir = s.sub('images', 'thumbs')
-        # A few requests at a time to one host (two to Wikimedia's, which is what its robot policy allows), and a host
-        # that answers "too many requests" (429) is left alone for the rest of this step. Why a thumbnail did not come
-        # is kept: in a real shot all 29 pictures of the archive engines failed here with nothing said of why.
+        # A few requests at a time to one host, and a host that answers "too many requests" (429) is left alone for the
+        # rest of this step. Why a thumbnail did not come is kept: in a real shot all 29 pictures of the archive
+        # engines failed here with nothing said of why.
+        # Wikimedia's hosts are asked by name and count as one host: its limit is for all of them together, and the
+        # pause it asks for is kept by the whole machine (smflib/wikimedia.py).
         gates, refused, guard = {}, {}, threading.Lock()
+        wm = cfg.get('wikimedia') or {}
 
-        def at_once(host):
-            return 2 if host.endswith(('wikimedia.org', 'wikipedia.org')) else 4
-
-        def fetch(url, c):
+        def fetch(url, c, patience=0.0):
             raw, _u, _ct = C.http_get(url, timeout=min(10, max(2, st.left(4))), max_bytes=4_000_000,
-                                      headers={'Referer': c.get('page_url') or ''})
+                                      headers={'Referer': c.get('page_url') or ''}, patience=patience)
             pic = Image.open(io.BytesIO(raw))
             pic.load()
             return pic.convert('RGB')
@@ -68,34 +69,51 @@ def main():
             url = c.get('thumbnail_src') or (c['img_src'] if str(c.get('img_src', '')).startswith('http') else None)
             if not url:
                 return c, None, 'no thumbnail address'
-            host = urllib.parse.urlsplit(url).netloc.lower()
+            ours = WM.ours(url, cfg)
+            if ours:
+                url = WM.thumb_address(url, cfg)     # a size Wikimedia renders, never an original in its place
+                key, most, wait_max = 'wikimedia', int(wm.get('at_once', 2)), float(wm.get('wait_max_s', 10))
+            else:
+                key, most, wait_max = urllib.parse.urlsplit(url).netloc.lower(), 4, 3.0
             with guard:
-                gate = gates.setdefault(host, threading.Semaphore(at_once(host)))
+                gate = gates.setdefault(key, threading.Semaphore(most))
             with gate:
-                if host in refused:
-                    return c, None, f'{refused[host]}, host not asked again'
-                if st.left() < 4:
-                    return c, None, 'no time'
-                try:
-                    return c, fetch(url, c), None
-                except urllib.error.HTTPError as e:
-                    why = f'HTTP {e.code}'
-                    if e.code == 429:
+                patience = 0.0
+                for attempt in (1, 2):
+                    if key in refused:
+                        return c, None, refused[key]
+                    if st.left() < 4:
+                        return c, None, 'no time'
+                    try:
+                        return c, fetch(url, c, patience), None
+                    except urllib.error.HTTPError as e:
+                        why = f'HTTP {e.code}'
+                        if e.code != 429:
+                            return c, None, why
                         # the host names its delay: a short one is waited out once, a longer one ends the asking
                         try:
                             delay = float(e.headers.get('Retry-After') or 99)
                         except (TypeError, ValueError):
                             delay = 99.0
-                        if delay <= 3 and st.left() > delay + 6:
-                            time.sleep(delay)
-                            try:
-                                return c, fetch(url, c), None
-                            except Exception:  # noqa: BLE001
-                                pass
-                        refused[host] = why
-                    return c, None, why
-                except Exception as e:  # noqa: BLE001
-                    return c, None, type(e).__name__
+                        if attempt == 1 and delay <= wait_max and st.left() > delay + 6:
+                            if ours:
+                                patience = delay + 1  # the next request waits out the pause the machine keeps
+                            else:
+                                time.sleep(delay)
+                            continue
+                        refused[key] = f'{why}, host not asked again'
+                        return c, None, why
+                    except WM.Refused as e:
+                        # no contact is set, or another request of this machine was told to wait
+                        left = WM.paused()
+                        if attempt == 1 and 0 < left <= wait_max and st.left() > left + 6:
+                            patience = left + 1
+                            continue
+                        refused[key] = str(e)
+                        return c, None, str(e)
+                    except Exception as e:  # noqa: BLE001
+                        return c, None, type(e).__name__
+                return c, None, 'no answer'
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             got = list(ex.map(get, batch))

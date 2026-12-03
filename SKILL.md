@@ -66,7 +66,7 @@ Prefer B-roll, product and mechanism footage over talking heads. Avoid takes wit
 
 1. `search.py --lane image`, then `image_thumbs.py`. Read the thumbnail sheets. Each cell shows the candidate id, its declared size and host. `failed_why` counts the thumbnails that did not come, by host and by what the host answered; those pictures are out, and nothing is to be done about them.
 2. `shot.py shortlist --lane image --keep i03,i07,i11` with the best first, up to 6. Add `--reject i01:WRONG_SUBJECT,i02:WATERMARK` for clear failures. The rest stays in reserve. When nothing else on the sheets could serve, add `--reject-rest WRONG_SUBJECT` instead of leaving a reserve.
-3. `image_full.py`. It downloads the originals and measures them. Read the `view` file of each picture that passed.
+3. `image_full.py`. It downloads the originals and measures them. Read the `view` file of each picture that passed. `fetched_from: wikimedia 3840px` means the file is Wikimedia's own 3840 px copy of a wider original; judge it like any other.
 4. Judge each one: `shot.py judge --cand iNN --stage full --nf … --fi … --eq … --tf … --usable-as … --crop169 yes --obs "what is seen"`. For a document shot add `--text-readable yes|no`.
 5. When `stop_lane` is true, go to finish. With several media wanted, judge every shortlisted picture that passed `image_full.py` before you search again: pictures already downloaded are the cheapest way to the number.
 6. If every shortlisted picture failed, shortlist the next best from the reserve and run `image_full.py` again before searching another round.

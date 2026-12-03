@@ -109,6 +109,8 @@ def process(results, lane, per_engine, blocklist, exclude, seen, allowed_hosts=N
     """Raw SearXNG results → (kept candidates, kept per engine, dropped per reason). `seen` is updated in place.
     The engine cap is applied after the blocklist and the duplicate filter, so junk does not use up an engine's quota."""
     limits = limits or {}
+    from . import wikimedia
+    no_wikimedia = wikimedia.agent() is None         # no contact is set: nothing on its servers is offered
     domains = blocklist.get('domains') or []
     channels = {str(c).strip().lower() for c in blocklist.get('youtube_channels') or []}
     words = [str(w).lower() for w in blocklist.get('title_keywords') or [] if str(w).strip()]
@@ -140,6 +142,9 @@ def process(results, lane, per_engine, blocklist, exclude, seen, allowed_hosts=N
             key = str(r.get('key') or image_key(src))
             host, media_url = ('archive.org' if src.startswith('ia:') else host_of(src)), src
         author = str(r.get('author') or r.get('source') or '')
+        if no_wikimedia and (wikimedia.ours(media_url) or (lane == 'image' and wikimedia.ours(r.get('thumbnail_src')))):
+            dropped['wikimedia_no_contact'] += 1
+            continue
         if host_in(host, domains) or host_in(host_of(page), domains):
             dropped['blocklist_domain'] += 1
             continue

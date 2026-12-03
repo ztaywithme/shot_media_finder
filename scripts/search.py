@@ -30,18 +30,25 @@ from smflib import searx                # noqa: E402
 from smflib import serpapi              # noqa: E402
 from smflib import shotstate as SS      # noqa: E402
 from smflib import stills               # noqa: E402
+from smflib import wikimedia            # noqa: E402
 
 VIDEO_WORDS = re.compile(r'\b(video|videos|footage|clip|clips|b-roll|broll)\b', re.I)
 
 
 def round_groups(cfg, lane, shot):
+    # Wikimedia is asked by name or not at all (smflib/wikimedia.py): without a contact its engines are left out
+    out_of_it = set() if wikimedia.agent(cfg) else set(cfg['wikimedia'].get('engines') or [])
+
+    def engines(g):
+        return [e for e in g.get('engines') or [] if e not in out_of_it]
+
     if lane == SS.VIDEO:
-        return [{'name': f'video{n}', 'engines': g.get('engines') or [], 'api': g.get('api') or []}
+        return [{'name': f'video{n}', 'engines': engines(g), 'api': g.get('api') or []}
                 for n, g in enumerate(cfg['video']['rounds'], 1)]
     im = cfg['image']
     archive_first = set(shot.get('allowed_sources') or []) & set(im['archive_first_sources'])
     order = im['order_archive_first'] if archive_first else im['order_default']
-    return [{'name': name, 'engines': im['groups'][name].get('engines') or [], 'api': im['groups'][name].get('api') or []}
+    return [{'name': name, 'engines': engines(im['groups'][name]), 'api': im['groups'][name].get('api') or []}
             for name in order]
 
 
@@ -426,6 +433,8 @@ def main():
                'volumes': [{k: v for k, v in vol.items() if v not in (None, 0)} for vol in list(volumes.values())[:8]] or None,
                'start_words': starts or None,
                'errors': [C.scrub(e)[:160] for e in errors] or None, 'served_from_cache': cached or None}
+        if not wikimedia.agent(cfg):
+            out['wikimedia'] = wikimedia.NO_CONTACT   # its engines were not asked, nothing on its servers is offered
         if backup:
             # only when the `youtube` engine gave nothing: did YouTube's search through SerpApi stand in for it (`used`),
             # why it was needed (`why`) and, when it could not help, why not (`reason`)

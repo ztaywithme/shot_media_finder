@@ -86,6 +86,32 @@ searxng:
     - tusksearch videos
     - vuhuv videos
 
+# Wikimedia (Commons, Wikipedia). Its robot policy (wikitech.wikimedia.org/wiki/Robot_policy and the Foundation's
+# User-Agent policy) wants a script to name itself and how its operator is reached, never to copy a browser's
+# User-Agent, to keep to two requests at a time, to wait as long as a 429 answer says, and to ask only for originals or
+# for the sizes Wikimedia renders anyway. The skill's browser-like User-Agent was answered with HTTP 429 by Wikimedia's
+# thumbnail host every time: all 29 pictures of the archive engines of a real shot were lost at the thumbnail step.
+# Asked by name, the same addresses were answered at once (thumbnail, original, file page; 2026-12-04).
+# Everything the skill asks of these hosts goes through smflib/wikimedia.py.
+wikimedia:
+  hosts: [wikimedia.org, wikipedia.org, wikidata.org, wiktionary.org, wikisource.org, wikiquote.org, wikibooks.org,
+          wikinews.org, wikiversity.org, wikivoyage.org, mediawiki.org]     # these and every host under them
+  # Sent to those hosts, and to no other, as  <agent>/<installed commit> (<contact>) python-urllib/<version>.
+  # The contact is this skill's public page (the choice of the skill's owner). With an empty contact nothing is asked
+  # of Wikimedia at all: its engines are left out of the searches and its pictures are not offered.
+  # <state>/config.local.yml can replace or empty it on one machine.
+  agent: "shot_media_finder-bot"
+  contact: "https://github.com/ztaywithme/shot_media_finder"
+  at_once: 2                           # requests at work at one time, on the whole machine (the policy's limit)
+  wait_max_s: 10                       # a 429 is waited out once when its Retry-After asks for no more than this
+  pause_s: 60                          # the pause after a 429 that names no delay
+  thumb_width: 330                     # the size thumbnails are asked in
+  full_width: 3840                     # an original wider than this is taken at this width
+  widths: [20, 40, 60, 120, 250, 330, 500, 960, 1280, 1920, 3840]    # the sizes Wikimedia renders; no other is asked
+  engines: [wikicommons.images, wikicommons.videos]                  # SearXNG engines whose results live there
+  # doctor.py full asks for this one thumbnail to see whether the machine is answered
+  probe: "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a9/Example.jpg/120px-Example.jpg"
+
 video:
   per_engine: 8                        # results kept per engine
   # Videos read before the next search round is asked for (two more per media wanted beyond the first). It is not a
