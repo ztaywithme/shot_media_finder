@@ -1050,6 +1050,9 @@ def test_finish_asks_for_unfinished_work():
     # A rejection says whether frames were looked at. (A real shot rejected five of the six videos it had read
     # straight after their metadata, and its result could not tell them from the one that was looked at.)
     rc, j = cli('shot.py', 'judge', '--cand', 'v08', '--stage', 'coarse', '--reject', 'OFF_INTENT')
+    assert rc == 1 and j['error'] == 'obs_needed', 'a video that was looked at is rejected with a word on what was seen'
+    rc, j = cli('shot.py', 'judge', '--cand', 'v08', '--stage', 'coarse', '--reject', 'OFF_INTENT',
+                '--obs', 'a single-well deck on a bench; no second door anywhere')
     assert rc == 0 and j['frames_seen'] is True and j['note'] is None, j
     rc, j = cli('shot.py', 'judge', '--cand', 'v09', '--stage', 'coarse', '--reject', 'OFF_INTENT')
     assert rc == 0 and j['frames_seen'] is False and 'by metadata' in j['note'], j
@@ -1072,6 +1075,44 @@ def test_finish_asks_for_unfinished_work():
         'judge:OFF_INTENT', 'judge:OFF_INTENT (by metadata)', 'judge:OFF_INTENT (by title)', 'judge:OFF_INTENT (by title)',
         'judge:WRONG_SUBJECT (by title)', 'judge:OFF_INTENT (by title)'], r['rejected'][6:]
     assert (r['rejected_total'], r['rejected_by_metadata'], r['rejected_by_title']) == (12, 1, 4), r
+    seen = {x['cand_id']: x.get('observation') for x in r['rejected']}       # what the judge said it saw travels along
+    assert seen['v08'] == 'a single-well deck on a bench; no second door anywhere' and seen['v09'] is None, seen
+
+    # Unread candidates whose titles name the shot's subject are not dismissed wholesale while there is time to look
+    # at them. (Real shots closed with 91 and 150 s left after dismissing demos of the very machine they wanted.)
+    from smflib import searx
+    deck = {'subject': {'entity': 'Analog dual-cassette dubbing deck'}, 'shot_idea': 'the second well, the door swings shut'}
+    assert searx.names_subject('Pioneer Stereo Double Cassette Deck Player Product Demo CT-W502R', deck) == 2
+    assert searx.names_subject('Cassette Play Sound Effect', deck) == 0, 'one shared word names nothing'
+    assert searx.names_subject('The door swings shut on the well', deck) == 0, 'none of them is a word of the subject'
+    sid = 't009_s04'
+    cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid)))
+    st = state_of(sid)
+    st['lanes_allowed'] = ['video']
+    st['lanes']['video'].update(started=True, rounds_done=2, rounds_total=2)
+    titles = {'v01': 'cat on a sofa', 'v02': 'Marantz cassette deck demo', 'v03': 'Akai cassette deck test',
+              'v04': 'component stereo cassette deck review', 'v05': 'cassette sound effect'}
+    st['cands'] = {cid: {'cand_id': cid, 'lane': 'video', 'state': 'new', 'key': f'yt:CCCCCCCCC{cid[1:]}', 'round': 2,
+                         'engine': 'youtube', 'title': t, 'url': f'https://www.youtube.com/watch?v=CCCCCCCCC{cid[1:]}'}
+                   for cid, t in titles.items()}
+    put_state(sid, st)
+    rc, j = cli('shot.py', 'shortlist', '--lane', 'video', '--reject-rest', 'OFF_INTENT')
+    assert rc == 0 and j['held_for_reading'] == ['v04', 'v02', 'v03'] and j['rejected_by_title'] == 2, j   # best match first
+    assert 'not dismissed' in j['note'] and j['next'] == 'video_meta.py --cand v04 v02', j
+    assert state_of(sid)['lanes']['video']['order'] == ['v04', 'v02', 'v03']
+    rc, j = cli('shot.py', 'finish')
+    assert rc == 1 and '3 video candidates were never read' in j['todo'][0], j['todo']
+    rc, j = cli('shot.py', 'shortlist', '--lane', 'video', '--reject', 'v02:OFF_INTENT')     # by name, with its reason
+    assert rc == 0 and state_of(sid)['cands']['v02']['reject_reason'] == 'judge:OFF_INTENT (by title)', j
+    rc, j = cli('shot.py', 'shortlist', '--lane', 'video', '--keep', 'v03', '--reject-rest', 'OFF_INTENT')
+    assert rc == 0 and j['order'] == ['v03'] and j['held_for_reading'] == ['v04'], 'the one kept by name, then the held one'
+    st = state_of(sid)                                   # the clock is nearly out: nothing is held back any more
+    st['used_s'] = 425.0
+    put_state(sid, st)
+    rc, j = cli('shot.py', 'shortlist', '--lane', 'video', '--reject-rest', 'OFF_INTENT')
+    assert rc == 0 and j['held_for_reading'] is None and j['rejected_by_title'] == 2, j
+    rc, j = cli('shot.py', 'finish')
+    assert rc == 0 and j['result']['reason'] == 'exhausted' and j['result']['rejected_by_title'] == 5, j['result']
 
     sid = 't009_s02'                                     # --force closes it as it is
     cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid)))
@@ -1797,6 +1838,7 @@ def test_youtube_backup_through_serpapi():
         # doctor: the account (free) and one live search; a refused key is named and never printed
         cfg = json.loads(json.dumps(C.config()))
         cfg['video']['youtube_backup']['url'] = base
+        cfg['video']['google_backup'] = {'enabled': False}       # the other stand-in has a test of its own
         os.environ['SERPAPI_API_KEY'] = key
         try:
             d = serpapi.doctor(cfg, 'diner footage')
@@ -1808,6 +1850,145 @@ def test_youtube_backup_through_serpapi():
         finally:
             os.environ.pop('SERPAPI_API_KEY', None)
         assert serpapi.state_word(cfg) == 'no key'
+    finally:
+        srv.shutdown()
+
+
+def test_google_backup_through_serpapi():
+    """`google videos` gives a shot nothing (Google answers SearXNG with a CAPTCHA) → in round 2 the round's queries go
+    to Google's web results on YouTube through SerpApi (a fake one here). Not in round 1, not when Google has
+    answered. Only links to a YouTube video are taken."""
+    try:
+        import yaml
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    import hashlib
+    import http.server
+    import threading
+    import urllib.parse
+    from smflib import serpapi
+    key = 'TESTKEYabcdef0123456789TESTKEYabcdef0123456789'
+    mode = {'google': 'captcha'}
+    asked = []                                   # every search the fake SerpApi was sent
+
+    def vid(prefix, q):
+        return prefix + hashlib.md5(q.encode()).hexdigest()[:11 - len(prefix)]
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def answer(self, code, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            u = urllib.parse.urlsplit(self.path)
+            p = urllib.parse.parse_qs(u.query)
+            if u.path == '/search':                                  # SearXNG
+                q = p['q'][0]
+                rows = [{'engine': 'youtube', 'url': f"https://www.youtube.com/watch?v={vid('YT', q)}",
+                         'title': f'{q} footage', 'length': '8:00'}]
+                if mode['google'] == 'ok':
+                    rows.append({'engine': 'google videos', 'url': f"https://www.youtube.com/watch?v={vid('GV', q)}",
+                                 'title': f'{q} tour', 'length': '7:00'})
+                return self.answer(200, {'results': rows, 'unresponsive_engines':
+                                         [['google videos', 'Suspended: CAPTCHA']] if mode['google'] == 'captcha' else []})
+            if u.path in ('/search.json', '/account.json'):          # SerpApi
+                if p.get('api_key') != [key]:
+                    return self.answer(401, {'error': 'Invalid API key.'})
+                if u.path == '/account.json':
+                    return self.answer(200, {'plan_name': 'Free Plan', 'searches_per_month': 250, 'total_searches_left': 229})
+                asked.append(p)
+                if p['engine'] == ['youtube']:
+                    return self.answer(200, {'video_results': [{'title': 'a film', 'length': '10:00',
+                                                                'link': 'https://www.youtube.com/watch?v=YOUTUBEVID1'}]})
+                q = p['q'][0]
+                return self.answer(200, {'search_metadata': {'status': 'Success'}, 'organic_results': [
+                    {'title': f'{q[:-len(" site:youtube.com")]} demo', 'link': f"https://www.youtube.com/watch?v={vid('G1', q)}",
+                     'source': 'YouTube · Dale’s Vintage Audio', 'duration': '10:00', 'date': '3 years ago',
+                     'snippet': 'both wells running', 'thumbnail': 'data:image/jpeg;base64,AAAA'},
+                    {'title': 'a channel', 'link': 'https://www.youtube.com/@somechannel', 'source': 'YouTube'},
+                    {'title': 'a Short', 'link': 'https://www.youtube.com/shorts/SSSSSSSSSSS', 'source': 'YouTube'},
+                    {'title': 'a listing', 'link': 'https://reverb.com/item/1', 'source': 'Reverb'}]})
+            self.send_error(404)
+
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f'http://127.0.0.1:{srv.server_address[1]}'
+        st_dir = TMP / 'state_google_backup'
+        st_dir.mkdir()
+        (st_dir / 'config.local.yml').write_text(yaml.safe_dump({
+            'searxng': {'url': base, 'query_gap_s': 0}, 'result': {'min_media': 1},
+            'video': {'rounds': [{'engines': ['youtube', 'google videos']}, {'engines': ['youtube']}],
+                      'youtube_backup': {'url': base}, 'google_backup': {'url': base}}}), encoding='utf-8')
+        env = dict(os.environ, SMF_STATE=str(st_dir), SMF_OUT=str(TMP / 'out_google_backup'))
+        (st_dir / 'serpapi_key.txt').write_text(key + '\n', encoding='utf-8')
+
+        def begin(sid, *hints):
+            (st_dir / 'active.json').unlink(missing_ok=True)
+            shot = dict(SHOT, shot_id=sid, allowed_sources=['youtube_real'], search_hints=list(hints) or SHOT['search_hints'])
+            rc, j = cli('shot.py', 'begin', '--shot', shot_file(shot), env=env)
+            assert rc == 0 and j['lanes'] == ['video'], j
+
+        # round 1: Google refuses, and nothing stands in yet: the account's searches are kept for round 2
+        begin('gb_s01')
+        rc, j = cli('search.py', '--lane', 'video', env=env)
+        assert rc == 0 and 'google_backup' not in j and j['unresponsive_engines'] == {'google videos': 'Suspended: CAPTCHA'}, j
+        assert asked == [] and j['kept_per_engine'] == {'youtube': 2}, j
+        # round 2, with the judge's own queries: the first two of them go to Google through SerpApi
+        rc, j = cli('search.py', '--lane', 'video', '--queries', 'double cassette deck demo', 'cassette door closes',
+                    'never sent to the stand-in', env=env)
+        b = j.get('google_backup')
+        assert rc == 0 and b == {'used': True, 'why': 'google videos: Suspended: CAPTCHA', 'searches': 2, 'results': 2,
+                                 'kept': 2}, j
+        assert j['engines'][-1] == 'serpapi.google' and j['kept_per_engine'] == {'youtube': 3, 'serpapi.google': 2}, j
+        mine = [c for c in j['candidates'] if c['engines'] == ['serpapi.google']]
+        assert len(mine) == 2 and all(c['author'] == 'Dale’s Vintage Audio' and c['length_s'] == 600.0 for c in mine), mine
+        assert sorted(a['q'][0] for a in asked) == ['cassette door closes site:youtube.com',
+                                                    'double cassette deck demo site:youtube.com'], asked
+        assert all(a['engine'] == ['google'] and a['gl'] == ['us'] and a['hl'] == ['en'] for a in asked), asked
+        state_text = (st_dir / 'shots' / 'gb_s01' / 'state.json').read_text(encoding='utf-8')
+        assert key not in json.dumps(j) and key not in state_text, 'the key stays in its file'
+        r = cli('shot.py', 'finish', '--force', env=env)[1]['result']
+        sv = r['search']['video']
+        assert sv['google_backup'] == [{'round': 2, 'used': True, 'why': 'google videos: Suspended: CAPTCHA',
+                                        'searches': 2, 'kept': 2}], sv
+        assert sv['unresponsive_reasons'] == {'google videos': 'Suspended: CAPTCHA'}, 'the result says why, not only who'
+
+        # Google answered this shot in round 1: nothing stands in for it in round 2
+        mode['google'] = 'ok'
+        begin('gb_s02', 'kitchen radio 1979 footage', 'fm tuner dial closeup')      # other questions: not from the cache
+        rc, j = cli('search.py', '--lane', 'video', env=env)
+        assert rc == 0 and j['kept_per_engine'] == {'youtube': 2, 'google videos': 2}, j
+        rc, j = cli('search.py', '--lane', 'video', '--queries', 'record shop 1982 footage', env=env)
+        assert rc == 0 and 'google_backup' not in j and len(asked) == 2, j
+        cli('shot.py', 'finish', '--force', env=env)
+
+        # only links to a YouTube video are taken, with the channel out of "YouTube · <channel>"
+        rows = serpapi.google_rows({'organic_results': [
+            {'title': 'a', 'link': 'https://www.youtube.com/watch?v=AAAAAAAAAAA', 'source': 'YouTube · Chas Large', 'duration': '1:19:36'},
+            {'title': 'b', 'link': 'https://youtu.be/BBBBBBBBBBB'}, {'title': 'c', 'link': 'https://www.youtube.com/playlist?list=PL1'},
+            {'title': 'd', 'link': 'https://www.google.com/goto?url=CAES'}, {'title': 'e'}]})
+        assert [(x['title'], x['author'], x['length']) for x in rows] == [('a', 'Chas Large', '1:19:36'), ('b', '', None)], rows
+        assert all(x['engine'] == 'serpapi.google' for x in rows)
+
+        # doctor: after the youtube stand-in, one live search of this one
+        cfg = json.loads(json.dumps(C.config()))
+        cfg['video']['youtube_backup']['url'] = cfg['video']['google_backup']['url'] = base
+        os.environ['SERPAPI_API_KEY'] = key
+        try:
+            d = serpapi.doctor(cfg, 'diner footage')
+            assert d['ok'] and d['google'] == {'ok': True, 'results': 1, 'seconds': d['google']['seconds'], 'with_length': 1,
+                                               'first': 'diner footage demo', 'rounds': [2]}, d
+            assert serpapi.settings(cfg, 'google')['for_engine'] == 'google videos' and serpapi.settings(cfg)['for_engine'] == 'youtube'
+        finally:
+            os.environ.pop('SERPAPI_API_KEY', None)
     finally:
         srv.shutdown()
 

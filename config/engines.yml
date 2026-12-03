@@ -92,6 +92,12 @@ video:
   # machine). A video that has that many is dropped from the search results of the next shot. 0 = no limit.
   # Takes of one video never overlap, whatever this says.
   max_shots_per_source: 2
+  # Unread candidates whose titles name the shot's subject are not dismissed wholesale while there is time to look at
+  # them: `shot.py shortlist --reject-rest` leaves as many of them unread as the time left pays for.
+  read_on:
+    cost_s: 40                         # one more video (read, look, judge), until the shot has read two of its own
+    reserve_s: 45                      # set aside for the fine frames and the clip of a video that fits
+    max: 5                             # left unread by one command at most
   queries_per_round: 3
   # Round 2 is searched with queries the judge rewrote after seeing round 1, so it asks YouTube again, next to the
   # other sites. It used to ask only Vimeo, Dailymotion, Commons and archive.org: on a Muse machine (2026-12-03, a
@@ -118,6 +124,26 @@ video:
     # page and the ranking is much worse.
     params:
       sp: "EgIQAQ=="
+      gl: us
+      hl: en
+  # Stand-in for `google videos`. Google refuses SearXNG's requests (HTTP 403 since March 2026 on any machine, a
+  # CAPTCHA on a Muse machine), so that engine gives nothing. While it has given a shot nothing, the queries of the
+  # rounds named here go to Google's web search through serpapi.com as "<query> site:youtube.com": Google's own
+  # ranking of YouTube pages, with direct links. The same key and the same monthly searches as youtube_backup.
+  # SerpApi's `google_videos` engine is not used: 17 of 20 of its links were Google redirect links.
+  # rounds: [2] spends searches only when round 1 found nothing (about 84 searches for a plan of 201 shots, an
+  # estimate); [] means every round (about 146 with queries: 1, about 292 with queries: 2, more than the free plan).
+  google_backup:
+    enabled: true
+    for_engine: google videos
+    url: "https://serpapi.com"
+    rounds: [2]
+    queries: 2                         # searches spent per round at most (the round's first queries)
+    site: youtube.com
+    timeout_s: 12
+    cooldown_s: 21600
+    retry_s: 300
+    params:
       gl: us
       hl: en
   # Results on other hosts are dropped: yt-dlp support and footage quality are unknown there.

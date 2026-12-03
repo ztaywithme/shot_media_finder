@@ -863,6 +863,10 @@ def main():
         elif backup.get('ok') is False:
             notes.append(f"the SerpApi stand-in for the `youtube` engine does not work here: {backup.get('error')}"
                          + (f" ({backup['detail']})" if backup.get('detail') else ''))
+        google = backup.get('google') or {}
+        if google.get('ok') is False:
+            notes.append(f"the SerpApi stand-in for `google videos` does not work here: {google.get('error')}"
+                         + (f" ({google['detail']})" if google.get('detail') else ''))
         px = report.get('youtube_proxies') or {}
         if px.get('how') == 'direct':
             notes.append(f"{px['direct']} of the {px['probed']} proxies probed answer from this machine: yt-dlp goes "

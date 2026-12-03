@@ -1,4 +1,5 @@
 """YouTube's own search through serpapi.com: the stand-in for SearXNG's `youtube` engine when that engine gives nothing.
+A second stand-in, for `google videos`, asks Google's web results on YouTube the same way (kind `google`).
 
 The key is one line in <state>/serpapi_key.txt (or the environment variable SERPAPI_API_KEY). SerpApi takes the key
 only as a URL parameter (a header is refused), so no URL of this module ever reaches an error text or an output:
@@ -24,7 +25,16 @@ from . import common as C
 ENGINE = 'serpapi'
 DEFAULTS = {'enabled': True, 'for_engine': 'youtube', 'url': 'https://serpapi.com', 'queries': 2, 'timeout_s': 12,
             'cooldown_s': 21600, 'retry_s': 300, 'params': {'sp': 'EgIQAQ==', 'gl': 'us', 'hl': 'en'}}
+# The second stand-in, for SearXNG's `google videos`: Google refuses SearXNG's requests (HTTP 403 since March 2026,
+# a CAPTCHA on a Muse machine). It asks Google's web results for "<query> site:youtube.com". SerpApi's own
+# `google_videos` engine is no use: 17 of 20 links it gave were Google redirect links (measured 2026-12-03), while
+# 16 of 19 web results were direct YouTube links, with duration, channel and date.
+ENGINE_GOOGLE = 'serpapi.google'
+GOOGLE_DEFAULTS = {'enabled': True, 'for_engine': 'google videos', 'url': 'https://serpapi.com', 'queries': 2,
+                   'rounds': [2], 'site': 'youtube.com', 'timeout_s': 12, 'cooldown_s': 21600, 'retry_s': 300,
+                   'params': {'gl': 'us', 'hl': 'en'}}
 NOTHING = "hasn't returned any results"          # the service's words for an empty answer (not a failure)
+_WATCH = re.compile(r'^https?://(?:www\.|m\.)?(?:youtube\.com/watch\?(?:[^#]*&)?v=|youtu\.be/)[A-Za-z0-9_-]{11}')
 
 
 class Failure(Exception):
@@ -35,8 +45,10 @@ class Failure(Exception):
         self.kind, self.detail = kind, detail
 
 
-def settings(cfg):
-    return C.deep_merge(DEFAULTS, (cfg.get('video') or {}).get('youtube_backup') or {})
+def settings(cfg, kind='youtube'):
+    """The settings of a stand-in: `youtube` (video.youtube_backup) or `google` (video.google_backup)."""
+    base, name = (GOOGLE_DEFAULTS, 'google_backup') if kind == 'google' else (DEFAULTS, 'youtube_backup')
+    return C.deep_merge(base, (cfg.get('video') or {}).get(name) or {})
 
 
 def key():
@@ -116,28 +128,50 @@ def rows(data):
     return out
 
 
-def search(q, cfg, timeout, k=None, cache=True):
-    """One query → (rows, from cache: bool). Raises Failure."""
-    bc = settings(cfg)
+def google_rows(data):
+    """A SerpApi answer of Google's web search for "<query> site:youtube.com" → results shaped like SearXNG ones
+    (engine `serpapi.google`). Only links to a YouTube video are taken: channels, playlists, Shorts and the odd page
+    of another site stay out. `source` reads "YouTube · <channel>"."""
+    out = []
+    for v in data.get('organic_results') or []:
+        link = str(v.get('link') or '')
+        if not _WATCH.match(link):
+            continue
+        source, thumb = str(v.get('source') or ''), str(v.get('thumbnail') or '')
+        about = [str(v.get('date') or ''), str(v.get('snippet') or '')]
+        out.append({'engine': ENGINE_GOOGLE, 'engines': [ENGINE_GOOGLE], 'url': link, 'title': str(v.get('title') or ''),
+                    'author': source.split('·', 1)[1].strip() if '·' in source else '',
+                    'length': v.get('duration'), 'thumbnail': thumb if thumb.startswith('http') else None,
+                    'content': ' · '.join(x for x in about if x)[:400]})
+    return out
+
+
+def search(q, cfg, timeout, k=None, cache=True, kind='youtube'):
+    """One query → (rows, from cache: bool). Raises Failure. `kind`: `youtube` (YouTube's own search) or `google`
+    (Google's web results for the query on YouTube)."""
+    bc = settings(cfg, kind)
     k = k or key()
     if not k:
         raise Failure('no_key')
-    params = {'engine': 'youtube', 'search_query': q, **{str(a): str(b) for a, b in (bc.get('params') or {}).items()}}
+    extra = {str(a): str(b) for a, b in (bc.get('params') or {}).items()}
+    params = ({'engine': 'google', 'q': f"{q} site:{bc['site']}", **extra} if kind == 'google'
+              else {'engine': 'youtube', 'search_query': q, **extra})
     h = hashlib.sha1(json.dumps(['serpapi1', sorted(params.items())]).encode()).hexdigest()[:20]
     path = C.cache_dir('search') / f'serpapi_{h}.json'
     hit = C.read_json(path) if cache else None
     if hit and time.time() - float(hit.get('t') or 0) < float(cfg['searxng']['cache_ttl_s']):
         return hit['rows'], True
-    found = rows(_get(bc['url'], 'search.json', params, timeout, k))
+    found = (google_rows if kind == 'google' else rows)(_get(bc['url'], 'search.json', params, timeout, k))
     C.write_json(path, {'t': time.time(), 'q': q, 'rows': found})
     return found, False
 
 
-def backup(queries, cfg, left, why):
-    """The round's queries, sent to YouTube's search through SerpApi → ([(query, rows)], what happened).
+def backup(queries, cfg, left, why, kind='youtube'):
+    """The round's queries, sent to YouTube's search (or, kind `google`, to Google's web results on YouTube) through
+    SerpApi → ([(query, rows)], what happened).
     `left()` → seconds the step still has. `why`: what made the stand-in necessary (it is only passed on).
     The second value is None when the stand-in is switched off."""
-    bc = settings(cfg)
+    bc = settings(cfg, kind)
     if not bc.get('enabled', True):
         return [], None
     info = {'used': False, 'why': why}
@@ -154,7 +188,7 @@ def backup(queries, cfg, left, why):
 
     def one(q):
         try:
-            found, cached = search(q, cfg, t, k)
+            found, cached = search(q, cfg, t, k, kind=kind)
             return q, found, cached, None
         except Failure as e:
             return q, [], False, e
@@ -212,4 +246,15 @@ def doctor(cfg, query):
         block_file().unlink(missing_ok=True)
     except Failure as e:
         out.update(ok=False, error=e.kind, detail=e.detail or None)
+    g = settings(cfg, 'google')
+    if out.get('ok') and g.get('enabled', True):
+        # the stand-in for `google videos`: the same account, one more live search
+        try:
+            t0 = time.monotonic()
+            found, _cached = search(query, cfg, float(g['timeout_s']), cache=False, kind='google')
+            out['google'] = {'ok': True, 'results': len(found), 'seconds': round(time.monotonic() - t0, 1),
+                             'with_length': sum(1 for r in found if r.get('length')),
+                             'first': found[0]['title'][:70] if found else None, 'rounds': g.get('rounds') or 'all'}
+        except Failure as e:
+            out['google'] = {'ok': False, 'error': e.kind, 'detail': e.detail or None}
     return out

@@ -218,6 +218,16 @@ VAGUE = IA_STOP | {'photography', 'portrait', 'press', 'news', 'newspaper', 'hea
                    'original', 'documentary', 'interview', 'youtube'}
 
 
+def names_subject(title, shot):
+    """Does a video's title name what the shot shows? → the number of words it shares with the shot's subject and
+    shot idea, or 0 when they are fewer than two or none of them is a word of the subject itself. ("Pioneer Stereo
+    Double Cassette Deck … Product Demo" names a dual-cassette deck; "Cassette Play Sound Effect" does not.)"""
+    own = set(query_terms((shot.get('subject') or {}).get('entity')))
+    words = own | set(query_terms(shot.get('shot_idea')))
+    said = set(re.findall(r'[a-z0-9]+', str(title or '').lower()))
+    return len(said & words) if len(said & words) >= 2 and said & own else 0
+
+
 def query_terms(q):
     """The words of a query that an answer to it should show somewhere: 3+ characters, not vague. A year alone
     proves nothing (anything can be "1981"), so numbers count only when the query has fewer than two other words."""

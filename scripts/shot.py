@@ -25,6 +25,7 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from smflib import common as C          # noqa: E402
 from smflib import scoring              # noqa: E402
+from smflib import searx                # noqa: E402
 from smflib import shotstate as SS      # noqa: E402
 from smflib import stills               # noqa: E402
 
@@ -339,6 +340,24 @@ def unseen_rank(reason):
     return 2 if reason.endswith(('(by title)', '(by thumbnail)')) else 1 if reason.endswith('(by metadata)') else 0
 
 
+def hold_for_reading(s, cands, kept):
+    """Of the unread video candidates a `--reject-rest` would dismiss, the ones that stay unread instead: their
+    titles name the shot's subject, and the time left pays for a look at them. Best match first.
+
+    Guidance alone did not do this: shots closed with 91 and 150 s left after dismissing demos of the very kind of
+    machine they wanted. How many stay follows the clock: what the shot has spent per video it read so far (between
+    20 and 60 s; `video.read_on.cost_s` before two were read), after `reserve_s` is set aside for the fine frames and
+    the clip of a video that fits. Those the judge kept by name (`kept`) take the room first."""
+    v = s.cfg['video'].get('read_on') or {}
+    read = len([c for c in s.cands(SS.VIDEO) if 'max_height' in c])       # video_meta.py writes it for every video read
+    cost = min(60.0, max(20.0, s.used() / read)) if read >= 2 else float(v.get('cost_s') or 40)
+    room = min(int(v.get('max') or 5), int((s.remaining(SS.VIDEO) - float(v.get('reserve_s') or 0)) / cost)) - kept
+    if room <= 0:
+        return []
+    scored = [(searx.names_subject(c.get('title'), s.d['shot']), c) for c in cands]
+    return [c for hits, c in sorted(scored, key=lambda x: -x[0]) if hits][:room]
+
+
 def cmd_shortlist(args):
     s = SS.load(args.shot_id)
     keep = [x.strip() for x in (args.keep or '').split(',') if x.strip()]
@@ -356,14 +375,26 @@ def cmd_shortlist(args):
         for cid, code in rejects.items():
             c = s.cand(cid)
             c.update(state='rejected', reject_reason=f'judge:{code}' + unseen_mark(c))
-        gone = []
+        gone, held = [], []
         if rest:                                     # the titles alone rule them out: nothing is downloaded for them
-            for c in s.cands(SS.VIDEO, 'new'):
-                if c['cand_id'] not in keep:
+            others = [c for c in s.cands(SS.VIDEO, 'new') if c['cand_id'] not in keep]
+            unread_kept = len([cid for cid in keep if s.cand(cid).get('state') == 'new'])
+            held = [c['cand_id'] for c in hold_for_reading(s, others, unread_kept)]
+            for c in others:
+                if c['cand_id'] not in held:
                     c.update(state='rejected', reject_reason=f'judge:{rest} (by title)')
                     gone.append(c['cand_id'])
+            if held:                                 # they are read after the ones the judge kept
+                s.d['lanes'][SS.VIDEO]['order'] = keep + held
+        first = (keep + held)[:2]
         s.emit({'ok': True, 'order': keep, 'rejected_by_title': len(gone) or None,
-                'next': f'video_meta.py --cand {" ".join(keep[:2])}' if keep else 'search.py --lane video --queries "…" (if a '
+                # unread candidates whose titles name the shot's subject, left in place because there is time for them
+                'held_for_reading': held or None,
+                'note': (f'{len(held)} unread candidates name the subject of this shot and there is time to look at '
+                         'them: they were not dismissed. Read them (video_meta.py, then their frames). One whose title '
+                         'shows another kind of video (a repair, an explainer, a sound effect) is dismissed by name, with '
+                         'its reason: shot.py shortlist --lane video --reject vNN:CODE,vNN:CODE') if held else None,
+                'next': f'video_meta.py --cand {" ".join(first)}' if first else 'search.py --lane video --queries "…" (if a '
                         'round is left), the image lane, or shot.py finish'})
     top = int(s.cfg['image']['confirm_top'])
     done = []
@@ -438,6 +469,12 @@ def cmd_judge(args):
             # no sheet was made for it: the judge has read its title and description and seen no frame. The reason
             # says so, so that a result shows which videos were looked at
             mark = unseen_mark(c)
+            if not mark and not (args.obs or '').strip():
+                # its frames were looked at: one line on what they showed goes into the result. Six videos of a real
+                # shot were rejected with the same code and no word on what was seen in them
+                s.emit({'ok': False, 'error': 'obs_needed',
+                        'hint': 'Add --obs "…": one line on what the frames of this video show and why it does not '
+                                'serve the shot. The result carries it next to the reason.'}, SS.EXIT_ERROR)
             c.update(state='rejected', reject_reason='judge:' + ','.join(scoring.codes(args.reject)) + mark,
                      observation=args.obs)
             s.emit({'ok': True, 'cand': c['cand_id'], 'state': 'rejected', 'frames_seen': not mark,
@@ -675,10 +712,13 @@ def cmd_finish(args):
             if old_file.is_file() and MEDIA_FILE.match(old_file.name):
                 old_file.unlink(missing_ok=True)
     # the candidates that were looked at come first: the list holds 40, and a shot can dismiss more than that by title
-    rejected = sorted(({'cand_id': c['cand_id'], 'kind': c['lane'], 'engine': c.get('engine'), 'url': c.get('url'),
-                        'title': (c.get('title') or '')[:90],
-                        'reason': (c.get('verdict') or {}).get('reject_reason') or c.get('reject_reason')}
-                       for c in s.cands(state=('rejected', 'blocked', 'source_blocked'))),
+    rejected = sorted(({k: v for k, v in {
+        'cand_id': c['cand_id'], 'kind': c['lane'], 'engine': c.get('engine'), 'url': c.get('url'),
+        'title': (c.get('title') or '')[:90],
+        'reason': (c.get('verdict') or {}).get('reject_reason') or c.get('reject_reason'),
+        # what the judge saw: the words given with the rejection, or with the scores that did not pass
+        'observation': str((c.get('verdict') or {}).get('observation') or c.get('observation') or '')[:200] or None,
+    }.items() if k != 'observation' or v} for c in s.cands(state=('rejected', 'blocked', 'source_blocked'))),
                       key=lambda r: unseen_rank(r['reason']))
     unseen = [unseen_rank(r['reason']) for r in rejected]
     rejected_total, rejected = len(rejected), rejected[:40]
@@ -703,7 +743,11 @@ def cmd_finish(args):
         # `youtube_backup`: the rounds in which the `youtube` engine gave nothing, and whether SerpApi stood in for it
         'search': {lane: {'rounds_done': L['rounds_done'], 'rounds_total': L['rounds_total'],
                           'queries': L.get('queries') or [], 'unresponsive_engines': L.get('unresponsive') or [],
-                          **({'youtube_backup': L['backup']} if L.get('backup') else {})}
+                          # why each engine that did not answer did not (the last reason SearXNG gave for it)
+                          **({'unresponsive_reasons': L['unresponsive_why']} if L.get('unresponsive_why') else {}),
+                          **({'youtube_backup': L['backup']} if L.get('backup') else {}),
+                          # the same for `google videos`, in the rounds video.google_backup names
+                          **({'google_backup': L['google_backup']} if L.get('google_backup') else {})}
                    for lane, L in d['lanes'].items()},
         'time': {'limit_s': d['limit_s'], 'used_s': round(s.used(), 1), 'stopped_by': 'time_limit' if timed else None},
         # YouTube calls of the shot: how many were answered without a login, with one (an account cookie), through a

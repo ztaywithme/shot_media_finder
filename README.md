@@ -392,6 +392,22 @@ Báo cáo:
 
 Tắt hẳn: đặt `video.youtube_backup.enabled: false` trong `config.local.yml`.
 
+### Dự phòng cho `google videos`
+
+Google từ chối truy vấn của SearXNG: HTTP 403 trên mọi máy từ tháng 3/2026 (bản SearXNG 2026.12.1 trên máy Windows cũng bị), và CAPTCHA trên máy Muse. `brave.videos` thì bị giới hạn tần suất trên Muse ("too many requests") dù trả lời bình thường trên máy Windows. Sau mỗi lần bị từ chối, SearXNG tạm ngưng engine (theo tài liệu của nó: 1 ngày sau CAPTCHA, 1 giờ sau "too many requests"), nên cả loạt bảy shot chạy trong 17 phút đều thấy hai engine này không trả lời. Không thiết lập nào của SearXNG gỡ được việc đó, và skill không làm gì để vượt CAPTCHA.
+
+Thay cho `google videos`, `search.py` hỏi Google qua SerpApi, dùng chung key và hạn mức với dự phòng `youtube`:
+
+- **Hỏi gì:** kết quả web của Google cho `<truy vấn> site:youtube.com` (`engine=google`). Không dùng `engine=google_videos` của SerpApi: đo ngày 03/12/2026 với hai truy vấn thật, 17 trên 20 link của nó là link chuyển hướng của Google, trong khi cách hỏi web cho 16 trên 19 link YouTube trực tiếp, kèm thời lượng, tên kênh và ngày đăng.
+- **Khi nào:** ở các lượt ghi trong `video.google_backup.rounds`, mặc định chỉ lượt hai, và chỉ khi `google videos` chưa cho shot đó kết quả nào. Lượt hai là lúc lượt một không ra gì và Muse đã viết lại truy vấn. Tối đa 2 truy vấn mỗi lượt.
+- **Hạn mức:** ước tính khoảng 84 lượt cho một plan 201 shot với mặc định; `rounds: []` (mọi lượt) tốn khoảng 146 lượt với 1 truy vấn và khoảng 292 lượt với 2 truy vấn, vượt gói miễn phí 250 lượt. Các con số giả định 40% shot có lane video phải sang lượt hai.
+- **Kết quả** thành ứng viên của engine `serpapi.google`; chỉ lấy link xem video YouTube, bỏ kênh, playlist, Shorts và trang ngoài.
+- **Báo cáo:** `search.py` và kết quả shot có mục `google_backup` như `youtube_backup`; `doctor.py full` có `youtube_backup.google`, tốn thêm một lượt tìm thử. Kết quả shot cũng ghi `search.video.unresponsive_reasons`, lý do gần nhất của từng engine không trả lời.
+
+Đã thử trên máy Windows với SerpApi thật và SearXNG tại chỗ, shot 181 của plan thật: lượt một không gọi SerpApi; lượt hai gửi 2 truy vấn, nhận 11 kết quả, giữ 8 ứng viên có thời lượng và tên kênh, cả 8 đều là video Muse chưa từng có cho shot đó; key không có trong kết quả hay file trạng thái. Chưa chạy trên Muse.
+
+Tắt: đặt `video.google_backup.enabled: false` trong `config.local.yml`.
+
 ## Shot thật đầu tiên trên Muse sau khi sửa phần YouTube
 
 Shot 65 của một plan 201 shot (`b003_u05_s02`: đầu cassette đầu thập niên 80 đang ghi, băng quay, kim VU chạy; chỉ lane video, 1 media), commit `98b0cb7`, 03/12/2026.
@@ -469,6 +485,24 @@ Sau hai lần đó, ba shot nằm trong 37 giây phim lấy 21 giây từ một 
 
 Lần chạy shot 87 cũng cho thấy hướng dẫn "luôn đọc phụ đề cho shot đòi một hành động" chưa được làm theo đều: Muse không chạy `video_subs.py` dù video được chọn có phụ đề tự động. Chưa sửa.
 
+### Loạt bảy shot chỉ có video
+
+Shot 32, 112, 131, 144, 181, 185, 187 chạy liền nhau trên Muse ở commit `6872a4e` (03/12/2026, 17 phút). Trước đó "Tìm lại shot 87" ở cùng commit đã cho thấy mức trần hai shot mỗi video chạy đúng: video TEAC không còn được đưa ra, và clip mới (một video Technics RS-T22, điểm 0,815 thay cho 0,723) có đúng cảnh nạp băng mà shot cần.
+
+- **Bốn shot tìm được clip** (112, 131, 144, 185; điểm 0,725 đến 0,834), ba shot không (32, 181, 187).
+- **YouTube:** 42 lần hỏi, tất cả không đăng nhập, không bot check. Tính từ khi có bộ đếm là 77 lần, chưa lần nào cần cookie.
+- **Nhãn lý do loại dùng được:** cả loạt chỉ một video bị loại mà chưa xem hình, và đó là video không lấy được khung hình nào. Shot 187 đọc 13 video, quá mức 6 cũ.
+- **Shot 144 và 185** lấy đoạn khác của video mà một shot khác đã dùng một lần; hai video đó nay đủ hai shot.
+- **Shot 32** (bản tin truyền hình Mỹ 1979–1985 về home taping) là thiếu nguồn thật: cả 40 tiêu đề đều lạc đề hoặc thuộc thứ plan cấm, loại hết trong 27 giây là đúng.
+- **Shot 181 và 187 dừng khi còn 91 và 150 giây**, sau khi loại 30 và 27 video theo tiêu đề; ở shot 181 trong số đó có năm bản demo hoặc review deck hai hộc. Sáu video shot 181 đã xem đều ghi cùng một lý do `OFF_INTENT`, không có lời nào về cái đã thấy. Một trong sáu video đó, xem lại trên máy Windows, có cảnh cửa hộc đóng lại với băng bên trong, quay cầm tay trong phòng bừa bộn; từ kết quả không biết được Muse loại vì chất lượng hay vì không thấy cảnh đó.
+
+Hai điều được sửa từ loạt này:
+
+- **`--reject-rest` không còn loại sạch khi còn giờ.** Ứng viên chưa đọc mà tiêu đề nêu đúng chủ thể của shot (trùng ít nhất hai từ với chủ thể và ý tưởng shot, trong đó có một từ của chính chủ thể) được giữ lại, nhiều nhất bằng số video mà giờ còn lại đủ trả: `shortlist` báo chúng ở `held_for_reading`, cái khớp nhất đứng đầu. Số video tính theo thời gian shot đã tiêu cho mỗi video nó đọc (từ 20 đến 60 giây), sau khi để dành `video.read_on.reserve_s` cho bước xem kỹ và cắt clip. Muse đọc chúng, hoặc loại từng cái theo tên kèm lý do. Chạy lại lệnh đó trên ứng viên thật của các shot trên (ngoại tuyến): shot 181 ở giây 200 giữ lại một bản review deck hai hộc, shot 187 ở giây 260 giữ lại bốn video, shot 32 giữ lại năm video mà Muse sẽ phải loại theo tên. Phép so tiêu đề là thô: ở shot 187 hai trong bốn video được giữ là video lạc loại.
+- **Lý do loại có lời.** `judge --stage coarse --reject` với một video đã xem hình đòi `--obs` (một dòng về cái khung hình cho thấy), và mỗi mục của `rejected` trong kết quả mang dòng đó ở `observation`.
+
+Ghi nhận, chưa sửa: 17 ứng viên từ archive.org hiện trong ba shot trượt đều lạc đề; `brave.videos` và `google videos` không trả lời ở cả bảy shot; không shot nào chạy bước phụ đề.
+
 ## Chạy bài thử
 
 ```powershell
@@ -481,7 +515,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 51 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 52 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.

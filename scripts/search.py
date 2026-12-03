@@ -250,6 +250,7 @@ def main():
 
         bc = serpapi.settings(cfg)
         answered = main_rows = 0             # SearXNG answers of this round; results of the engine the stand-in is for
+        gave = set(L.get('gave') or [])      # engines that gave a result in any round of this shot
         gap = float(sx.get('query_gap_s') or 0)
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
             text_futs = [ex.submit(ask_text, q) for q in text_queries]
@@ -267,6 +268,7 @@ def main():
                 answered += 1
                 main_rows += sum(1 for r in resp.get('results') or []
                                  if bc['for_engine'] in (r.get('engines') or [r.get('engine')]))
+                gave.update(e for r in resp.get('results') or [] for e in (r.get('engines') or [r.get('engine')]) if e)
                 per_query.append(take(resp.get('results') or [], q))
                 for item in resp.get('unresponsive_engines') or []:
                     name, why = (item + [''])[:2] if isinstance(item, list) else (str(item), '')
@@ -283,6 +285,22 @@ def main():
             why = (f"{eng}: {unresponsive[eng] or 'no answer'}" if eng in unresponsive
                    else 'searxng does not answer' if not answered else f'{eng}: no results')
             found, backup = serpapi.backup(queries, cfg, lambda: st.left(3), why)
+            per_query += [rows for rows in (take(r, q) for q, r in found) if rows]
+
+        # `google videos` has given this shot nothing (Google refuses SearXNG's requests): in the rounds named in
+        # video.google_backup.rounds, Google's web results for the round's queries on YouTube, through SerpApi, stand
+        # in for it. By default that is round 2 only: the round a shot reaches when round 1 found nothing, with the
+        # queries the judge rewrote, so that the account's searches go where they count.
+        L['gave'] = sorted(gave)
+        L['unresponsive_why'] = dict(L.get('unresponsive_why') or {}, **unresponsive)
+        gb, google_backup = serpapi.settings(cfg, 'google'), None
+        if (lane == SS.VIDEO and gb.get('enabled', True) and gb['for_engine'] not in gave
+                and rnd in [int(x) for x in gb.get('rounds') or [rnd]]):
+            eng = gb['for_engine']
+            reason = L['unresponsive_why'].get(eng)
+            why = (f'{eng}: {reason}' if reason else 'searxng does not answer' if g['engines'] and not answered
+                   else f'{eng}: no results')
+            found, google_backup = serpapi.backup(queries, cfg, lambda: st.left(3), why, kind='google')
             per_query += [rows for rows in (take(r, q) for q, r in found) if rows]
 
         if g['engines'] and not per_query and errors:
@@ -321,13 +339,21 @@ def main():
                 backup['kept'] = count.get(serpapi.ENGINE, 0)
             L.setdefault('backup', []).append({'round': rnd, **{k: backup[k] for k in ('used', 'why', 'reason', 'searches', 'kept')
                                                                if k in backup}})
+        if google_backup:
+            if google_backup.get('used'):
+                google_backup['kept'] = count.get(serpapi.ENGINE_GOOGLE, 0)
+            L.setdefault('google_backup', []).append({'round': rnd, **{k: google_backup[k] for k in
+                                                                      ('used', 'why', 'reason', 'searches', 'kept')
+                                                                      if k in google_backup}})
 
         if off_query:
             dropped['off_query_engine'] = sum(off_query.values())
         L['off_query'] = sorted(set(L.get('off_query') or []) | set(off_query))
         out = {'ok': True, 'lane': lane, 'round': rnd, 'rounds_total': len(groups), 'group': g['name'],
                'engines': (g['engines'] + g['api'] + ([iatext.ENGINE] if text_queries else [])
-                           + ([serpapi.ENGINE] if backup and backup.get('used') else [])), 'queries': queries,
+                           + ([serpapi.ENGINE] if backup and backup.get('used') else [])
+                           + ([serpapi.ENGINE_GOOGLE] if google_backup and google_backup.get('used') else [])),
+               'queries': queries,
                'new_candidates': len(ids),
                'kept_per_engine': count, 'dropped': dropped, 'unresponsive_engines': unresponsive,
                # per engine: [results showing a word of their query, results]; an engine far below its
@@ -346,6 +372,9 @@ def main():
             # only when the `youtube` engine gave nothing: did YouTube's search through SerpApi stand in for it (`used`),
             # why it was needed (`why`) and, when it could not help, why not (`reason`)
             out['youtube_backup'] = backup
+        if google_backup:
+            # the same for `google videos`: Google's web results on YouTube through SerpApi, in the rounds it is set for
+            out['google_backup'] = google_backup
         if lane == SS.VIDEO:
             top = s.read_max()
             out['candidates'] = [{'id': cid, 'title': c['title'][:90], 'author': c.get('author'), 'length_s': c.get('length_s'),
