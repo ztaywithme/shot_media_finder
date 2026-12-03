@@ -13,6 +13,10 @@ import concurrent.futures
 import io
 import pathlib
 import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from smflib import common as C          # noqa: E402
@@ -44,30 +48,68 @@ def main():
                     'hint': ('Shortlist more from the reserve (shot.py shortlist --keep …), or ' if reserve else '')
                             + 'search.py --lane image for the next round.'}, SS.EXIT_ERROR)
         tdir = s.sub('images', 'thumbs')
+        # A few requests at a time to one host (two to Wikimedia's, which is what its robot policy allows), and a host
+        # that answers "too many requests" (429) is left alone for the rest of this step. Why a thumbnail did not come
+        # is kept: in a real shot all 29 pictures of the archive engines failed here with nothing said of why.
+        gates, refused, guard = {}, {}, threading.Lock()
+
+        def at_once(host):
+            return 2 if host.endswith(('wikimedia.org', 'wikipedia.org')) else 4
+
+        def fetch(url, c):
+            raw, _u, _ct = C.http_get(url, timeout=min(10, max(2, st.left(4))), max_bytes=4_000_000,
+                                      headers={'Referer': c.get('page_url') or ''})
+            pic = Image.open(io.BytesIO(raw))
+            pic.load()
+            return pic.convert('RGB')
 
         def get(c):
+            """→ (candidate, picture | None, why there is none | None)"""
             url = c.get('thumbnail_src') or (c['img_src'] if str(c.get('img_src', '')).startswith('http') else None)
-            if not url or st.left() < 4:
-                return c, None
-            try:
-                raw, _u, _ct = C.http_get(url, timeout=min(10, max(2, st.left(4))), max_bytes=4_000_000,
-                                          headers={'Referer': c.get('page_url') or ''})
-                pic = Image.open(io.BytesIO(raw))
-                pic.load()
-                return c, pic.convert('RGB')
-            except Exception:  # noqa: BLE001
-                return c, None
+            if not url:
+                return c, None, 'no thumbnail address'
+            host = urllib.parse.urlsplit(url).netloc.lower()
+            with guard:
+                gate = gates.setdefault(host, threading.Semaphore(at_once(host)))
+            with gate:
+                if host in refused:
+                    return c, None, f'{refused[host]}, host not asked again'
+                if st.left() < 4:
+                    return c, None, 'no time'
+                try:
+                    return c, fetch(url, c), None
+                except urllib.error.HTTPError as e:
+                    why = f'HTTP {e.code}'
+                    if e.code == 429:
+                        # the host names its delay: a short one is waited out once, a longer one ends the asking
+                        try:
+                            delay = float(e.headers.get('Retry-After') or 99)
+                        except (TypeError, ValueError):
+                            delay = 99.0
+                        if delay <= 3 and st.left() > delay + 6:
+                            time.sleep(delay)
+                            try:
+                                return c, fetch(url, c), None
+                            except Exception:  # noqa: BLE001
+                                pass
+                        refused[host] = why
+                    return c, None, why
+                except Exception as e:  # noqa: BLE001
+                    return c, None, type(e).__name__
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             got = list(ex.map(get, batch))
 
         known = [(c['cand_id'], c['dhash']) for c in s.cands(SS.IMAGE)
                  if c.get('dhash') is not None and c.get('state') not in ('new', 'rejected')]
-        cells, table, failed, dups, used = [], [], 0, 0, 0
-        for c, pic in got:
+        cells, table, failed, dups, used, failed_why = [], [], 0, 0, 0, {}
+        for c, pic, why in got:
             if pic is None:
-                c.update(state='rejected', reject_reason='thumbnail_failed')
+                c.update(state='rejected', reject_reason=f'thumbnail_failed:{why}')
                 failed += 1
+                url = c.get('thumbnail_src') or c.get('img_src') or ''
+                line = f"{urllib.parse.urlsplit(str(url)).netloc.lower() or '?'}: {why}"
+                failed_why[line] = failed_why.get(line, 0) + 1
                 continue
             h = sheets.dhash(pic)
             # a picture another shot of the plan already has is not laid out again
@@ -96,15 +138,17 @@ def main():
             table.append(row)
         if not cells:
             st.note = 'no thumbnails'
-            s.emit({'ok': False, 'error': 'no_thumbnails', 'failed': failed, 'duplicates': dups,
-                    'used_in_other_shots': used or None, 'hint': 'search.py --lane image for the next round.'}, SS.EXIT_ERROR)
+            s.emit({'ok': False, 'error': 'no_thumbnails', 'failed': failed, 'failed_why': failed_why or None,
+                    'duplicates': dups, 'used_in_other_shots': used or None,
+                    'hint': 'search.py --lane image for the next round.'}, SS.EXIT_ERROR)
         n = len(list(s.sub('sheets').glob('thumbs_*_1.jpg'))) + 1
         # document pages are upright and carry text: taller cells, fewer per sheet
         layout = (4, 8, (320, 440)) if stills.is_document(s.d['shot']) else (4, 12, (320, 240))
         paths = sheets.sheets(cells, s.sub('sheets') / f'thumbs_{n}', *layout)
         st.note = f'{len(cells)} thumbnails'
+        # failed_why: "<host>: <what it answered>" → how many pictures
         s.emit({'ok': True, 'sheets': paths, 'candidates': table, 'thumbnails': len(cells), 'failed': failed,
-                'duplicates_removed': dups, 'used_in_other_shots': used or None,
+                'failed_why': failed_why or None, 'duplicates_removed': dups, 'used_in_other_shots': used or None,
                 'still_unread': len(s.cands(SS.IMAGE, 'new')),
                 'next': f"Read the sheets, then: shot.py shortlist --lane image --keep <best first, up to {im['confirm_top']}> "
                         '[--reject id:CODE,…]'})

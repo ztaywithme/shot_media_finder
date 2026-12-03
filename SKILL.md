@@ -15,6 +15,7 @@ Find one real video clip for a shot of a visual plan. If no clip passes, find on
 - Work on one shot at a time. `shot.py begin` answers `busy` when another shot is open: finish that one first.
 - Pass the `yield_ms` from the command table with every command, so the result comes back in the same call.
 - If a command answers `step_running`, an earlier command is still working. Wait for its result. Do not start another step.
+- Send the commands of a shot one after the other, each when the one before has answered. Two sent together are worked off one after the other all the same (a judgement waits for a step that is at work), so nothing is gained.
 - A shot returns three media unless the request names another number ("1 media", "5 media"): then open it with `--min-media N`. `shot.py begin` answers `media_wanted`. `shot.py judge` and `video_clip.py` answer `media_ready`, `media_wanted` and `stop_lane`. `stop_lane: true` means enough media are ready: go to finish. While fewer are ready and the clock allows, go on: the next candidate, the next search round, then the other lane. Videos and pictures count together. Never lower a score or skip a hard code to reach the number: a shot that ends with fewer media than wanted is a correct result.
 - Obey the clock. If a video command answers `no_time`, go to the image lane. If an image command answers `no_time`, run `shot.py finish`. Do not retry a refused step.
 - A hard violation always rejects, whatever the scores.
@@ -63,7 +64,7 @@ Prefer B-roll, product and mechanism footage over talking heads. Avoid takes wit
 
 ### Image lane
 
-1. `search.py --lane image`, then `image_thumbs.py`. Read the thumbnail sheets. Each cell shows the candidate id, its declared size and host.
+1. `search.py --lane image`, then `image_thumbs.py`. Read the thumbnail sheets. Each cell shows the candidate id, its declared size and host. `failed_why` counts the thumbnails that did not come, by host and by what the host answered; those pictures are out, and nothing is to be done about them.
 2. `shot.py shortlist --lane image --keep i03,i07,i11` with the best first, up to 6. Add `--reject i01:WRONG_SUBJECT,i02:WATERMARK` for clear failures. The rest stays in reserve. When nothing else on the sheets could serve, add `--reject-rest WRONG_SUBJECT` instead of leaving a reserve.
 3. `image_full.py`. It downloads the originals and measures them. Read the `view` file of each picture that passed.
 4. Judge each one: `shot.py judge --cand iNN --stage full --nf … --fi … --eq … --tf … --usable-as … --crop169 yes --obs "what is seen"`. For a document shot add `--text-readable yes|no`.

@@ -570,6 +570,30 @@ Nay điểm tổng có ngưỡng riêng: `scoring.min_total` (0,65) trong `confi
 
 Dòng `observation` trong `rejected` nay dài tới 400 ký tự. Ở 200 ký tự, câu nói vì sao video trên trượt bị cắt giữa chừng.
 
+### Loạt năm shot mới có Pexels
+
+Năm shot chưa chạy lần nào, chạy liền một lượt trên Muse (03/12/2026, commit `4688d43`), 1 media mỗi shot:
+
+| Shot | Chủ thể | Kết quả | Engine | Điểm | Thời gian |
+|---|---|---|---|---|---|
+| 23 | Mâm đĩa than | video | `pexels` | 0,893 | 106 / 720 giây |
+| 146 | Điện Capitol | video | `pexels` | 0,855 | 256 / 480 giây |
+| 162 | Tiệm đĩa có người mua | ảnh | `bing images` | 0,872 | 273 / 480 giây |
+| 193 | Thẻ có dải từ | video | `pexels` | 0,818 | 110 / 480 giây |
+| 157 | Đĩa LP cùng vỏ bìa | video | `serpapi` (YouTube) | 0,744 | 126 / 480 giây |
+
+Mỗi lượt tìm video gửi 2 yêu cầu tới Pexels và giữ 8 ứng viên; không lần nào phải gửi lại. Mọi lời gọi YouTube đều không đăng nhập, không lần nào bị kiểm tra bot. Ngưỡng điểm tổng loại bốn clip lưu trữ thật vì hình mờ, mã thời gian in sẵn và độ phân giải thấp (0,44; 0,575; 0,568; 0,635); clip 0,635 là cảnh Tower Records năm 1984, và shot đó (162) kết thúc bằng một ảnh từ bài báo, mã `INSUFFICIENT_PROVENANCE`.
+
+Lần chạy này lộ ra ba lỗi, đã sửa:
+
+- **Hai lệnh chạy cùng lúc ghi đè lên nhau.** Ở shot 23, Muse gửi `shot.py judge` (loại một video) cùng lúc với `video_coarse.py` của video khác. Mỗi lệnh đọc cả file trạng thái, sửa rồi ghi lại cả file; bước chạy lâu hơn ghi sau và xoá mất phán quyết: kết quả có 1 video bị loại thay vì 2. Nay mỗi shot có một khoá lệnh (`shots/<shot>/command.lock`, giữ từ lúc lệnh đọc trạng thái tới khi tiến trình kết thúc). `judge`, `shortlist` và `status` chờ bước đang chạy xong rồi mới làm việc trên trạng thái bước đó để lại. Một bước thứ hai vẫn bị từ chối ngay với `step_running` như trước. Khoá của tiến trình đã chết, hoặc cũ hơn 10 phút, không còn hiệu lực.
+- **SearXNG tắt giữa lượt.** Giữa shot 193 và shot 157, SearXNG ngừng chạy. Shot 157 được tìm chỉ bằng dự phòng SerpApi và Pexels, và kết quả không ghi điều đó. Nay khi không có gì nghe ở cổng của SearXNG, `search.py` tự khởi động nó (cùng script mà `doctor.py preflight` dùng) rồi hỏi lại các truy vấn của lượt. Câu trả lời của `search.py` và mục `search.<lane>.searxng` của kết quả ghi lượt nào SearXNG không trả lời và việc khởi động ra sao. Tắt: `searxng.autostart: false`. Bài thử không bao giờ chạy script khởi động thật (biến môi trường `SMF_NO_SEARXNG_START`): script đó dừng SearXNG đang chạy trước khi khởi động.
+- **Thumbnail hỏng không nói vì sao.** Ở shot 162, cả 29 ảnh của hai engine lưu trữ (`wikicommons.images`, `openverse`) bị loại với `thumbnail_failed`, không kèm lý do. Nay lý do đi kèm (`thumbnail_failed:HTTP 429`), và `image_thumbs.py` trả `failed_why` đếm theo máy chủ và câu trả lời. Mỗi máy chủ nhận tối đa 4 yêu cầu cùng lúc (2 với Wikimedia); máy chủ trả 429 với `Retry-After` tới 3 giây được hỏi lại một lần sau khoảng chờ đó, còn không thì không bị hỏi nữa trong bước ấy.
+
+Về Wikimedia, đo từ máy Windows cùng ngày: máy chủ ảnh thu nhỏ mà engine `wikicommons.images` trỏ tới (`thumb.wikimedia.org`) trả 429 cho từng yêu cầu của skill, kèm lời nhắc tuân theo chính sách robot của họ. Chính sách đó (wikitech.wikimedia.org/wiki/Robot_policy và chính sách User-Agent của Wikimedia Foundation) yêu cầu script tự xưng tên kèm thông tin liên hệ, không dùng User-Agent của trình duyệt, tối đa 2 kết nối cùng lúc tới máy chủ ảnh, và chờ theo `Retry-After`. Skill hiện gửi User-Agent kiểu trình duyệt, nên ảnh của Wikimedia chưa lấy được; phần User-Agent chưa đổi vì cần người dùng quyết định thông tin liên hệ. Lý do thumbnail của Openverse hỏng trên Muse chưa rõ (từ máy Windows chúng tải được); lần chạy tới sẽ ghi lý do.
+
+Tên chương trình gửi tới Pexels trong header `User-Agent` nay là một tên chung (`stock-footage-search-script`), không còn chứa tên của skill.
+
 ## Chạy bài thử
 
 ```powershell
@@ -582,7 +606,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 54 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 57 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.

@@ -7,6 +7,9 @@ searxng:
   request_timeout_s: 20
   cache_ttl_s: 86400                   # the same query is not sent twice within this time
   query_gap_s: 1.0                     # pause between the queries of one round (they are sent one after the other)
+  # When nothing listens on SearXNG's port, search.py starts it (install/searxng_start.sh, as doctor.py preflight
+  # does) and asks the round's queries again. false: it is left down and the round goes on without it.
+  autostart: true
   engine_timeouts:
     "brave.images": 10
     "google cse images": 15

@@ -34,6 +34,9 @@ from smflib import ff, scoring, searx, storyboard as SB, vtt     # noqa: E402
 # One media per shot unless a test asks for more: the shipped default (three) has a test of its own.
 os.environ.pop('SERPAPI_API_KEY', None)
 os.environ.pop('PEXELS_API_KEY', None)                # nor Pexels: no key of this machine, and a closed port
+# Nor is the SearXNG of this machine ever started or stopped from a test: with this set, only a `searxng.start_cmd`
+# that a test writes into its own config is run (smflib.common.searxng_start).
+os.environ['SMF_NO_SEARXNG_START'] = '1'
 # Nor is YouTube asked which player script is current (smflib/ytplayer.py): that address is a closed port too.
 (C.state_dir() / 'config.local.yml').write_text('searxng:\n  url: "http://127.0.0.1:9"\nresult:\n  min_media: 1\n'
                                                 'video:\n  youtube_backup:\n    url: "http://127.0.0.1:9"\n'
@@ -1526,6 +1529,9 @@ def test_image_lane_end_to_end():
         ids = {c['title']: cid for cid, c in state['cands'].items()}
         rc, j = cli('image_thumbs.py', env=env)
         assert rc == 0 and (j['thumbnails'], j['failed'], j['duplicates_removed']) == (5, 1, 1), j
+        # why the one thumbnail did not come is said, in the answer and in the candidate
+        assert j['failed_why'] == {f'127.0.0.1:{srv.server_address[1]}: HTTP 404': 1}, j['failed_why']
+        assert C.read_json(st_dir / 'shots' / sid / 'state.json')['cands'][ids['No thumb']]['reject_reason'] == 'thumbnail_failed:HTTP 404'
         assert Image.open(j['sheets'][0]).size[0] == 1280 and ids['A den again'] not in [c['id'] for c in j['candidates']]
         keep = [ids[t] for t in ('A den', 'Upscaled', 'Other picture', 'Tiny', 'Via page')]
         rc, j = cli('shot.py', 'shortlist', '--lane', 'image', '--keep', ','.join(keep), env=env)
@@ -2299,6 +2305,239 @@ def test_stock_footage_from_pexels():
                 os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
     finally:
         srv.shutdown()
+
+
+def test_commands_do_not_write_over_each_other():
+    """One command at a time works on a shot. A judgement given while a step is at work waits for the step and is
+    then written onto what the step left; a second step is still refused; a lock whose process is gone is nobody's.
+    (A rejection given while video_coarse.py laid out another video was written over when that step ended: the result
+    of a real shot had one rejected video where there were two.)"""
+    import threading
+    from smflib import shotstate as SS
+    close_active()
+    sid = 'lock_s01'
+    assert cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid, allowed_sources=['youtube_real'])))[0] == 0
+    lock = SS.shot_dir(sid) / 'command.lock'
+    assert not lock.exists(), 'a finished command leaves no lock'
+    st = state_of(sid)
+    for n in (1, 2):
+        st['cands'][f'v0{n}'] = {'cand_id': f'v0{n}', 'lane': 'video', 'state': 'new', 'key': f'yt:LOCKVIDEO0{n}',
+                                 'url': f'https://www.youtube.com/watch?v=LOCKVIDEO0{n}', 'title': f'Deck demo {n}',
+                                 'host': 'youtube.com', 'engine': 'youtube', 'engines': ['youtube'], 'round': 1}
+    put_state(sid, st)
+
+    # a step is at work: this process holds the lock and stands in the state as the running step
+    assert SS.take_lock(sid) is None and lock.exists()
+    st = state_of(sid)
+    st['running'] = {'step': 'video_coarse', 'lane': 'video', 'pid': os.getpid(), 'started': time.time(), 'timeout_s': 90}
+    put_state(sid, st)
+    t0 = time.monotonic()
+    rc, j = cli('search.py', '--lane', 'video')                # another step: refused at once, as before
+    assert rc == 3 and j['error'] == 'step_running' and j['running']['step'] == 'video_coarse', j
+    assert cli('shot.py', 'finish')[0] == 3 and time.monotonic() - t0 < 15
+    got = {}
+
+    def judge():
+        got['t0'] = time.monotonic()
+        got['answer'] = cli('shot.py', 'judge', '--cand', 'v02', '--stage', 'coarse', '--reject', 'WRONG_SUBJECT',
+                            '--obs', 'a repair video')
+        got['t1'] = time.monotonic()
+
+    th = threading.Thread(target=judge)
+    th.start()
+    time.sleep(2.0)
+    assert 'answer' not in got, 'the judgement waits for the step'
+    st = state_of(sid)                                          # the step ends: its own change, then the lock
+    assert st['cands']['v02']['state'] == 'new'
+    st['cands']['v01']['coarse'] = {'mode': 'storyboard'}
+    st['running'] = None
+    put_state(sid, st)
+    SS.release()
+    th.join(60)
+    rc, j = got['answer']
+    assert rc == 0 and got['t1'] - got['t0'] >= 1.5, got
+    st = state_of(sid)
+    assert st['cands']['v02']['state'] == 'rejected' and st['cands']['v02']['reject_reason'].startswith('judge:WRONG_SUBJECT'), st['cands']['v02']
+    assert st['cands']['v01'].get('coarse') == {'mode': 'storyboard'}, 'what the step wrote is still there'
+    assert not lock.exists()
+
+    # a short command in front of a step: the step waits for it, then runs (and here finds SearXNG down)
+    assert SS.take_lock(sid) is None
+    threading.Timer(1.5, SS.release).start()
+    t0 = time.monotonic()
+    rc, j = cli('search.py', '--lane', 'video')
+    assert rc == 1 and j['error'] == 'searxng_down' and time.monotonic() - t0 >= 1.2, j
+    # the lock of a process that is gone, and one older than any command, are taken over
+    lock.write_text(json.dumps({'pid': 2 ** 22 + 4321, 't': time.time()}), encoding='utf-8')
+    t0 = time.monotonic()
+    assert cli('shot.py', 'status')[0] == 0 and time.monotonic() - t0 < 10 and not lock.exists()
+    lock.write_text(json.dumps({'pid': os.getpid(), 't': time.time() - 3600}), encoding='utf-8')
+    old = time.time() - 3600
+    os.utime(lock, (old, old))
+    assert cli('shot.py', 'status')[0] == 0 and not lock.exists()
+    # looking at a state (tick=False) takes no lock
+    assert SS.load(sid, tick=False).sid == sid and not lock.exists()
+    assert cli('shot.py', 'finish', '--force')[0] == 0
+
+
+def test_thumbnails_say_why_and_leave_a_refusing_host_alone():
+    """A thumbnail that does not come says why (in the answer and in the candidate). A host that answers 429 with a
+    short Retry-After is asked once more after that delay; one that keeps refusing is not asked again in this step.
+    (All 29 pictures of the archive engines of a real shot failed with nothing said: Wikimedia answers a script that
+    copies a browser's User-Agent with 429.)"""
+    try:
+        from PIL import Image  # noqa: F401
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    import http.server
+    import threading
+    close_active()
+    pic = _jpeg(_blocks(320, 240, 21))
+    asked, count = {'closed': 0, 'flaky': 0}, threading.Lock()
+
+    def server(kind):
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                with count:
+                    asked[kind] += 1
+                    n = asked[kind]
+                refuse = kind == 'closed' or n == 1
+                body = b'Too many requests' if refuse else pic
+                self.send_response(429 if refuse else 200)
+                if refuse:
+                    self.send_header('Retry-After', '10' if kind == 'closed' else '1')
+                self.send_header('Content-Type', 'text/html' if refuse else 'image/jpeg')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    closed, flaky = server('closed'), server('flaky')
+    try:
+        sid = 'thumbs_s01'
+        assert cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid, allowed_sources=['press_photo'])))[0] == 0
+        st = state_of(sid)
+        hosts = {'closed': f'127.0.0.1:{closed.server_address[1]}', 'flaky': f'127.0.0.1:{flaky.server_address[1]}'}
+        for n in range(1, 8):
+            kind = 'flaky' if n == 7 else 'closed'
+            st['cands'][f'i0{n}'] = {
+                'cand_id': f'i0{n}', 'lane': 'image', 'state': 'new', 'key': f'img:t{n}', 'title': f'Record shop {n}',
+                'url': f'https://a.org/full{n}.jpg', 'img_src': f'https://a.org/full{n}.jpg', 'page_url': 'https://a.org/page',
+                'thumbnail_src': f'http://{hosts[kind]}/t{n}.jpg', 'host': 'a.org', 'engine': 'wikicommons.images', 'round': 1}
+        put_state(sid, st)
+        rc, j = cli('image_thumbs.py')
+        assert rc == 0 and (j['thumbnails'], j['failed']) == (1, 6) and j['candidates'][0]['id'] == 'i07', j
+        why = j['failed_why']
+        assert set(why) == {f"{hosts['closed']}: HTTP 429", f"{hosts['closed']}: HTTP 429, host not asked again"}, why
+        assert sum(why.values()) == 6 and why[f"{hosts['closed']}: HTTP 429"] == asked['closed'] <= 4, (why, asked)
+        assert asked['flaky'] == 2, 'a short Retry-After is waited out once'
+        reasons = sorted(c['reject_reason'] for c in state_of(sid)['cands'].values() if c['state'] == 'rejected')
+        assert len(reasons) == 6 and all(r.startswith('thumbnail_failed:HTTP 429') for r in reasons), reasons
+        assert cli('shot.py', 'finish', '--force')[0] == 0
+    finally:
+        closed.shutdown()
+        flaky.shutdown()
+
+
+def test_searxng_that_is_not_running_is_started():
+    """Nothing listens on SearXNG's port → search.py starts it (here: a command of the test's own config that brings
+    up a server on that port) and asks the round's queries again; the answer and the result say so. With
+    `searxng.autostart: false`, or when the start fails, the round is what it was before: searxng_down.
+    (In a run of five shots SearXNG went down between two of them; the fifth shot was searched without it.)"""
+    try:
+        import yaml
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    import signal
+    import socket
+    close_active()
+    with socket.socket() as probe:                     # a port nothing listens on
+        probe.bind(('127.0.0.1', 0))
+        port = probe.getsockname()[1]
+    work = TMP / 'searxng_start'
+    work.mkdir()
+    (work / 'server.py').write_text(
+        'import http.server, json, sys\n'
+        'class H(http.server.BaseHTTPRequestHandler):\n'
+        '    def log_message(self, *a):\n        pass\n'
+        '    def do_GET(self):\n'
+        '        body = json.dumps({"results": [{"engine": "youtube", "url": "https://www.youtube.com/watch?v=STARTED0001",\n'
+        '                                        "title": "1980s living room stereo system", "length": "4:00"}],\n'
+        '                           "unresponsive_engines": []}).encode()\n'
+        '        self.send_response(200)\n'
+        '        self.send_header("Content-Type", "application/json")\n'
+        '        self.send_header("Content-Length", str(len(body)))\n'
+        '        self.end_headers()\n'
+        '        self.wfile.write(body)\n'
+        'http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()\n', encoding='utf-8')
+    (work / 'start.py').write_text(
+        'import os, pathlib, socket, subprocess, sys, time\n'
+        'here = pathlib.Path(__file__).resolve().parent\n'
+        '(here / "calls.log").open("a").write("start\\n")\n'
+        'if (here / "broken").exists():\n'
+        '    sys.exit("searxng: not installed here")\n'
+        'flags = 0x00000008 | 0x00000200 if os.name == "nt" else 0\n'
+        'p = subprocess.Popen([sys.executable, str(here / "server.py"), sys.argv[1]], stdin=subprocess.DEVNULL,\n'
+        '                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, creationflags=flags,\n'
+        '                     start_new_session=os.name != "nt")\n'
+        '(here / "server.pid").write_text(str(p.pid))\n'
+        'for _ in range(100):\n'
+        '    try:\n'
+        '        socket.create_connection(("127.0.0.1", int(sys.argv[1])), 0.3).close()\n'
+        '        sys.exit(0)\n'
+        '    except OSError:\n'
+        '        time.sleep(0.1)\n'
+        'sys.exit(1)\n', encoding='utf-8')
+    calls = work / 'calls.log'
+    st_dir = TMP / 'state_searxng_start'
+    st_dir.mkdir()
+
+    def config(**searxng):
+        (st_dir / 'config.local.yml').write_text(yaml.safe_dump({
+            'searxng': dict({'url': f'http://127.0.0.1:{port}', 'query_gap_s': 0,
+                             'start_cmd': [sys.executable, str(work / 'start.py'), str(port)]}, **searxng),
+            'result': {'min_media': 1},
+            'video': {'youtube_backup': {'enabled': False}, 'google_backup': {'enabled': False}}}), encoding='utf-8')
+
+    env = dict(os.environ, SMF_STATE=str(st_dir), SMF_OUT=str(TMP / 'out_searxng_start'))
+    try:
+        shot = dict(SHOT, shot_id='start_s01', allowed_sources=['youtube_real'])
+        assert cli('shot.py', 'begin', '--shot', shot_file(shot), env=env)[0] == 0
+        # switched off: left down, an error as before, and nothing was run
+        config(autostart=False)
+        rc, j = cli('search.py', '--lane', 'video', env=env)
+        assert rc == 1 and j['error'] == 'searxng_down' and 'start' not in j and not calls.exists(), j
+        # the start fails: the same error, and it says what the start came to
+        config()
+        (work / 'broken').write_text('x')
+        rc, j = cli('search.py', '--lane', 'video', env=env)
+        assert rc == 1 and j['error'] == 'searxng_down' and j['start']['started'] is False, j
+        assert j['start']['was'] == 'not running' and 'not installed' in j['start']['said'], j
+        assert calls.read_text().count('start') == 1
+        # it starts: the queries are asked again and the round is a round
+        (work / 'broken').unlink()
+        rc, j = cli('search.py', '--lane', 'video', env=env)
+        assert rc == 0 and j['new_candidates'] == 1 and j['errors'] is None, j
+        assert j['searxng']['was'] == 'not running' and j['searxng']['started'] is True, j['searxng']
+        assert calls.read_text().count('start') == 2
+        # it runs now: the next round starts nothing
+        rc, j = cli('search.py', '--lane', 'video', '--queries', 'hi-fi stack', env=env)
+        assert rc == 0 and 'searxng' not in j and calls.read_text().count('start') == 2, j
+        r = cli('shot.py', 'finish', '--force', env=env)[1]['result']
+        assert [(x['round'], x['was'], x['started']) for x in r['search']['video']['searxng']] == [(1, 'not running', True)], r['search']
+    finally:
+        pid = (work / 'server.pid').read_text().strip() if (work / 'server.pid').exists() else ''
+        if pid.isdigit():
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+            except OSError:
+                pass
 
 
 def test_query_names_only_its_engines():
@@ -4257,6 +4496,8 @@ def test_bill_page_inside_its_volume():
                     S.look_inside(SS.load('t011_bill'), argparse.Namespace(inside=volume, queries=queries, leaves=leaves))
             except SystemExit as e:
                 return int(e.code or 0), json.loads(out.getvalue())
+            finally:
+                SS.release()                 # the command lock: a command gives it back when its process ends
             raise AssertionError('look_inside must answer')
 
         rc, j = inside('hear1986', ['"Be it enacted"', '"one cent"'])

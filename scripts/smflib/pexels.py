@@ -29,7 +29,7 @@ from . import stock
 
 ENGINE = 'pexels'
 HOST = 'pexels.com'
-AGENT ='shot_media_finder (stock footage search)'
+AGENT = 'stock-footage-search-script'       # says what asks; names no project, person or machine
 DEFAULTS = {'enabled': True, 'url': 'https://api.pexels.com', 'sources': ['stock_video'], 'rounds': [], 'queries': 2,
             'per_page': 24, 'orientation': 'landscape', 'size': 'medium', 'min_height': 720, 'max_duration_s': 180,
             'timeout_s': 12, 'cooldown_s': 3600, 'retry_s': 300, 'doctor_query': 'city street at night'}

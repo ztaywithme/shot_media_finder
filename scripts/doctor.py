@@ -90,8 +90,7 @@ def preflight(cfg):
     try:
         checks['searxng'] = f"up, {len(searx_config(sx['url']).get('engines') or [])} engines"
     except Exception:  # noqa: BLE001
-        start = C.SKILL_DIR / 'install' / 'searxng_start.sh'
-        r = C.run(['bash', str(start)], 60, env=C.searxng_env(cfg))
+        r = C.searxng_start(cfg, 60) or {'err': 'starting SearXNG is switched off here', 'out': ''}
         try:
             checks['searxng'] = f"started now, {len(searx_config(sx['url']).get('engines') or [])} engines"
         except Exception as e:  # noqa: BLE001

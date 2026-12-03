@@ -92,6 +92,35 @@ def searxng_env(cfg=None):
     return dict(os.environ, SMF_SEARXNG_DIR=str(pathlib.Path(os.path.expanduser(sx['dir']))), SMF_SEARXNG_PORT=str(port))
 
 
+def searxng_start(cfg=None, timeout=60):
+    """Start SearXNG when it does not answer: install/searxng_start.sh, or `searxng.start_cmd` of the config.
+    → what run() gives, or None when nothing was run.
+
+    With SMF_NO_SEARXNG_START in the environment only a `start_cmd` of the config is run. The tests set it: they point
+    SearXNG at a closed port, and the start script, run on a machine that has SearXNG, stops the running one first."""
+    cfg = cfg or config()
+    cmd = cfg['searxng'].get('start_cmd')
+    if not cmd:
+        if os.environ.get('SMF_NO_SEARXNG_START'):
+            return None
+        cmd = ['bash', str(SKILL_DIR / 'install' / 'searxng_start.sh')]
+    return run(cmd, timeout, env=searxng_env(cfg))
+
+
+def port_refused(url, timeout=4.0):
+    """True when nothing listens at the host and port of `url` (the connection is refused): the service is not
+    running, as opposed to busy or slow. (Linux refuses at once; Windows takes about two seconds to say so.)"""
+    import socket
+    u = urllib.parse.urlsplit(url)
+    try:
+        socket.create_connection((u.hostname or '127.0.0.1', u.port or (443 if u.scheme == 'https' else 80)), timeout).close()
+        return False
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        return False
+
+
 # ------------------------------------------------------------------ JSON
 def read_json(path, default=None):
     try:

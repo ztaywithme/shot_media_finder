@@ -253,9 +253,12 @@ def main():
         answered = main_rows = 0             # SearXNG answers of this round; results of the engine the stand-in is for
         gave = set(L.get('gave') or [])      # engines that gave a result in any round of this shot
         gap = float(sx.get('query_gap_s') or 0)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-            text_futs = [ex.submit(ask_text, q) for q in text_queries]
-            api_futs = [ex.submit(ask_api, q) for q in queries] if g['api'] else []
+        asked_rows, revived = [], None
+
+        def ask_searxng():
+            """The round's queries, one after the other → the error lines of those that got no answer."""
+            nonlocal cached, answered, main_rows
+            failed = []
             # One query after the other: three at once reach each engine as a burst, and engines answer a burst
             # with a rate limit that SearXNG turns into an hour-long suspension.
             for n, query in enumerate(queries if g['engines'] else []):
@@ -263,17 +266,39 @@ def main():
                     time.sleep(gap)
                 q, resp, err = ask(query)
                 if err:
-                    errors.append(f'{q[:40]}: {err}')
+                    failed.append(f'{q[:40]}: {err}')
                     continue
                 cached += 1 if resp.get('_cached') else 0
                 answered += 1
                 main_rows += sum(1 for r in resp.get('results') or []
                                  if bc['for_engine'] in (r.get('engines') or [r.get('engine')]))
                 gave.update(e for r in resp.get('results') or [] for e in (r.get('engines') or [r.get('engine')]) if e)
-                per_query.append(take(resp.get('results') or [], q))
+                asked_rows.append(take(resp.get('results') or [], q))
                 for item in resp.get('unresponsive_engines') or []:
                     name, why = (item + [''])[:2] if isinstance(item, list) else (str(item), '')
                     unresponsive[str(name)] = str(why)
+            return failed
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            text_futs = [ex.submit(ask_text, q) for q in text_queries]
+            api_futs = [ex.submit(ask_api, q) for q in queries] if g['api'] else []
+            failed = ask_searxng()
+            # SearXNG is not running (nothing listens on its port): it is started the way doctor.py preflight starts
+            # it, and the round's queries are asked again. In a run of five shots it went down between two of them;
+            # the fifth shot was searched without it, and its result did not say so.
+            if (failed and not answered and sx.get('autostart', True) and st.left() > 40
+                    and C.port_refused(sx['url'])):
+                t0 = time.monotonic()
+                r = C.searxng_start(cfg, min(40, st.left(20)))
+                if r is not None:
+                    revived = {'was': 'not running', 'started': r['rc'] == 0 and not r['timed_out'],
+                               'seconds': round(time.monotonic() - t0, 1)}
+                    if revived['started']:
+                        failed = ask_searxng()
+                    else:
+                        revived['said'] = C.scrub(C.tail(r['err'] or r['out'], 160)) or None
+            errors += failed
+            per_query += asked_rows
             for f in api_futs:
                 per_query.append(f.result())
             per_query = [f.result() for f in text_futs] + per_query      # scanned pages are read first
@@ -314,6 +339,7 @@ def main():
         if g['engines'] and not per_query and errors:
             st.note = 'searxng unreachable'
             s.emit({'ok': False, 'error': 'searxng_down', 'detail': C.scrub('; '.join(errors))[:300],
+                    **({'start': revived} if revived else {}),       # it was not running and could not be started here
                     'hint': 'Run doctor.py preflight (it restarts SearXNG), then search again.'}, SS.EXIT_ERROR)
 
         seen = set(s.d.get('seen_keys') or [])
@@ -370,8 +396,12 @@ def main():
             if stock_info.get('used'):
                 stock_info['kept'] = count.get(pexels.ENGINE, 0)
             L.setdefault('stock', []).append({'round': rnd, **{k: stock_info[k] for k in
-                                                              ('source', 'used', 'reason', 'searches', 'retried', 'kept')
-                                                              if k in stock_info}})
+                                                              ('source', 'used', 'reason', 'searches', 'cached', 'retried',
+                                                               'kept') if k in stock_info}})
+        # a round SearXNG gave no answer in (and what the starting of it came to): the result says so
+        searxng_note = revived or ({'was': 'no answer'} if g['engines'] and not answered and errors else None)
+        if searxng_note:
+            L.setdefault('searxng', []).append({'round': rnd, **{k: v for k, v in searxng_note.items() if k != 'said'}})
 
         if off_query:
             dropped['off_query_engine'] = sum(off_query.values())
@@ -407,6 +437,10 @@ def main():
             # a shot whose plan allows `stock_video`: what Pexels' video search gave this round (`used`, `searches`,
             # `kept`), or why it gave nothing (`reason`: no_key, rate_limit, bad_key, unreachable, …)
             out['stock'] = stock_info
+        if searxng_note:
+            # SearXNG gave this round no answer. `was: not running` → it was started here (`started`), and when that
+            # worked the round's queries were asked again; `was: no answer` → it runs but did not answer in time
+            out['searxng'] = searxng_note
         if lane == SS.VIDEO:
             top = s.read_max()
             out['candidates'] = [{'id': cid, 'title': c['title'][:90], 'author': c.get('author'), 'length_s': c.get('length_s'),

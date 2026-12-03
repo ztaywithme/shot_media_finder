@@ -295,7 +295,7 @@ def summary(s):
 
 
 def cmd_status(args):
-    s = SS.load(args.shot_id)
+    s = SS.load(args.shot_id, wait=True)      # waits for a step that is at work (the command lock)
     run = s.d.get('running')
     s.emit({'ok': True, 'status': s.d['status'], 'brief': brief(s.d) if args.brief else None,
             'lanes': {k: {kk: v[kk] for kk in ('rounds_done', 'rounds_total', 'blocked', 'no_time')}
@@ -359,7 +359,7 @@ def hold_for_reading(s, cands, kept):
 
 
 def cmd_shortlist(args):
-    s = SS.load(args.shot_id)
+    s = SS.load(args.shot_id, wait=True)      # waits for a step that is at work (the command lock)
     keep = [x.strip() for x in (args.keep or '').split(',') if x.strip()]
     rejects = {}
     for item in (args.reject or '').split(','):
@@ -455,7 +455,7 @@ def judge_input(args):
 
 
 def cmd_judge(args):
-    s = SS.load(args.shot_id)
+    s = SS.load(args.shot_id, wait=True)      # waits for a step that is at work (the command lock)
     c = s.cand(args.cand)
     cfg, shot = s.cfg, s.d['shot']
     if c.get('state') == 'blocked':
@@ -750,7 +750,9 @@ def cmd_finish(args):
                           # the same for `google videos`, in the rounds video.google_backup names
                           **({'google_backup': L['google_backup']} if L.get('google_backup') else {}),
                           # stock footage (Pexels), per round, for a shot whose plan allows `stock_video`
-                          **({'stock': L['stock']} if L.get('stock') else {})}
+                          **({'stock': L['stock']} if L.get('stock') else {}),
+                          # the rounds SearXNG gave no answer in, and whether it was started then
+                          **({'searxng': L['searxng']} if L.get('searxng') else {})}
                    for lane, L in d['lanes'].items()},
         'time': {'limit_s': d['limit_s'], 'used_s': round(s.used(), 1), 'stopped_by': 'time_limit' if timed else None},
         # YouTube calls of the shot: how many were answered without a login, with one (an account cookie), through a

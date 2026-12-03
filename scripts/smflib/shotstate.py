@@ -2,9 +2,14 @@
 
 The clock counts working seconds, not wall time: the run time of every command in full, plus the pause between two
 commands up to time.max_gap_s. A VM restart in the middle of a shot therefore costs at most max_gap_s of its limit.
+
+One command at a time works on a shot (the command lock, take_lock()): every command reads the whole state, changes
+it and writes the whole of it back, so two at once write over each other.
 """
 from __future__ import annotations
 
+import atexit
+import json
 import os
 import sys
 import time
@@ -14,6 +19,9 @@ from . import common as C
 VIDEO, IMAGE = 'video', 'image'
 EXIT_ERROR, EXIT_NO_SHOT, EXIT_STEP_RUNNING, EXIT_NO_TIME, EXIT_BUSY = 1, 2, 3, 4, 5
 USED_OVERLAP_S = 0.2        # two takes of one video share footage when they overlap by more than this
+LOCK_SHORT_WAIT_S = 20      # a step waits this long for a short command (a judgement, a shortlist) in front of it
+LOCK_MAX_AGE_S = 600        # a lock older than any command can run is nobody's
+_LOCKS = []                 # lock files this process holds
 
 KEEP_SHOT_KEYS = (
     'shot_id', 'narration', 'line_meaning', 'takeaway', 'subject', 'shot_idea', 'framing', 'composition',
@@ -322,13 +330,93 @@ class Shot:
         C.emit(out, code)
 
 
-def load(sid=None, tick=True):
-    """The shot to work on: the given id, else the active one."""
+def _step_of(sid):
+    """The step that works on the shot right now (its entry in the state), else None."""
+    run = (C.read_json(shot_dir(sid) / 'state.json') or {}).get('running')
+    if run and C.pid_alive(run.get('pid')) and time.time() - float(run.get('started') or 0) < float(
+            run.get('timeout_s') or 0) + 30:
+        return run
+    return None
+
+
+def release():
+    """Give back the command locks of this process (also done when the process ends)."""
+    while _LOCKS:
+        path = _LOCKS.pop()
+        try:
+            if (C.read_json(path) or {}).get('pid') == os.getpid():
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def take_lock(sid, wait=False):
+    """The command lock of a shot: held from here to the end of the process. → None when it is ours, else what is in
+    the way ({'step', 'lane', 'started'} of a running step, or {'step': 'another command'}).
+
+    A step that finds a step at work is refused at once, as before (`step_running`). With wait=True (a judgement, a
+    shortlist, a status) the command waits for the step to end and then works on the state the step left: a
+    rejection given while video_coarse.py was laying out another video was written over when that step ended, and
+    the result did not have it. A step that finds a short command in front of it waits for that one.
+
+    A lock whose process is gone, or older than any command can run, is nobody's."""
+    path = shot_dir(sid) / 'command.lock'
+    if _LOCKS and str(path) in [str(p) for p in _LOCKS]:
+        return None
+    t0, limit = time.monotonic(), float(LOCK_SHORT_WAIT_S)
+    while True:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            holder = C.read_json(path)
+            try:
+                age = time.time() - os.path.getmtime(path)
+            except OSError:
+                continue                                   # gone in between: try again
+            written = holder is not None or age > 3        # a lock file just made may not have its line yet
+            if written and (not C.pid_alive((holder or {}).get('pid')) or age > LOCK_MAX_AGE_S):
+                try:
+                    os.remove(path)
+                except OSError:
+                    time.sleep(0.05)
+                continue
+            run = _step_of(sid)
+            if run and not wait:
+                return {k: run.get(k) for k in ('step', 'lane', 'started')}
+            if run:
+                limit = max(limit, float(run.get('timeout_s') or 0) + 30)
+            if time.monotonic() - t0 > limit:
+                return {k: run.get(k) for k in ('step', 'lane', 'started')} if run else {'step': 'another command'}
+            time.sleep(0.2)
+        except OSError:                                    # Windows, while the other process removes its lock
+            if time.monotonic() - t0 > limit:
+                return {'step': 'another command'}
+            time.sleep(0.1)
+        else:
+            os.write(fd, json.dumps({'pid': os.getpid(), 't': time.time()}).encode())
+            os.close(fd)
+            if not _LOCKS:
+                atexit.register(release)
+            _LOCKS.append(path)
+            return None
+
+
+def load(sid=None, tick=True, wait=False):
+    """The shot to work on: the given id, else the active one. A command (tick=True) takes the shot's command lock;
+    wait=True: see take_lock(). tick=False only looks at the state and takes no lock."""
     if not sid:
         a = active()
         sid = a.get('shot_id') if a else None
     if not sid:
         C.emit({'ok': False, 'error': 'no_active_shot', 'hint': 'Start with: shot.py begin --shot <file>'}, EXIT_NO_SHOT)
+    if not (shot_dir(sid) / 'state.json').exists():
+        C.emit({'ok': False, 'error': 'unknown_shot', 'shot_id': sid}, EXIT_NO_SHOT)
+    if tick:
+        busy = take_lock(sid, wait)
+        if busy:
+            C.emit({'ok': False, 'error': 'step_running', 'shot_id': sid, 'running': busy,
+                    'hint': 'Wait for the running step to return its result. Do not start another step.'},
+                   EXIT_STEP_RUNNING)
     d = C.read_json(shot_dir(sid) / 'state.json')
     if not d:
         C.emit({'ok': False, 'error': 'unknown_shot', 'shot_id': sid}, EXIT_NO_SHOT)
