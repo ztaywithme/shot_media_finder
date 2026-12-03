@@ -503,18 +503,6 @@ Hai điều được sửa từ loạt này:
 
 Ghi nhận, chưa sửa: 17 ứng viên từ archive.org hiện trong ba shot trượt đều lạc đề; `brave.videos` và `google videos` không trả lời ở cả bảy shot; không shot nào chạy bước phụ đề.
 
-### Tìm lại shot 181 và 187 ở commit `e18751f`
-
-Cả ba thay đổi của commit đó chạy đúng trên Muse (03/12/2026), và hai shot vẫn `not_found`:
-
-- **Dự phòng Google qua SerpApi** được dùng ở lượt hai của cả hai shot (2 lượt tìm mỗi shot, giữ 8 và 4 ứng viên). Không ứng viên nào thành clip; ở shot 181, 7 trong 8 bị loại theo tiêu đề vì truy vấn lượt hai của Muse đã trôi sang "nạp băng vào deck" và Google trả về deck một hộc.
-- **`unresponsive_reasons`** ghi `google videos: Suspended: CAPTCHA` và `brave.videos: Suspended: too many requests`.
-- **Đọc tiếp khi còn giờ:** shot 181 chạy tới giới hạn (252 trên 300 giây, `time_limit`); shot 187 xem 19 video thay vì 13.
-- **Phụ đề:** shot 181 chạy `video_subs.py` hai lần, cả hai lần lấy được.
-- **Dòng `observation`** cho thấy vì sao không tìm được. Ở shot 181 (cửa hộc thứ hai của deck hai hộc đóng lại, có băng bên trong), ba video có cảnh cửa hộc đóng: một cái đóng cửa hộc thứ hai nhưng hộc trống, hai cái đóng cửa hộc thứ nhất có băng. Cả ba bị loại bằng `OFF_INTENT` ở bước xem sơ bộ, trước khi được chấm điểm, dù ràng buộc cứng của plan chỉ là "deck analog hai hộc". Ở shot 187, một chiếc mui trần cổ chạy xa dần lúc chiều vàng trong 18 giây bị loại vì logo kênh ở góc, thứ mà skill xếp là lỗi mềm. Xem lại khung hình trên máy Windows: mô tả của Muse đúng.
-
-Sửa từ lần chạy này: SKILL.md có mục "Required and hoped for". Điều bắt buộc là `hard_constraints`, `must_not`, `unit_must_avoid`, `must_show`, thời kỳ khi `era_level` là `required`, và đúng vật khi `exact_required`. `shot_idea`, `framing`, `motion_intent`, `soft_prefs` là điều mong muốn. Đoạn có đủ điều bắt buộc mà lệch điều mong muốn thì không bị loại bằng tay nữa: nó đi tới bước chấm điểm, với điểm thấp hơn, mã lỗi mềm và chỗ lệch ghi trong quan sát; ngưỡng điểm quyết định. Ở bước xem sơ bộ chỉ loại khi không đoạn nào cho thấy điều câu thoại nói tới, hoặc khi vi phạm điều bắt buộc. Hệ quả: kết quả sẽ có những clip khớp lỏng hơn kèm điểm và lời mô tả, và mỗi shot xem được ít video hơn vì mỗi đoạn chấm điểm tốn 20 đến 40 giây. Chi tiết nào là bắt buộc thì phải nằm trong `must_show` hoặc ràng buộc cứng của plan. Dòng `observation` trong kết quả dài tới 400 ký tự thay vì 200. Đây là lời hướng dẫn cho Muse; chưa chạy trên Muse.
-
 ## Chạy bài thử
 
 ```powershell

@@ -147,10 +147,7 @@ def main():
                 'sparse_hint': ('Cells are further apart than a short action lasts. If nothing fits but the video is '
                                 'promising, run again with --spans around the likely parts.') if sparse else None,
                 'next': (f'Read every sheet, then: shot.py judge --cand {c["cand_id"]} --stage coarse --windows a-b[,c-d] '
-                         f"(up to {v['max_windows']} windows, each up to {v['window_max_s']} s). A stretch that shows "
-                         'what the line is about and breaks nothing required is a window even when it misses part of '
-                         'the shot idea: it is scored at the final stage. --reject CODE --obs "…" only when no stretch '
-                         'shows what the line is about, or something required is broken')})
+                         f"(up to {v['max_windows']} windows, each up to {v['window_max_s']} s) or --reject CODE")})
 
 
 if __name__ == '__main__':

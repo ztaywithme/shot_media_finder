@@ -474,9 +474,7 @@ def cmd_judge(args):
                 # shot were rejected with the same code and no word on what was seen in them
                 s.emit({'ok': False, 'error': 'obs_needed',
                         'hint': 'Add --obs "…": one line on what the frames of this video show and why it does not '
-                                'serve the shot. The result carries it next to the reason. If a stretch does show what '
-                                'the line is about and only misses part of the shot idea, do not reject: name it with '
-                                '--windows and score it at the final stage.'}, SS.EXIT_ERROR)
+                                'serve the shot. The result carries it next to the reason.'}, SS.EXIT_ERROR)
             c.update(state='rejected', reject_reason='judge:' + ','.join(scoring.codes(args.reject)) + mark,
                      observation=args.obs)
             s.emit({'ok': True, 'cand': c['cand_id'], 'state': 'rejected', 'frames_seen': not mark,
@@ -719,7 +717,7 @@ def cmd_finish(args):
         'title': (c.get('title') or '')[:90],
         'reason': (c.get('verdict') or {}).get('reject_reason') or c.get('reject_reason'),
         # what the judge saw: the words given with the rejection, or with the scores that did not pass
-        'observation': str((c.get('verdict') or {}).get('observation') or c.get('observation') or '')[:400] or None,
+        'observation': str((c.get('verdict') or {}).get('observation') or c.get('observation') or '')[:200] or None,
     }.items() if k != 'observation' or v} for c in s.cands(state=('rejected', 'blocked', 'source_blocked'))),
                       key=lambda r: unseen_rank(r['reason']))
     unseen = [unseen_rank(r['reason']) for r in rejected]
