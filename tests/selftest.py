@@ -2396,7 +2396,11 @@ def test_thumbnails_say_why_and_leave_a_refusing_host_alone():
     import threading
     close_active()
     pic = _jpeg(_blocks(320, 240, 21))
-    asked, count = {'closed': 0, 'flaky': 0}, threading.Lock()
+    asked, count = {'closed': 0, 'flaky': 0, 'odd': 0}, threading.Lock()
+    # what else comes in place of a thumbnail: a picture cut short, a refusal with a reason, a web page, nothing
+    odd = {'/cut.jpg': (200, 'image/jpeg', pic[:len(pic) // 2]),
+           '/gone.jpg': (424, 'application/json', b'{"detail":"Thumbnail unavailable from provider."}'),
+           '/page.jpg': (200, 'text/html; charset=utf-8', b'<!doctype html><html><body>sign in</body></html>')}
 
     def server(kind):
         class H(http.server.BaseHTTPRequestHandler):
@@ -2407,6 +2411,17 @@ def test_thumbnails_say_why_and_leave_a_refusing_host_alone():
                 with count:
                     asked[kind] += 1
                     n = asked[kind]
+                if kind == 'odd':
+                    if self.path not in odd:             # /drop.jpg: the line is closed without an answer
+                        self.close_connection = True
+                        return
+                    code, ctype, body = odd[self.path]
+                    self.send_response(code)
+                    self.send_header('Content-Type', ctype)
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 refuse = kind == 'closed' or n == 1
                 body = b'Too many requests' if refuse else pic
                 self.send_response(429 if refuse else 200)
@@ -2421,31 +2436,45 @@ def test_thumbnails_say_why_and_leave_a_refusing_host_alone():
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         return srv
 
-    closed, flaky = server('closed'), server('flaky')
+    closed, flaky, other = server('closed'), server('flaky'), server('odd')
     try:
         sid = 'thumbs_s01'
         assert cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid, allowed_sources=['press_photo'])))[0] == 0
         st = state_of(sid)
-        hosts = {'closed': f'127.0.0.1:{closed.server_address[1]}', 'flaky': f'127.0.0.1:{flaky.server_address[1]}'}
-        for n in range(1, 8):
-            kind = 'flaky' if n == 7 else 'closed'
-            st['cands'][f'i0{n}'] = {
-                'cand_id': f'i0{n}', 'lane': 'image', 'state': 'new', 'key': f'img:t{n}', 'title': f'Record shop {n}',
+        hosts = {'closed': f'127.0.0.1:{closed.server_address[1]}', 'flaky': f'127.0.0.1:{flaky.server_address[1]}',
+                 'odd': f'127.0.0.1:{other.server_address[1]}'}
+        names = [('closed', f't{n}.jpg') for n in range(1, 7)] + [('flaky', 't7.jpg')] \
+            + [('odd', x) for x in ('cut.jpg', 'gone.jpg', 'page.jpg', 'drop.jpg')]
+        for n, (kind, name) in enumerate(names, 1):
+            st['cands'][f'i{n:02d}'] = {
+                'cand_id': f'i{n:02d}', 'lane': 'image', 'state': 'new', 'key': f'img:t{n}', 'title': f'Record shop {n}',
                 'url': f'https://a.org/full{n}.jpg', 'img_src': f'https://a.org/full{n}.jpg', 'page_url': 'https://a.org/page',
-                'thumbnail_src': f'http://{hosts[kind]}/t{n}.jpg', 'host': 'a.org', 'engine': 'wikicommons.images', 'round': 1}
+                'thumbnail_src': f'http://{hosts[kind]}/{name}', 'host': 'a.org', 'engine': 'wikicommons.images', 'round': 1}
         put_state(sid, st)
         rc, j = cli('image_thumbs.py')
-        assert rc == 0 and (j['thumbnails'], j['failed']) == (1, 6) and j['candidates'][0]['id'] == 'i07', j
+        assert rc == 0 and (j['thumbnails'], j['failed']) == (1, 10) and j['candidates'][0]['id'] == 'i07', j
         why = j['failed_why']
-        assert set(why) == {f"{hosts['closed']}: HTTP 429", f"{hosts['closed']}: HTTP 429, host not asked again"}, why
-        assert sum(why.values()) == 6 and why[f"{hosts['closed']}: HTTP 429"] == asked['closed'] <= 4, (why, asked)
+        refusals = {k: v for k, v in why.items() if k.startswith(hosts['closed'])}
+        assert set(refusals) == {f"{hosts['closed']}: HTTP 429", f"{hosts['closed']}: HTTP 429, host not asked again"}, why
+        assert sum(refusals.values()) == 6 and why[f"{hosts['closed']}: HTTP 429"] == asked['closed'] <= 4, (why, asked)
         assert asked['flaky'] == 2, 'a short Retry-After is waited out once'
-        reasons = sorted(c['reject_reason'] for c in state_of(sid)['cands'].values() if c['state'] == 'rejected')
-        assert len(reasons) == 6 and all(r.startswith('thumbnail_failed:HTTP 429') for r in reasons), reasons
+        cands = state_of(sid)['cands']
+        reasons = sorted(cands[f'i0{n}']['reject_reason'] for n in range(1, 7))
+        assert all(r.startswith('thumbnail_failed:HTTP 429') for r in reasons), reasons
+        # an error says what it is, not only its kind; the count's name leaves the numbers out, the candidate keeps them
+        said = {k[len(hosts['odd']) + 2:]: v for k, v in why.items() if k.startswith(hosts['odd'])}
+        assert said.pop('HTTP 424: Thumbnail unavailable from provider.') == 1, why
+        assert said.pop('the server sent a web page (text/html, # bytes)') == 1, why
+        assert said.pop('RemoteDisconnected: Remote end closed connection without response') == 1, why
+        (cut, n), = said.items()
+        assert n == 1 and cut.startswith('# bytes of image/jpeg that Pillow cannot read (OSError: ') and 'truncated' in cut, cut
+        assert cands['i08']['reject_reason'].startswith(f'thumbnail_failed:{len(pic) // 2} bytes of image/jpeg that Pillow'), cands['i08']
+        assert cands['i10']['reject_reason'] == 'thumbnail_failed:the server sent a web page (text/html, 48 bytes)', cands['i10']
         assert cli('shot.py', 'finish', '--force')[0] == 0
     finally:
         closed.shutdown()
         flaky.shutdown()
+        other.shutdown()
 
 
 def test_wikimedia_is_asked_by_name():

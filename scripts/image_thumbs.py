@@ -11,7 +11,9 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import io
+import json
 import pathlib
+import re
 import sys
 import threading
 import time
@@ -25,6 +27,33 @@ from smflib import sheets               # noqa: E402
 from smflib import shotstate as SS      # noqa: E402
 from smflib import stills               # noqa: E402
 from smflib import wikimedia as WM      # noqa: E402
+
+
+NUMBER = re.compile(r'(?<!HTTP )(?<!Errno )\b\d+\b')          # a number that is no status code and no error number
+
+
+class NoPicture(Exception):
+    """What came for a thumbnail is no picture Pillow can read."""
+
+
+def said(e):
+    """An error in the words of a report: its kind and what it says. The kind alone says too little: every thumbnail
+    of one engine failed on a Muse machine as "OSError", which a broken picture and a dropped line both are."""
+    text = re.sub(r'\s+', ' ', C.scrub(str(e))).strip()
+    return f'{type(e).__name__}: {text}'[:140] if text else type(e).__name__
+
+
+def http_said(e):
+    """"HTTP 424", with the reason the server's JSON answer names when it names one
+    (Openverse: "Thumbnail unavailable from provider.")."""
+    try:
+        detail = json.loads((e.read(800) or b'').decode('utf-8', 'replace')).get('detail')
+    except Exception:  # noqa: BLE001
+        detail = None
+    why = f'HTTP {e.code}'
+    if isinstance(detail, str) and detail.strip():
+        why += ': ' + re.sub(r'\s+', ' ', detail).strip()[:90]
+    return why
 
 
 def scanned(c):
@@ -41,7 +70,8 @@ def main():
     cfg = s.cfg
     im = cfg['image']
     with s.step('image_thumbs', SS.IMAGE) as st:
-        from PIL import Image
+        from PIL import Image, UnidentifiedImageError
+        from image_full import what_came             # words for bytes that are no picture at all
         batch = s.cands(SS.IMAGE, 'new')[:args.max or int(im['read_max'][s.d['tier']])]
         if not batch:
             reserve = [c['cand_id'] for c in s.cands(SS.IMAGE, 'reserve')]
@@ -58,10 +88,16 @@ def main():
         wm = cfg.get('wikimedia') or {}
 
         def fetch(url, c, patience=0.0):
-            raw, _u, _ct = C.http_get(url, timeout=min(10, max(2, st.left(4))), max_bytes=4_000_000,
-                                      headers={'Referer': c.get('page_url') or ''}, patience=patience)
-            pic = Image.open(io.BytesIO(raw))
-            pic.load()
+            raw, _u, ct = C.http_get(url, timeout=min(10, max(2, st.left(4))), max_bytes=4_000_000,
+                                     headers={'Referer': c.get('page_url') or ''}, patience=patience)
+            try:
+                pic = Image.open(io.BytesIO(raw))
+                pic.load()
+            except UnidentifiedImageError:
+                raise NoPicture(what_came(raw, ct)) from None
+            except Exception as e:  # noqa: BLE001  a picture that is cut short or broken
+                kind = (ct or 'no content type').split(';')[0]
+                raise NoPicture(f'{len(raw)} bytes of {kind} that Pillow cannot read ({said(e)})'[:160]) from None
             return pic.convert('RGB')
 
         def get(c):
@@ -89,7 +125,7 @@ def main():
                     except urllib.error.HTTPError as e:
                         why = f'HTTP {e.code}'
                         if e.code != 429:
-                            return c, None, why
+                            return c, None, http_said(e)
                         # the host names its delay: a short one is waited out once, a longer one ends the asking
                         try:
                             delay = float(e.headers.get('Retry-After') or 99)
@@ -111,8 +147,10 @@ def main():
                             continue
                         refused[key] = str(e)
                         return c, None, str(e)
+                    except NoPicture as e:
+                        return c, None, str(e)
                     except Exception as e:  # noqa: BLE001
-                        return c, None, type(e).__name__
+                        return c, None, said(e)
                 return c, None, 'no answer'
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
@@ -126,7 +164,9 @@ def main():
                 c.update(state='rejected', reject_reason=f'thumbnail_failed:{why}')
                 failed += 1
                 url = c.get('thumbnail_src') or c.get('img_src') or ''
-                line = f"{urllib.parse.urlsplit(str(url)).netloc.lower() or '?'}: {why}"
+                # counted by host and reason; the numbers of a reason (bytes, seconds) are left out of the count's
+                # name so that one cause stays one line. The candidate keeps the reason as it was said.
+                line = f"{urllib.parse.urlsplit(str(url)).netloc.lower() or '?'}: {NUMBER.sub('#', why)}"
                 failed_why[line] = failed_why.get(line, 0) + 1
                 continue
             h = sheets.dhash(pic)

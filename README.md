@@ -479,9 +479,24 @@ Nay mọi yêu cầu của skill tới Wikimedia đi qua `scripts/smflib/wikimed
 
 Đã thử với máy chủ thật từ máy Windows ngày 04/12/2026, qua code của skill: yêu cầu thử của doctor, thumbnail 330 px ở cả hai máy chủ, một địa chỉ 320 px được đổi thành 250 px, bản 3840 px của ảnh gốc 5,3 MB (3840×2562, 3,0 MB), và một lệnh yt-dlp đọc metadata của một video Commons. Mọi yêu cầu được trả lời ngay, không lần nào nhận 429.
 
+Đã chạy trên Muse cùng ngày (commit `48ed991`, 58/58 bài thử qua): `doctor.py full` được Wikimedia trả lời trong 0,5 giây (`wikimedia.ok: true`), qua proxy dùng chung của máy ảo. Bốn shot chỉ có nhánh ảnh:
+
+| Shot | Chủ thể | Engine | Host | Điểm | Thời gian |
+|---|---|---|---|---|---|
+| 12 | Điện Capitol | `wikicommons.images` | `upload.wikimedia.org` | 0,834 | 45 / 300 giây |
+| 77 | Toà án Tối cao | `wikicommons.images` | `upload.wikimedia.org` | 0,925 | 59 / 180 giây |
+| 125 | Al Gore | `bing images` | `images.computerhistory.org` | 0,805 | 59 / 180 giây |
+| 145 | Máy ghi DAT | `wikicommons.images` | `upload.wikimedia.org` | 0,88 | 35 / 180 giây |
+
+Không thumbnail nào của Wikimedia hỏng. Hai ảnh gốc rộng hơn 3840 px được tải ở 3840 px (`fetched_from: wikimedia 3840px`). Shot 162, chạy lại trong cùng lượt, tìm được video (0,72) nên nhánh ảnh không chạy.
+
+Hai điều lượt chạy đó cho thấy:
+
+- **Thumbnail của Openverse.** Mọi thumbnail hỏng còn lại đều của `api.openverse.org` (8; 4 và 4; 2; 3), và lý do chỉ ghi `OSError` (một lần `RemoteDisconnected`): tên loại lỗi, không có nội dung. Nay lý do ghi cả nội dung lỗi (`RemoteDisconnected: Remote end closed connection without response`), câu trả lời JSON của máy chủ (`HTTP 424: Thumbnail unavailable from provider.`), và thứ đã đến khi nó không phải ảnh đọc được (`the server sent a web page (text/html, 48 bytes)`, `5120 bytes of image/jpeg that Pillow cannot read (…)`). Trong `failed_why` các con số của lý do được thay bằng `#` để một nguyên nhân nằm trên một dòng; ứng viên giữ nguyên văn. Đo từ máy Windows cùng ngày: 2 trong 3 thumbnail của Openverse trả `HTTP 424` với lời "Thumbnail unavailable from provider."; ảnh đứng sau 20 kết quả của nó nằm ở Flickr (17) và Wikimedia (3). Vì sao trên Muse lỗi hiện ra là `OSError` thì chưa rõ; lần chạy tới sẽ ghi.
+- **Lượt tìm 2 khi còn ảnh chưa xem.** Ở shot 77, lượt 1 giữ 60 ứng viên và tờ thumbnail đầu xem 24. Sau khi ảnh duy nhất được chọn bị loại, lượt tìm 2 chạy với truy vấn viết lại (56 ứng viên mới), nhưng `image_thumbs.py` đọc ứng viên cũ trước: tờ thứ hai gồm 24 ứng viên còn lại của lượt 1, và ảnh được chọn (0,925) nằm trong đó. Ảnh của lượt 2 không được xem. Chưa đổi gì ở điểm này.
+
 Chưa kiểm chứng:
 
-- **Trên Muse.** Máy ảo ra mạng qua proxy dùng chung; Wikimedia có thể xử địa chỉ đó khác. `doctor.py full` và `failed_why` sẽ cho biết.
 - **SearXNG.** Yêu cầu tìm kiếm của SearXNG tới API của Commons đi bằng User-Agent của chính SearXNG, không qua phần này.
 - **Video Commons trong nhánh video.** Với yt-dlp 2025.10.22 trên máy Windows, video Commons được thử chỉ có một định dạng và không có thời lượng. Nhánh video có dùng được video như vậy hay không thì chưa rõ.
 
