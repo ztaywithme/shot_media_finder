@@ -215,8 +215,15 @@ video:
 image:
   per_engine: 15
   queries_per_round: 3
-  read_max: {standard: 24, hero: 36}   # thumbnails laid out per round
+  read_max: {standard: 24, hero: 36}   # thumbnails laid out per call of image_thumbs.py
   confirm_top: 6                       # originals downloaded per call
+  # A thumbnail of one of these hosts that does not come is asked for at the picture's own address (img_src): for a
+  # picture on Wikimedia its thumbnail size there, for any other the file itself, up to the 4 MB a thumbnail may have.
+  # Openverse makes its thumbnails on demand from the place that holds the picture and often answers "HTTP 424,
+  # Thumbnail unavailable from provider." (2 of 3 from a Windows machine; on a Muse machine every failed thumbnail of
+  # four shots was Openverse's). The pictures behind 20 of its results were on Flickr (17) and Wikimedia (3).
+  thumb_fallback:
+    hosts: [api.openverse.org]
   groups:
     web:
       engines: [google images, bing images, duckduckgo images, brave.images, google cse images]

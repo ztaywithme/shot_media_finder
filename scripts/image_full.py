@@ -207,11 +207,10 @@ def main():
         if passed:
             nxt = (f'Read each view, then: shot.py judge --cand {passed[0]} --stage full --nf … --fi … --eq … --tf … '
                    '--usable-as … --crop169 yes|no' + (' --text-readable yes|no' if doc else '') + ' --obs "what is seen"')
-        elif reserve:
-            nxt = ('None passed. Before a new search round, shortlist the next best from the reserve: '
-                   'shot.py shortlist --lane image --keep ' + ','.join(reserve[:top]))
         else:
-            nxt = 'None passed. search.py --lane image for the next round, or shot.py finish.'
+            # the reserve first, then pictures that were found and not laid out yet, then a new round
+            ways = '; or '.join(s.image_left() + ['shot.py finish'])
+            nxt = 'None passed. ' + ways[:1].upper() + ways[1:]
         s.emit({'ok': True, 'images': out, 'passed': passed, 'document_shot': doc or None, 'reserve': reserve or None,
                 'next': nxt})
 

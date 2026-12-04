@@ -493,7 +493,12 @@ Không thumbnail nào của Wikimedia hỏng. Hai ảnh gốc rộng hơn 3840 p
 Hai điều lượt chạy đó cho thấy:
 
 - **Thumbnail của Openverse.** Mọi thumbnail hỏng còn lại đều của `api.openverse.org` (8; 4 và 4; 2; 3), và lý do chỉ ghi `OSError` (một lần `RemoteDisconnected`): tên loại lỗi, không có nội dung. Nay lý do ghi cả nội dung lỗi (`RemoteDisconnected: Remote end closed connection without response`), câu trả lời JSON của máy chủ (`HTTP 424: Thumbnail unavailable from provider.`), và thứ đã đến khi nó không phải ảnh đọc được (`the server sent a web page (text/html, 48 bytes)`, `5120 bytes of image/jpeg that Pillow cannot read (…)`). Trong `failed_why` các con số của lý do được thay bằng `#` để một nguyên nhân nằm trên một dòng; ứng viên giữ nguyên văn. Đo từ máy Windows cùng ngày: 2 trong 3 thumbnail của Openverse trả `HTTP 424` với lời "Thumbnail unavailable from provider."; ảnh đứng sau 20 kết quả của nó nằm ở Flickr (17) và Wikimedia (3). Vì sao trên Muse lỗi hiện ra là `OSError` thì chưa rõ; lần chạy tới sẽ ghi.
-- **Lượt tìm 2 khi còn ảnh chưa xem.** Ở shot 77, lượt 1 giữ 60 ứng viên và tờ thumbnail đầu xem 24. Sau khi ảnh duy nhất được chọn bị loại, lượt tìm 2 chạy với truy vấn viết lại (56 ứng viên mới), nhưng `image_thumbs.py` đọc ứng viên cũ trước: tờ thứ hai gồm 24 ứng viên còn lại của lượt 1, và ảnh được chọn (0,925) nằm trong đó. Ảnh của lượt 2 không được xem. Chưa đổi gì ở điểm này.
+- **Lượt tìm 2 khi còn ảnh chưa xem.** Ở shot 77, lượt 1 giữ 60 ứng viên và tờ thumbnail đầu xem 24. Sau khi ảnh duy nhất được chọn bị loại, lượt tìm 2 chạy với truy vấn viết lại (56 ứng viên mới), nhưng `image_thumbs.py` đọc ứng viên cũ trước: tờ thứ hai gồm 24 ứng viên còn lại của lượt 1, và ảnh được chọn (0,925) nằm trong đó. Ảnh của lượt 2 không được xem.
+
+Cả hai điểm đã được sửa ở commit sau đó:
+
+- **Thumbnail không đến thì hỏi thẳng nơi lưu ảnh.** Với thumbnail của các máy chủ trong `image.thumb_fallback.hosts` (hiện là `api.openverse.org`), khi thumbnail không đến, `image_thumbs.py` hỏi địa chỉ của chính bức ảnh (`img_src`): ảnh nằm ở Wikimedia thì xin cỡ 330 px dưới tên của skill, ảnh ở nơi khác thì tải file (tối đa 4 MB như mọi thumbnail). Câu trả lời có `own_address`: số thumbnail lấy theo cách này và dịch vụ thumbnail đã trả lời gì. Ứng viên hỏng ở cả hai nơi ghi cả hai lý do. Thumbnail của các máy chủ khác không có lần hỏi thứ hai. Đo từ máy Windows (04/12/2026) với 48 thumbnail của Openverse cho bốn truy vấn: 3 cái không đến (`HTTP 424`), cả 3 là ảnh nằm ở Wikimedia, và cả 3 lấy được ở cỡ 330 px từ chính Wikimedia. Trong một lần chạy thật shot 77 từ máy đó, cả 15 thumbnail của Openverse đều đến nên đường dự phòng không phải dùng.
+- **Ảnh của lượt mới nhất được xem trước.** `image_thumbs.py` xếp ảnh chưa xem theo lượt tìm, lượt mới nhất trước. Mọi gợi ý bước tiếp theo của nhánh ảnh (`image_thumbs.py`, `shot.py shortlist`, `image_full.py`, `shot.py judge`) nay liệt kê việc còn làm được theo thứ tự rẻ trước: ảnh đã tải chờ chấm, ảnh dự phòng, ảnh đã tìm thấy mà chưa xem (kèm số lượng, và ghi rõ không cần tìm lại), rồi mới tới lượt tìm mới. Khi không còn lượt tìm nào thì gợi ý không nhắc tới tìm nữa.
 
 Chưa kiểm chứng:
 
@@ -658,7 +663,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 58 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 59 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.

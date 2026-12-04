@@ -414,7 +414,10 @@ def cmd_shortlist(args):
         else:
             c['state'] = 'reserve'
     s.emit({'ok': True, 'shortlisted': done, 'reserve': [c['cand_id'] for c in s.cands(SS.IMAGE, 'reserve')],
-            'next': f'image_full.py --cand {" ".join(done[:top])}' if done else 'search.py --lane image'})
+            # pictures found and not laid out yet: the next sheet costs no search
+            'still_unread': len(s.cands(SS.IMAGE, 'new')) or None,
+            'next': (f'image_full.py --cand {" ".join(done[:top])}' if done
+                     else '; or '.join(s.image_left()) or 'shot.py finish')})
 
 
 # ------------------------------------------------------------------ judge
@@ -558,13 +561,16 @@ def cmd_judge(args):
     v = scoring.verdict(shot, c, j, cfg)
     c.update(verdict=v, state='ready' if v['accepted'] else 'rejected')
     p = s.progress()
+    # what the lane can still do, cheapest first: full pictures waiting, the reserve, pictures not laid out, a new round
+    left = '; or '.join(s.image_left())
     if p['stop_lane']:
         nxt = 'shot.py finish'
     elif p['media_ready'] < p['media_wanted'] and p['media_wanted'] > 1:
-        nxt = (f"{p['media_ready']} of {p['media_wanted']} media are ready: judge the next full image, shortlist more from "
-               'the reserve, or search the next round')
+        nxt = f"{p['media_ready']} of {p['media_wanted']} media are ready: " + (left or 'shot.py finish')
+    elif v['accepted']:
+        nxt = (left + '; or ' if left else '') + 'shot.py finish'
     else:
-        nxt = 'judge the next full image, or shot.py finish' if v['accepted'] else 'judge the next full image'
+        nxt = left or 'shot.py finish'
     s.emit(dict({'ok': True, 'cand': c['cand_id'], 'verdict': v}, **p, next=nxt))
 
 

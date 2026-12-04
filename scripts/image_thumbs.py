@@ -29,7 +29,8 @@ from smflib import stills               # noqa: E402
 from smflib import wikimedia as WM      # noqa: E402
 
 
-NUMBER = re.compile(r'(?<!HTTP )(?<!Errno )\b\d+\b')          # a number that is no status code and no error number
+# a number that is no status code, no error number and no part of an address or a decimal
+NUMBER = re.compile(r'(?<!HTTP )(?<!Errno )(?<![\w.:])\d+(?![\w.:])')
 
 
 class NoPicture(Exception):
@@ -72,12 +73,15 @@ def main():
     with s.step('image_thumbs', SS.IMAGE) as st:
         from PIL import Image, UnidentifiedImageError
         from image_full import what_came             # words for bytes that are no picture at all
-        batch = s.cands(SS.IMAGE, 'new')[:args.max or int(im['read_max'][s.d['tier']])]
+        # The pictures of the latest search round come first: its queries are the judge's own, written after the sheets
+        # before it. (In a real shot round 2 was searched while 36 pictures of round 1 were unread, and the next
+        # sheet showed those: none of the 56 pictures the rewritten queries had found was looked at.)
+        unread = sorted(s.cands(SS.IMAGE, 'new'), key=lambda c: -int(c.get('round') or 0))
+        batch = unread[:args.max or int(im['read_max'][s.d['tier']])]
         if not batch:
             reserve = [c['cand_id'] for c in s.cands(SS.IMAGE, 'reserve')]
             s.emit({'ok': False, 'error': 'no_new_images', 'reserve': reserve,
-                    'hint': ('Shortlist more from the reserve (shot.py shortlist --keep …), or ' if reserve else '')
-                            + 'search.py --lane image for the next round.'}, SS.EXIT_ERROR)
+                    'hint': '; or '.join(s.image_left()) or 'shot.py finish'}, SS.EXIT_ERROR)
         tdir = s.sub('images', 'thumbs')
         # A few requests at a time to one host, and a host that answers "too many requests" (429) is left alone for the
         # rest of this step. Why a thumbnail did not come is kept: in a real shot all 29 pictures of the archive
@@ -86,6 +90,7 @@ def main():
         # pause it asks for is kept by the whole machine (smflib/wikimedia.py).
         gates, refused, guard = {}, {}, threading.Lock()
         wm = cfg.get('wikimedia') or {}
+        services = [str(h).strip().lower() for h in (im.get('thumb_fallback') or {}).get('hosts') or []]
 
         def fetch(url, c, patience=0.0):
             raw, _u, ct = C.http_get(url, timeout=min(10, max(2, st.left(4))), max_bytes=4_000_000,
@@ -100,11 +105,36 @@ def main():
                 raise NoPicture(f'{len(raw)} bytes of {kind} that Pillow cannot read ({said(e)})'[:160]) from None
             return pic.convert('RGB')
 
+        def own_address(c, url):
+            """The picture's own address, for a thumbnail that a service makes from it on demand and that did not come
+            (image.thumb_fallback.hosts: Openverse). → None for any other thumbnail."""
+            src = str(c.get('img_src') or '')
+            u = urllib.parse.urlsplit(url)
+            if not src.startswith('http') or src == url:
+                return None
+            return src if (u.hostname or '').lower() in services or u.netloc.lower() in services else None
+
         def get(c):
             """→ (candidate, picture | None, why there is none | None)"""
             url = c.get('thumbnail_src') or (c['img_src'] if str(c.get('img_src', '')).startswith('http') else None)
             if not url:
                 return c, None, 'no thumbnail address'
+            pic, why = ask(url, c)
+            alt = own_address(c, url) if pic is None and why != 'no time' else None
+            if alt:
+                pic, why2 = ask(alt, c)
+                if pic is not None:
+                    c['thumb_from'], c['thumb_service_said'] = 'img_src', why
+                    return c, pic, None
+                why = f'{why}; at its own address ({urllib.parse.urlsplit(alt).netloc.lower()}): {why2}'[:260]
+            return c, pic, why
+
+        def ask(url, c):
+            """One address, a few at a time per host → (picture | None, why there is none | None)"""
+            c, pic, why = ask_host(url, c)
+            return pic, why
+
+        def ask_host(url, c):
             ours = WM.ours(url, cfg)
             if ours:
                 url = WM.thumb_address(url, cfg)     # a size Wikimedia renders, never an original in its place
@@ -159,7 +189,14 @@ def main():
         known = [(c['cand_id'], c['dhash']) for c in s.cands(SS.IMAGE)
                  if c.get('dhash') is not None and c.get('state') not in ('new', 'rejected')]
         cells, table, failed, dups, used, failed_why = [], [], 0, 0, 0, {}
+        own = {'used': 0, 'because': {}}             # thumbnails taken from the picture's own address, and why
         for c, pic, why in got:
+            service_said = c.pop('thumb_service_said', None)
+            if pic is not None and service_said:
+                own['used'] += 1
+                line = (f"{urllib.parse.urlsplit(str(c.get('thumbnail_src') or '')).netloc.lower() or '?'}: "
+                        f"{NUMBER.sub('#', service_said)}")
+                own['because'][line] = own['because'].get(line, 0) + 1
             if pic is None:
                 c.update(state='rejected', reject_reason=f'thumbnail_failed:{why}')
                 failed += 1
@@ -197,19 +234,25 @@ def main():
         if not cells:
             st.note = 'no thumbnails'
             s.emit({'ok': False, 'error': 'no_thumbnails', 'failed': failed, 'failed_why': failed_why or None,
-                    'duplicates': dups, 'used_in_other_shots': used or None,
-                    'hint': 'search.py --lane image for the next round.'}, SS.EXIT_ERROR)
+                    'own_address': own if own['used'] else None, 'duplicates': dups, 'used_in_other_shots': used or None,
+                    'still_unread': len(s.cands(SS.IMAGE, 'new')),
+                    'hint': '; or '.join(s.image_left()) or 'shot.py finish'}, SS.EXIT_ERROR)
         n = len(list(s.sub('sheets').glob('thumbs_*_1.jpg'))) + 1
         # document pages are upright and carry text: taller cells, fewer per sheet
         layout = (4, 8, (320, 440)) if stills.is_document(s.d['shot']) else (4, 12, (320, 240))
         paths = sheets.sheets(cells, s.sub('sheets') / f'thumbs_{n}', *layout)
         st.note = f'{len(cells)} thumbnails'
-        # failed_why: "<host>: <what it answered>" → how many pictures
+        still = len(s.cands(SS.IMAGE, 'new'))
+        # failed_why: "<host>: <what it answered>" → how many pictures. own_address: thumbnails a service did not hand
+        # out and that were taken from the picture's own address instead, with what the service had answered.
         s.emit({'ok': True, 'sheets': paths, 'candidates': table, 'thumbnails': len(cells), 'failed': failed,
-                'failed_why': failed_why or None, 'duplicates_removed': dups, 'used_in_other_shots': used or None,
-                'still_unread': len(s.cands(SS.IMAGE, 'new')),
+                'failed_why': failed_why or None, 'own_address': own if own['used'] else None,
+                'duplicates_removed': dups, 'used_in_other_shots': used or None,
+                'still_unread': still,
                 'next': f"Read the sheets, then: shot.py shortlist --lane image --keep <best first, up to {im['confirm_top']}> "
-                        '[--reject id:CODE,…]'})
+                        '[--reject id:CODE,…]'
+                        + (f'. Pictures found and not laid out yet: {still} (another image_thumbs.py shows them, no '
+                           'search needed)' if still else '')})
 
 
 if __name__ == '__main__':

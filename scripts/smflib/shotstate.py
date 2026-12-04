@@ -271,6 +271,32 @@ class Shot:
         """For the answers of judge and video_clip: how far the shot is, and whether it can stop."""
         return {'media_ready': len(self.ready()), 'media_wanted': self.want(), 'stop_lane': self.enough()}
 
+    def image_left(self):
+        """What the image lane can still do, cheapest first, as the pieces of a `next` hint (join them with "; or ").
+        Pictures that were found and never laid out cost one image_thumbs.py and no search. Hints used to name only
+        the next search round: in a real shot round 2 was searched while 36 pictures of round 1 were unread."""
+        top = int(self.cfg['image']['confirm_top'])
+        L = self.d['lanes'][IMAGE]
+        full = [c['cand_id'] for c in self.cands(IMAGE, 'full')]
+        short = [c['cand_id'] for c in sorted(self.cands(IMAGE, 'shortlisted'), key=lambda c: c.get('rank', 99))]
+        reserve = [c['cand_id'] for c in self.cands(IMAGE, 'reserve')]
+        unread = len(self.cands(IMAGE, 'new'))
+        ways = []
+        if full:
+            ways.append(f"judge the next full image ({', '.join(full[:top])})")
+        if short:
+            ways.append('image_full.py --cand ' + ' '.join(short[:top]))
+        if reserve:
+            ways.append('shortlist the next best from the reserve: shot.py shortlist --lane image --keep '
+                        + ','.join(reserve[:top]))
+        if unread:
+            ways.append(f'pictures found and not laid out yet: {unread} (image_thumbs.py shows them, no search needed)')
+        if not L.get('rounds_total') or L['rounds_done'] < L['rounds_total']:
+            ways.append('search.py --lane image --queries "…" for the next round'
+                        + (' (when the sheets showed the wrong kind of picture; its pictures are laid out before '
+                           'the unread ones)' if unread else ''))
+        return ways
+
     def read_max(self):
         """Videos to read before the next search round is asked for: two more for every media wanted beyond the
         first. It does not end a shot: after the last round the unread candidates are read while the clock allows."""

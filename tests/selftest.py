@@ -2477,6 +2477,152 @@ def test_thumbnails_say_why_and_leave_a_refusing_host_alone():
         other.shutdown()
 
 
+def test_thumbnail_from_the_pictures_own_address_and_latest_round_first():
+    """A thumbnail that a service makes on demand and does not hand out (Openverse: "HTTP 424, Thumbnail unavailable
+    from provider.") is asked for at the picture's own address: on Wikimedia its thumbnail size, by name; elsewhere
+    the file. And the sheets show the pictures of the latest search round first, while every hint of the lane counts
+    the pictures that were found and not laid out yet. (On a Muse machine every failed thumbnail of four shots was
+    Openverse's; in one of them a second round was searched with 36 pictures of the first unread, and none of the
+    new round's 56 was looked at.)"""
+    try:
+        import yaml
+        from PIL import Image  # noqa: F401
+        import numpy  # noqa: F401
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    import http.server
+    import threading
+    from smflib import wikimedia as WM
+    pics = {name: _jpeg(_blocks(640, 480, seed)) for seed, name in enumerate(('a', 'b', 'shop', 'c', 'd', 'e', 'f', 'g'), 41)}
+    seen, lock = {'ov': [], 'src': [], 'wm': []}, threading.Lock()
+
+    def server(kind):
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def answer(self, code, body, ctype):
+                self.send_response(code)
+                self.send_header('Content-Type', ctype)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                with lock:
+                    seen[kind].append((self.path, self.headers.get('User-Agent')))
+                if kind == 'ov':                         # the thumbnail service: /v1/images/<name>/thumb/
+                    name = self.path.split('/')[3]
+                    if name.startswith('gone'):
+                        return self.answer(424, b'{"detail":"Thumbnail unavailable from provider."}', 'application/json')
+                    return self.answer(200, pics[name], 'image/jpeg')
+                if kind == 'wm':
+                    return self.answer(200, pics['shop'], 'image/jpeg')
+                stem = self.path.rsplit('/', 1)[-1].rsplit('.', 1)[0]
+                if stem in pics:
+                    return self.answer(200, pics[stem], 'image/jpeg')
+                self.send_error(404)
+
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    servers = {k: server(k) for k in seen}
+    host = {k: f'127.0.0.1:{s.server_address[1]}' for k, s in servers.items()}
+    OV, SRC, WMH = (f'http://{host[k]}' for k in ('ov', 'src', 'wm'))
+    try:
+        st_dir = TMP / 'state_own_address'
+        st_dir.mkdir()
+        (st_dir / 'config.local.yml').write_text(yaml.safe_dump({
+            'searxng': {'url': 'http://127.0.0.1:9'}, 'result': {'min_media': 1},
+            'image': {'thumb_fallback': {'hosts': [host['ov']]}}, 'wikimedia': {'hosts': [host['wm']]}}), encoding='utf-8')
+        env = dict(os.environ, SMF_STATE=str(st_dir), SMF_OUT=str(TMP / 'out_own_address'))
+
+        def state(sid, new=None):
+            p = st_dir / 'shots' / sid / 'state.json'
+            if new is not None:
+                C.write_json(p, new)
+            return C.read_json(p)
+
+        def cand(n, thumb, src, rnd=1):
+            return {'cand_id': f'i{n:02d}', 'lane': 'image', 'state': 'new', 'key': f'img:own{n}', 'title': f'Record shop {n}',
+                    'url': src, 'img_src': src, 'page_url': 'https://a.org/page', 'thumbnail_src': thumb, 'host': 'a.org',
+                    'engine': 'openverse', 'engines': ['openverse'], 'round': rnd}
+
+        # ---- the picture's own address
+        sid = 'own_s01'
+        assert cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid, allowed_sources=['press_photo'])), env=env)[0] == 0
+        st = state(sid)
+        rows = [(f'{OV}/v1/images/a/thumb/', f'{SRC}/photos/a.jpg'),             # the service hands it out
+                (f'{OV}/v1/images/gone1/thumb/', f'{SRC}/photos/b.jpg'),         # it does not: the file itself
+                (f'{OV}/v1/images/gone2/thumb/', f'{WMH}/wikipedia/commons/7/76/Shop.jpg'),   # … on Wikimedia: its thumbnail size
+                (f'{OV}/v1/images/gone3/thumb/', f'{SRC}/photos/missing.jpg'),   # neither comes
+                (f'{SRC}/thumbs/missing_t.jpg', f'{SRC}/photos/c.jpg')]          # an ordinary thumbnail: no second address
+        for n, (thumb, src) in enumerate(rows, 1):
+            st['cands'][f'i{n:02d}'] = cand(n, thumb, src)
+        state(sid, st)
+        rc, j = cli('image_thumbs.py', env=env)
+        assert rc == 0 and (j['thumbnails'], j['failed']) == (3, 2) and [c['id'] for c in j['candidates']] == ['i01', 'i02', 'i03'], j
+        gone = f"{host['ov']}: HTTP 424: Thumbnail unavailable from provider."
+        assert j['own_address'] == {'used': 2, 'because': {gone: 2}}, j['own_address']
+        assert j['failed_why'] == {f"{gone}; at its own address ({host['src']}): HTTP 404": 1, f"{host['src']}: HTTP 404": 1}, j['failed_why']
+        assert sorted(p for p, _ua in seen['src']) == ['/photos/b.jpg', '/photos/missing.jpg', '/thumbs/missing_t.jpg'], seen['src']
+        old = os.environ.get('SMF_STATE')
+        os.environ['SMF_STATE'] = str(st_dir)
+        try:
+            ua = WM.agent(C.config(reload=True))
+        finally:
+            os.environ['SMF_STATE'] = old
+            C.config(reload=True)
+        assert seen['wm'] == [('/wikipedia/commons/thumb/7/76/Shop.jpg/330px-Shop.jpg', ua)], seen['wm']
+        cands = state(sid)['cands']
+        assert cands['i02']['thumb_from'] == 'img_src' and 'thumb_from' not in cands['i01'], cands['i02']
+        assert not any('thumb_service_said' in c for c in cands.values())
+        assert cands['i04']['reject_reason'] == (f"thumbnail_failed:HTTP 424: Thumbnail unavailable from provider.; at its own "
+                                                 f"address ({host['src']}): HTTP 404"), cands['i04']
+        assert cli('shot.py', 'finish', '--force', env=env)[0] == 0
+
+        # ---- the latest round first, and the unread pictures in every hint
+        sid = 'order_s01'
+        assert cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid, allowed_sources=['press_photo'])), env=env)[0] == 0
+        st = state(sid)
+        for n, (name, rnd) in enumerate((('c', 1), ('d', 1), ('e', 1), ('f', 2), ('g', 2)), 1):
+            st['cands'][f'i{n:02d}'] = cand(n, f'{SRC}/thumbs/{name}.jpg', f'{SRC}/photos/{name}.jpg', rnd)
+        st['seq']['i'] = 5
+        st['lanes']['image'].update(rounds_done=2, rounds_total=3, started=True)
+        state(sid, st)
+        rc, j = cli('image_thumbs.py', '--max', 2, env=env)
+        assert rc == 0 and [c['id'] for c in j['candidates']] == ['i04', 'i05'] and j['still_unread'] == 3, j
+        assert 'Pictures found and not laid out yet: 3 (another image_thumbs.py' in j['next'], j['next']
+        rc, j = cli('shot.py', 'shortlist', '--lane', 'image', '--reject-rest', 'WRONG_SUBJECT', env=env)
+        assert rc == 0 and j['shortlisted'] == [] and j['still_unread'] == 3, j
+        assert j['next'].startswith('pictures found and not laid out yet: 3 (image_thumbs.py shows them, no search needed); or '
+                                    'search.py --lane image --queries'), j['next']
+        rc, j = cli('image_thumbs.py', '--max', 2, env=env)
+        assert rc == 0 and [c['id'] for c in j['candidates']] == ['i01', 'i02'] and j['still_unread'] == 1, j
+        rc, j = cli('shot.py', 'shortlist', '--lane', 'image', '--keep', 'i01', env=env)
+        assert rc == 0 and j['next'] == 'image_full.py --cand i01' and j['reserve'] == ['i02'], j
+        rc, j = cli('image_full.py', env=env)
+        assert rc == 0, j
+        if j['passed']:                                  # a picture was read and judged unfit
+            rc, j = cli('shot.py', 'judge', '--cand', 'i01', '--stage', 'full', '--nf', .2, '--fi', .5, '--eq', .5, '--tf', .5,
+                        '--usable-as', 'representative', '--obs', 'another kind of shop', env=env)
+            assert rc == 0 and not j['verdict']['accepted'], j
+        hint = j['next']
+        assert 'reserve: shot.py shortlist --lane image --keep i02' in hint and 'not laid out yet: 1 (' in hint, hint
+        assert hint.index('reserve') < hint.index('not laid out yet') < hint.index('search.py --lane image'), hint
+        # no round is left: the hint no longer names a search
+        st = state(sid)
+        st['lanes']['image']['rounds_done'] = 3
+        state(sid, st)
+        rc, j = cli('shot.py', 'shortlist', '--lane', 'image', '--reject', 'i02:WRONG_SUBJECT', env=env)
+        assert rc == 0 and 'not laid out yet: 1 (' in j['next'] and 'search.py' not in j['next'], j
+        assert cli('shot.py', 'finish', '--force', env=env)[0] == 0
+    finally:
+        for srv in servers.values():
+            srv.shutdown()
+
+
 def test_wikimedia_is_asked_by_name():
     """What Wikimedia's robot policy asks of a script: its own name with a contact and never a browser's User-Agent,
     two requests at a time on the whole machine, the pause a 429 names kept by every command, only sizes Wikimedia
