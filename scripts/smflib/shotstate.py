@@ -253,8 +253,14 @@ class Shot:
         return out
 
     def ready(self, lane=None):
-        """Candidates that passed the judge and have their media file on disk, best first."""
-        return sorted(self.cands(lane, 'ready'), key=lambda c: -float((c.get('verdict') or {}).get('score') or 0))
+        """Candidates that passed the judge and have their media file on disk, best first. In a shot whose request
+        brought its own rules (smflib/given.py) the request's order comes first: a take that reaches its bar, then
+        the points it gave; the skill's own score orders the rest."""
+        def rank(c):
+            v = c.get('verdict') or {}
+            r = v.get('rules') or {}
+            return (-int(bool(r.get('reaches_bar'))), -float(r.get('soft_total') or 0), -float(v.get('score') or 0))
+        return sorted(self.cands(lane, 'ready'), key=rank)
 
     def want(self):
         """How many media this shot should return: 1 unless `shot.py begin --min-media N` asked for more."""
@@ -264,8 +270,13 @@ class Shot:
         """The shot can stop: the wanted number of media is ready (videos and pictures count together) and the best
         of them reaches scoring.early_stop_score. With one media wanted this is the rule the lanes always had."""
         best = self.ready()
-        return (len(best) >= self.want()
-                and float(best[0]['verdict']['score']) >= float(self.cfg['scoring']['early_stop_score']))
+        if len(best) < self.want():
+            return False
+        if (self.d.get('given') or {}).get('bar') is not None:
+            # the request names its own stop ("scores ≥ 8/12"): it stands in for early_stop_score. The take is
+            # accepted by the skill's floors all the same, or it would not be ready.
+            return bool((best[0]['verdict'].get('rules') or {}).get('reaches_bar'))
+        return float(best[0]['verdict']['score']) >= float(self.cfg['scoring']['early_stop_score'])
 
     def progress(self):
         """For the answers of judge and video_clip: how far the shot is, and whether it can stop."""

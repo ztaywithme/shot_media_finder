@@ -30,6 +30,7 @@ Find one real video clip for a shot of a visual plan. If no clip passes, find on
 
 1. Check the machine: `bash run doctor.py preflight`. If `ok` is false, report `problems` and stop.
 2. Open the shot: `bash run shot.py begin --shot /path/shot.json` (or `--plan PLAN.json --shot-id ID`, or `--plan PLAN.json --shot-no N`: the shots of a plan count from 1 in the order they stand in the file, and the answer names the `shot_id`). Add `--min-media N` when the request names a number of media; without it the shot wants three. Read `brief`: it holds the narration, subject, truth class, duration needed, hard constraints and what must not appear. `lanes` says which lanes this shot allows. A `result` with status `skipped` means the shot has no searchable source: report it and stop.
+   A request that lists the videos to look at is opened another way and is not searched: see "A request that brings its own candidates".
 3. Run the video lane if `lanes` contains `video`.
 4. Run the image lane if `lanes` contains `image` and fewer than `media_wanted` media are ready (with one media wanted: if no video is ready).
 5. Close: `bash run shot.py finish`. Print its `result`. When fewer media than wanted are ready while work and time are left, `finish` answers `work_left` and lists `todo`: do what it names, then finish again. Only `finish --force` closes such a shot, and its result then says `incomplete`.
@@ -88,6 +89,28 @@ When `brief` says `document_shot: true`, the shot wants a page with printed word
 - `image_thumbs.py` lays document pages out upright and lists, for each scanned page, its `title` (item, year, scan page) and `text` (the printed words that answered). Shortlist the page that shows what the shot names, not one that merely mentions it.
 - Judge with `--text-readable yes|no`. A page from a later reprint, a book quoting the document or a hearing printing the bill is `representative` at best unless the shot's `evidence_contract` accepts it; say which it is in `--obs`.
 
+## A request that brings its own candidates
+
+Some requests do not ask you to find videos: they list them. Such a request names one shot and, under a line like `CANDIDATES:`, the videos to look at, one link to a line. Most also give the stretch to look at (`range: 02:00–02:20 first, then 00:10–00:25`, `range: full`), a `RESERVE`, rules `H1.`, `H2.` … that a take must pass, preferences `S1.`, `S2.` … that are scored, a line that says when to stop, and an output format of their own. Nothing is searched for such a shot: the scripts look at the videos of the request and at nothing else.
+
+1. Save the request into a file, word for word, with every link and every rule, or take the file it came in. Do not retype links into a command: the scripts read them from the file.
+2. Open the shot with it: `bash run shot.py begin --plan PLAN.json --given FILE`. The shot's id is read from the request. When the plan is not on the machine: `bash run shot.py begin --given FILE`; the request's own line, idea and seconds are then the shot. The shot wants one media unless the request or you (`--min-media N`) name another number.
+3. Read the answer. `candidates` lists the videos in the request's order, the reserve last, each with `look_first`. `not_taken` lists links the video steps cannot use, with `why`. `brief.request` holds the rules (`hard_rules`, `soft_rules`), the scale and the stop as the scripts read them (`stop_when`). If a candidate or a rule of the request is missing there, say so in your reply.
+4. Take the candidates in order. `video_meta.py` without `--cand` reads the next one. Its answer shows `request`: what the request says about the video (`said`), where to look first (`look_first`), what to leave out (`leave_out`). `next` names the command for the first look: the frames of every second (`video_fine.py --cand vNN --window a-b`) when the request names short stretches, the coarse sheets when it names a long stretch or the whole video. When the named stretch shows nothing that serves, look at the whole video (`video_coarse.py --cand vNN`), then name windows as in the video lane.
+5. Judge a take as in the video lane (the four scores, `--usable-as`, `--source-kind`, `--ai-imagery`, `--obs`) and add your answers to the request's rules: `--rules H1=y,H2=y,H3=n,S1=2,S2=0,S3=1`. Every `H` and every `S` must be answered, or the judgement is refused (`rules_unanswered`). When the request asks for something to be named (which landmark, which model, which door), say it in `--obs`.
+6. When nothing in a video serves: `shot.py judge --cand vNN --stage coarse --reject CODE --obs "what the frames show"`, with `--rules H2=n` when a rule of the request is what it fails.
+7. `stop_lane: true` means an accepted take reached the request's bar: run `shot.py finish`. An accepted take under the bar still gets its clip (`video_clip.py`); then go on to the next candidate. When the list is done (`video_meta.py` answers `no_unread_video`) or the clock is out, run `shot.py finish`: it returns the accepted take with the most points, or `not_found`.
+
+What holds for such a shot:
+
+- What the request says about a video (its title, words spoken in it, the second a scene starts) was written from titles and transcripts. Nobody looked at the frames. It tells you where to look and never stands in for the frames: answer every rule, and give every score, from what the sheets show. An `H` rule the frames do not show to be met is `n`.
+- One `H` answered `n` rejects the take (`hard:RULE_H3`), whatever the scores.
+- The skill's own floors stay in force. A take that passes every `H` and stands under a score floor of its `truth_class`, or under `scoring.min_total`, is rejected all the same.
+- The points decide the stop and the order, not the acceptance: `verdict.rules` shows `soft_total` and `reaches_bar`. A request without `S` rules has no bar; the shot then stops as every other shot does.
+- `search.py` is refused (`candidates_were_given`), no candidate is put ahead of the others or dismissed with the rest (`shot.py shortlist` refuses `--keep` and `--reject-rest` for videos), and the image lane does not run. When no candidate passes, `not_found` is this shot's answer: do not search for it.
+- End your reply with the `answer` object of `shot.py finish`, as for every shot, also when the request names an output format of its own. `answer.given` carries what that format asks for: `chosen` (the link, `in`, `out`, `hard`, `soft`, `score`), `reviewed` (every candidate with the part that was read, its verdict and the reason) and `stopped` (`bar_reached`, `list_done`, `time_limit`, `blocked` or `incomplete`).
+- A shot that was finished before answers its old result (`request_not_used: true`). `begin … --given FILE --force` replaces that result with a look at the request's candidates. A shot that is open and searches by itself is not changed either without `--force`.
+
 ## How to score
 
 Give four scores from 0 to 1:
@@ -128,7 +151,7 @@ In `--obs` write what is actually visible: subjects, readable text, brands and m
 | Command | yield_ms |
 |---|---|
 | `doctor.py preflight` | 70000 |
-| `shot.py begin`, `status`, `shortlist`, `judge`, `finish`, `plan` | 15000 |
+| `shot.py begin [--given FILE]`, `status`, `shortlist`, `judge`, `finish`, `plan` | 15000 |
 | `search.py --lane video\|image [--queries …]` | 65000 |
 | `search.py --lane image --inside VOLUME --queries … \| --leaves a-b` | 65000 |
 | `video_meta.py --cand vNN [vNN]` | 45000 |
@@ -150,6 +173,7 @@ In `--obs` write what is actually visible: subjects, readable text, brands and m
 - `wanted`, `count` and `stopped_by` say how many media the shot should return, how many it has, and why it stopped: `enough`, or what kept it short (`time_limit`, `exhausted`, `blocked`, `incomplete`).
 - `youtube`, when the shot asked YouTube: `calls` (the metadata of a video, a section, a clip: each one call), how many of them were answered `without_login`, `with_login` (an account cookie was needed), `through_proxy` or were `not_answered`, and `bot_checks`, how often the bot check refused a step. The scripts count this; copy it as it is.
 - `answer`, printed next to `result`, is its short form: `{"shot_no", "shot_id", "found", "status", "wanted", "count", "complete", "stopped_by", "youtube", "media": […]}`. `media` is a list, best first, videos before pictures, at most `wanted` entries; it is empty and `reason` is added when nothing was found. `shot_no` is there when the shot was opened from a plan. A shot that was finished before answers the same `answer` again from `shot.py begin`, without a new search; when it is asked for more media than it was finished for, `begin` opens it again by itself (`reopened`): what it found is kept and it has the time of a shot that wants that many, so go on where it stopped.
+- `given`, in `result` and in `answer`, is there for a shot whose request brought its own candidates: `chosen`, `reviewed`, `stopped`, `bar`, and `not_taken` (links of the request the video steps could not use).
 - `reason` when nothing was found: `exhausted` (every round searched, every video candidate read or dismissed, every shortlisted picture judged), `time_limit`, `blocked` (YouTube could not be used from this machine: its IP was refused, or no certificate list on the machine trusts what the network presents for YouTube, shown as `tls_untrusted`; the shot may succeed from another machine or later) or `incomplete` (you finished early).
 - `media.file` is the clip or picture in `~/workspace/shotfinder-out/<shot_id>/`. `alternates` lists the other candidates that passed; those within the wanted number have their file there too (`clip_2.mp4`, `image_3.jpg`). `lanes` gives each lane's own outcome.
 - `media.fallback` is set when the clip is smaller than the source could give: the download at full height failed and a lower height, or a cut from the fine section, was used. `media.fallback_reason` says what failed. Report both.

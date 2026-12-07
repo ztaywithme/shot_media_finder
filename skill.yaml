@@ -1,5 +1,5 @@
 name: shot_media_finder
 title: Shot Media Finder
-description: Find one real video clip, or failing that one real still image, for a single shot of a visual plan JSON (vs_sequence_plan), within a per-shot time limit. Scripts search the local SearXNG instance, filter, download with yt-dlp, cut with ffmpeg, measure and keep time; the agent reads the frame sheets and scores them. Use when given a shot JSON or a whole visual plan and asked to find footage, B-roll, a clip, a photo or an archive image for it.
+description: Find one real video clip, or failing that one real still image, for a single shot of a visual plan JSON (vs_sequence_plan), within a per-shot time limit. Scripts search the local SearXNG instance, filter, download with yt-dlp, cut with ffmpeg, measure and keep time; the agent reads the frame sheets and scores them. Use when given a shot JSON or a whole visual plan and asked to find footage, B-roll, a clip, a photo or an archive image for it. Also use when a request lists candidate videos for one shot (links, with or without time ranges, pass/fail rules H1…, scored preferences S1… and a stop rule) and asks to select a clip among them: the skill then looks only at those videos and searches nothing.
 category: Media
 include_in_prompt: true

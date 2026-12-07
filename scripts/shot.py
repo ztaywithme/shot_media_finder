@@ -3,6 +3,7 @@
 
   shot.py begin  --shot FILE|-            one shot (plan fields), or {"shot":…, "unit_context":…, "exclude_media":[…], "time_limit_s":N}
   shot.py begin  --plan PLAN --shot-id ID take the shot and its unit context from a whole plan
+  shot.py begin  [--plan PLAN] --given FILE   a request that brings its own candidates: nothing is searched (smflib/given.py)
   shot.py plan   --plan PLAN              list the shots of a plan (hero first) with their state
   shot.py status                          clock, lanes, candidates
   shot.py shortlist --lane image --keep i03,i07 [--reject i01:WRONG_SUBJECT,…]
@@ -24,6 +25,7 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from smflib import common as C          # noqa: E402
+from smflib import given                # noqa: E402
 from smflib import scoring              # noqa: E402
 from smflib import searx                # noqa: E402
 from smflib import shotstate as SS      # noqa: E402
@@ -48,11 +50,15 @@ def plan_shots(plan):
                 yield shot, unit
 
 
-def read_input(args):
+def read_input(args, req=None):
     """-> (shot, unit context, excluded media, time limit, number of the shot in its plan or None, scope or None).
     A shot of a plan is named by its id or by its number: the shots of a plan count from 1 in the order they stand
     in the file (beat after beat, unit after unit). `scope` names the shots of the plan and those of the shot's unit:
-    {'plan': [ids], 'unit': [ids]}."""
+    {'plan': [ids], 'unit': [ids]}.
+    `req`: a request that brings its own candidates (given.read). It names the shot when nothing else does, and when
+    neither a plan nor a shot file is given, what it says about the shot (line, idea, seconds) is the shot."""
+    if req and not args.shot_id and not args.shot_no:
+        args.shot_id = req.get('shot_id')
     if args.plan:
         with open(args.plan, encoding='utf-8') as f:
             plan = json.load(f)
@@ -65,9 +71,12 @@ def read_input(args):
         C.emit({'ok': False, 'error': 'shot_not_in_plan', 'shot_id': args.shot_id, 'shot_no': args.shot_no,
                 'shots_in_plan': len(shots),
                 'hint': f'Give --shot-id ID or --shot-no N. This plan has the shots 1 to {len(shots)}.'}, SS.EXIT_ERROR)
+    if not args.shot and req and req.get('shot'):
+        return req['shot'], {}, [], None, None, None
     if not args.shot:
         C.emit({'ok': False, 'error': 'no_input',
-                'hint': 'Give --shot FILE (or -), or --plan PLAN with --shot-id ID or --shot-no N.'}, SS.EXIT_ERROR)
+                'hint': 'Give --shot FILE (or -), or --plan PLAN with --shot-id ID or --shot-no N.'
+                        + (' The request names no shot id: add --shot-id ID.' if req else '')}, SS.EXIT_ERROR)
     raw = sys.stdin.read() if args.shot == '-' else pathlib.Path(args.shot).read_text(encoding='utf-8')
     j = json.loads(raw)
     if isinstance(j.get('shot'), dict):
@@ -115,7 +124,10 @@ def answer(no, result):
     out = {'shot_no': no, 'shot_id': result.get('shot_id'), 'found': found, 'status': result.get('status'),
            'wanted': wanted, 'count': len(media), 'complete': len(media) >= wanted,
            'stopped_by': result.get('stopped_by') or ('enough' if found else result.get('reason')),
-           'reason': None if found else result.get('reason'), 'youtube': result.get('youtube'), 'media': media}
+           'reason': None if found else result.get('reason'), 'youtube': result.get('youtube'), 'media': media,
+           # a shot opened with a request that brought its own candidates: the chosen take with the request's rules
+           # and points, and every candidate with what was read of it and how it fared
+           'given': result.get('given')}
     return {k: v for k, v in out.items() if v is not None}
 
 
@@ -185,7 +197,10 @@ def brief(d):
          # what the other shots of this unit already show (those of the whole plan are checked by the scripts): a
          # take that overlaps one of these, or the same picture, is refused
          'used_by_other_shots': [{k: u[k] for k in ('shot_id', 'kind', 'title', 'url', 'in_s', 'out_s') if u.get(k) is not None}
-                                 for u in d.get('used_elsewhere') or [] if u.get('same_unit')][:8]}
+                                 for u in d.get('used_elsewhere') or [] if u.get('same_unit')][:8],
+         # a request that brought its own candidates: its rules (every one answered at the final judgement), its
+         # scale and its stop
+         'request': given.brief(d['given']) if d.get('given') else None}
     return {k: v for k, v in b.items() if v not in (None, [], {}, '')}
 
 
@@ -202,18 +217,53 @@ def skill_commit():
 
 
 # ------------------------------------------------------------------ begin
+def read_request(path):
+    """A request that brings its own candidates (shot.py begin --given FILE), or the refusal that it holds none."""
+    try:
+        req = given.read(path)
+    except OSError as e:
+        C.emit({'ok': False, 'error': 'request_unreadable', 'detail': f'{type(e).__name__}: {C.scrub(str(e))[:160]}',
+                'hint': 'Save the request word for word into a file and name that file with --given.'}, SS.EXIT_ERROR)
+    if not req['candidates']:
+        C.emit({'ok': False, 'error': 'no_candidates_in_request', 'file': req['file'],
+                'hint': 'The file names no video. A request that brings its own candidates lists them one to a line, '
+                        'each with its link: "1. https://www.youtube.com/watch?v=… — what it is — range: 02:00–02:20". '
+                        'A shot whose request names no video is opened without --given and searched.'}, SS.EXIT_ERROR)
+    return req
+
+
 def cmd_begin(args):
     cfg = C.config()
-    shot, ctx, exclude, limit_in, shot_no, scope = read_input(args)
+    req = read_request(args.given) if args.given else None
+    shot, ctx, exclude, limit_in, shot_no, scope = read_input(args, req)
     sid = shot.get('shot_id')
     if not sid:
         C.emit({'ok': False, 'error': 'shot_without_id'}, SS.EXIT_ERROR)
+    if req and req.get('shot_id') and req['shot_id'] != sid:
+        C.emit({'ok': False, 'error': 'request_is_for_another_shot', 'shot_id': sid, 'request_shot_id': req['shot_id'],
+                'hint': 'The request names another shot than the one that was asked for. Open the shot the request '
+                        'names (leave --shot-id out), or give the request of this shot.'}, SS.EXIT_ERROR)
     # a shot of a plan: what the plan's other shots already chose on this machine (not this shot's own earlier result)
     used = used_by_other_shots(scope, sid) if scope else None
     sdir = SS.shot_dir(sid)
     old = C.read_json(sdir / 'state.json')
-    want = wanted_media(args, cfg)
+    # a request says how many media it wants ("at most ONE media"): one, unless it or the command names another number
+    want = req['want'] if req and not args.min_media else wanted_media(args, cfg)
     reopened = None
+    if req and old and not args.force:
+        if old.get('status') == 'done':
+            # its result stands, however it was found; the candidates of this request are looked at only when asked
+            C.emit({'ok': True, 'shot_id': sid, 'shot_no': shot_no or old.get('shot_no'), 'cached': True,
+                    'request_not_used': True, 'result': old.get('result'),
+                    'answer': answer(shot_no or old.get('shot_no'), old.get('result')),
+                    'hint': 'This shot was finished before, ' + ("from a request's candidates" if old.get('given')
+                                                                 else 'by its own search')
+                            + '. To look at the candidates of this request, begin again with --force: the earlier '
+                              'result is then replaced.'})
+        if not old.get('given'):
+            C.emit({'ok': False, 'error': 'shot_open_without_request', 'shot_id': sid,
+                    'hint': 'This shot is open and searches by itself. shot.py finish closes it; begin with --given '
+                            "FILE --force starts it again from the request's candidates."}, SS.EXIT_ERROR)
     if old and old.get('status') == 'done' and old.get('lanes_allowed') and not args.force:
         before = answer(None, old.get('result'))
         if (want > before['wanted'] and before['count'] < want
@@ -252,9 +302,12 @@ def cmd_begin(args):
         s.emit({'ok': True, 'resumed': True, 'reopened': reopened, 'shot_no': old.get('shot_no'),
                 'media_wanted': s.want(), 'media_ready': len(s.ready()), 'brief': brief(old), 'lanes': old['lanes_allowed'],
                 'candidates': summary(s),
-                'hint': ('Go on where the shot stopped: candidates not judged yet, the reserve, the next search round, the '
-                         'other lane. shot.py finish names what is left.' if reopened
+                'hint': (given.go_on(s) if old.get('given')
+                         else 'Go on where the shot stopped: candidates not judged yet, the reserve, the next search '
+                              'round, the other lane. shot.py finish names what is left.' if reopened
                          else 'Continue from the candidates above; finished steps are cached.')})
+    if req:
+        return begin_given(args, cfg, req, shot, ctx, exclude, limit_in, shot_no, used, want)
     lanes = SS.lanes_for(shot, cfg)
     if not lanes:
         result = {'shot_id': sid, 'status': 'skipped', 'reason': 'no_searchable_source',
@@ -280,12 +333,47 @@ def cmd_begin(args):
             'next': f'search.py --lane {first}'})
 
 
+def begin_given(args, cfg, req, shot, ctx, exclude, limit_in, shot_no, used, want):
+    """Open a shot whose request brings its own candidates. Nothing is searched for it: the videos of the request are
+    its candidates, in the request's order, the reserve last. Only the video lane runs, whatever sources the plan
+    allows, and the shot has time for every candidate (given.limit_for)."""
+    sid = shot['shot_id']
+    rows, left = given.admit(req, cfg, list(exclude) + list(args.exclude or []))
+    if not rows:
+        C.emit({'ok': False, 'error': 'no_usable_candidate', 'shot_id': sid, 'not_taken': left,
+                'hint': 'None of the links of the request can be read by the video steps (see `why`). Nothing was '
+                        'opened. Without --given the shot is searched.'}, SS.EXIT_ERROR)
+    tier = 'hero' if shot.get('tier') == 'hero' else 'standard'
+    limit = given.limit_for(tier, len(rows), cfg, args.time_limit or limit_in)
+    d = SS.new_state(shot, ctx, list(exclude) + list(args.exclude or []), [SS.VIDEO], limit, limit)
+    d.update(shot_no=shot_no, want=want, used_elsewhere=used or [], given=given.state(req, rows, left))
+    s = SS.Shot(sid, d)
+    L = d['lanes'][SS.VIDEO]
+    L.update(started=True, order=[s.new_cand(SS.VIDEO, **row) for row in rows])
+    d['seen_keys'] = sorted(row['key'] for row in rows)
+    SS.set_active(sid)
+    cands = [dict({'id': cid}, title=s.d['cands'][cid]['title'][:90], url=s.d['cands'][cid]['url'],
+                  **{k: v for k, v in given.card(s.d['cands'][cid]).items() if k != 'said'}) for cid in L['order']]
+    s.emit({'ok': True, 'resumed': False, 'shot_no': shot_no, 'media_wanted': want, 'brief': brief(d),
+            'lanes': [SS.VIDEO], 'tier': d['tier'],
+            'media_of_other_shots': len(used) if used else None,
+            # the videos of the request, in its order; `look_first` is where the request says to look
+            'candidates': cands, 'not_taken': left or None,
+            'note': 'This shot looks only at the candidates of the request: nothing is searched and the image lane '
+                    'does not run. What the request says about a video was written without a look at its frames; it '
+                    'says where to look first. Only frames count.',
+            'next': f"video_meta.py --cand {L['order'][0]}  (then what its answer names in `next`; the candidates in "
+                    "the request's order, the reserve last)"})
+
+
 # ------------------------------------------------------------------ status / plan
 def summary(s):
     out = []
     for c in s.d['cands'].values():
         v = c.get('verdict') or {}
         row = {'id': c['cand_id'], 'state': c.get('state'), 'title': (c.get('title') or '')[:70], 'host': c.get('host')}
+        if c.get('given'):
+            row['no'] = c['given'].get('no')
         if v:
             row.update(score=v.get('score'), accepted=v.get('accepted'), reject_reason=v.get('reject_reason'))
         elif c.get('reject_reason'):
@@ -367,6 +455,11 @@ def cmd_shortlist(args):
             cid, _, code = item.strip().partition(':')
             rejects[cid.strip()] = (code.strip() or 'WRONG_SUBJECT').upper()
     rest = (args.reject_rest or '').strip().upper()
+    if args.lane == SS.VIDEO and s.d.get('given') and (keep or rest):
+        s.emit({'ok': False, 'error': 'candidates_were_given',
+                'hint': 'The request names the candidates of this shot and their order, and each of them is looked '
+                        'at: none is kept ahead of the others or dismissed with the rest. '
+                        + given.go_on(s)}, SS.EXIT_ERROR)
     if args.lane == SS.VIDEO:
         for cid in keep:
             s.cand(cid)
@@ -478,13 +571,18 @@ def cmd_judge(args):
                 s.emit({'ok': False, 'error': 'obs_needed',
                         'hint': 'Add --obs "…": one line on what the frames of this video show and why it does not '
                                 'serve the shot. The result carries it next to the reason.'}, SS.EXIT_ERROR)
+            said = None
+            if args.rules:                           # the rules of the request this video fails, when the judge names them
+                said, refusal = given.check(s.d.get('given') or {}, args.rules, need_all=False)
+                if refusal:
+                    s.emit(dict({'ok': False}, **refusal), SS.EXIT_ERROR)
             c.update(state='rejected', reject_reason='judge:' + ','.join(scoring.codes(args.reject)) + mark,
-                     observation=args.obs)
+                     observation=args.obs, **({'rules': said} if said else {}))
             s.emit({'ok': True, 'cand': c['cand_id'], 'state': 'rejected', 'frames_seen': not mark,
                     'note': ('Rejected without a look at its frames; the result will say "by metadata". That is right '
                              'for another subject or another kind of video. A video of the right kind is looked at '
                              'first: video_coarse.py.') if mark else None,
-                    'next': 'next candidate (video_meta.py) or shot.py status'})
+                    'next': given.go_on(s) if s.d.get('given') else 'next candidate (video_meta.py) or shot.py status'})
         try:
             wins = parse_windows(args.windows)
         except ValueError as e:
@@ -515,6 +613,14 @@ def cmd_judge(args):
         if not fine:
             s.emit({'ok': False, 'error': 'no_fine_frames', 'hint': f'Run video_fine.py --cand {c["cand_id"]} first.'}, SS.EXIT_ERROR)
         hard_only = bool(scoring.codes(args.hard)) and args.t_in is None
+        g = s.d.get('given') or {}
+        said = None
+        if g.get('hard') or g.get('soft') or args.rules:
+            # The request's own rules. A take is not scored on part of them: without an answer to every H and every
+            # S the judgement is refused. (A judgement that only names a hard code needs none.)
+            said, refusal = given.check(g, args.rules, need_all=not hard_only)
+            if refusal:
+                s.emit(dict({'ok': False}, **refusal), SS.EXIT_ERROR)
         if not hard_only:
             if args.t_in is None or args.t_out is None:
                 s.emit({'ok': False, 'error': 'no_in_out', 'hint': 'Give --in and --out (source seconds) of the take.'}, SS.EXIT_ERROR)
@@ -543,10 +649,18 @@ def cmd_judge(args):
                                 '--in/--out outside it (another take of the same video is fine), or go on to another '
                                 'candidate.'}, SS.EXIT_ERROR)
             j.update(in_s=round(a, 2), out_s=round(b, 2))
+        if said and said['failed']:                  # an H rule of the request that the frames do not meet rejects
+            j['hard'] = scoring.codes(j.get('hard')) + [f'RULE_{k}' for k in said['failed']]
         v = scoring.verdict(shot, c, j, cfg)
+        if said:
+            # the request's points next to the skill's own verdict: the floors of the scores decide whether the take
+            # is accepted, the points whether the shot can stop on it (Shot.enough) and which accepted take is best
+            v['rules'] = dict(said, reaches_bar=given.reaches(g, said, v['accepted']))
         c.update(verdict=v, state='accepted' if v['accepted'] else 'rejected')
+        after = (' (' + given.go_on(s) + ')') if g else ''
         s.emit({'ok': True, 'cand': c['cand_id'], 'verdict': v,
-                'next': f'video_clip.py --cand {c["cand_id"]}' if v['accepted'] else 'next window or next candidate'})
+                'next': f'video_clip.py --cand {c["cand_id"]}' if v['accepted']
+                        else 'another take of this video, or the next candidate' + after})
 
     # stage == 'full' (images)
     if c['lane'] != SS.IMAGE:
@@ -596,7 +710,9 @@ def lane_state(s, lane):
     if L['no_time'] or s.remaining(lane) < cheapest:
         return 'time_limit'
     pending = s.cands(lane, VIDEO_PENDING if lane == SS.VIDEO else IMAGE_PENDING)
-    if L['rounds_total'] and L['rounds_done'] >= L['rounds_total'] and not pending:
+    # a shot whose request brought its candidates has no search round: its list is all there is
+    searched_out = bool(d.get('given')) or (L['rounds_total'] and L['rounds_done'] >= L['rounds_total'])
+    if searched_out and not pending:
         # unread video candidates are work left, however many videos were read: the clock ends a shot, a count of
         # videos does not. (Six read used to close the lane: a shot ended `exhausted` with 49 unread and 164 s left.)
         return 'incomplete' if lane == SS.VIDEO and s.cands(lane, 'new') else 'none'
@@ -623,6 +739,10 @@ def work_left(s, outcomes):
                 todo.append(f"video {', '.join(half[:4])}: look at their frames and judge them (video_coarse.py, then "
                             f'video_fine.py); shot.py judge --cand {half[0]} --stage coarse --reject CODE when '
                             'nothing in them fits')
+            elif new and d.get('given'):
+                todo.append(f'{len(new)} candidates of the request were not looked at: ' + given.go_on(s)
+                            + '. A candidate whose frames show nothing that serves is rejected with shot.py judge '
+                              '--cand vNN --stage coarse --reject CODE --obs "what the frames show"')
             elif new:
                 todo.append(f'{len(new)} video candidates were never read: read the ones whose titles name the right '
                             f'kind of thing (video_meta.py --cand {new[0]}, then their frames). Only another subject '
@@ -704,6 +824,10 @@ def cmd_finish(args):
     short = ('blocked' if 'blocked' in vals else 'time_limit' if 'time_limit' in vals
              else 'exhausted' if all(v == 'none' for v in vals) else 'incomplete')
     status, reason = (pick['lane'], None) if pick else ('not_found', short)
+    # a shot with given candidates: did it stop on the request's bar, at the end of its list, or short of both
+    stopped = (('bar_reached' if d['given'].get('bar') is not None else 'enough') if s.enough()
+               else 'list_done' if short == 'exhausted' or (pick and not given.unread(s) and not s.cands(SS.VIDEO, VIDEO_PENDING))
+               else short) if d.get('given') else None
     if len(chosen) < want and short == 'incomplete' and not args.force:
         todo = work_left(s, states)
         if todo:
@@ -767,6 +891,10 @@ def cmd_finish(args):
         'skill_commit': skill_commit(),
         'finished_at': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
     }
+    if d.get('given'):
+        # what the request asked back: the chosen take with its rules and points, every candidate with what was read
+        # of it and how it fared, and why the shot stopped (bar_reached, list_done, time_limit, blocked, incomplete)
+        result['given'] = given.report(s, pick, stopped)
     d.update(status='done', result=result, running=None)
     write_result(s.sid, result)
     s.save()
@@ -787,6 +915,9 @@ def main():
     p.add_argument('--shot-id')
     p.add_argument('--shot-no', type=int, help='with --plan: the number of the shot in the plan, counted from 1')
     p.add_argument('--min-media', type=int, help='media the shot should return (default result.min_media = 1)')
+    p.add_argument('--given', metavar='FILE',
+                   help='a request that brings its own candidates, saved word for word: the shot looks only at the '
+                        'videos it names, in its order, and searches nothing')
     p.add_argument('--time-limit', type=float)
     p.add_argument('--exclude', nargs='*')
     p.add_argument('--force', action='store_true')
@@ -825,6 +956,7 @@ def main():
     p.add_argument('--usable-as', default='none', choices=['evidence', 'representative', 'illustrative', 'none'])
     p.add_argument('--hard')
     p.add_argument('--soft')
+    p.add_argument('--rules', help="a shot opened with --given: the answers to the request's rules, H1=y,H2=n,S1=2,S2=0")
     p.add_argument('--obs')
     p.add_argument('--source-kind', choices=['original', 'compilation', 'other'])
     p.add_argument('--ai-imagery')

@@ -81,6 +81,14 @@ time:
   # Every media wanted beyond the first adds this share of the shot's limit (3 media: twice the limit). One video
   # candidate costs about 145 s (meta, coarse, fine, clip), so three clips do not fit the limit of one.
   extra_per_media: 0.5
+  # A shot whose request brings its own candidates (shot.py begin --given FILE; scripts/smflib/given.py): nothing is
+  # searched, every video of the request is looked at in the request's order. Its limit is per_candidate_s for each
+  # candidate, at least the tier's own video limit above and at most limit_max_s; `begin --time-limit` names another.
+  # 90 s is an estimate from step_cost_s below (metadata 15 + fine frames 60, and the judgement), not a measurement.
+  given:
+    per_candidate_s: 90
+    limit_max_s: 1800
+    max_candidates: 40               # links of one request beyond this are not taken
   finalize_reserve_s: 20
   max_gap_s: 120                   # a pause between two commands counts at most this much (VM restarts do not eat the limit)
   active_stale_s: 900              # an active shot with no command for this long no longer blocks another shot

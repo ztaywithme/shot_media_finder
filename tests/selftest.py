@@ -1708,6 +1708,327 @@ def test_video_lane_end_to_end():
         srv.shutdown()
 
 
+# A request that brings its own candidates, in the shape such requests come in: a table of the links first, then the
+# request itself inside a code fence. (Written for this test; no real shot or video is in it.)
+REQUEST = '''# Shot giv_s01 — candidates + prompt
+
+## Candidates (tier ≤ 5 min)
+| # | Title | URL | Basis |
+|---|---|---|---|
+| 1 | Showroom tour | https://www.youtube.com/watch?v=FIRSTVIDEO1 | Transcript |
+| 9 | Only in the table | https://www.youtube.com/watch?v=TABLEONLY01 | Title only |
+
+## Prompt for Muse
+
+```
+You are selecting ONE real-footage clip (about 5.5 seconds usable) for documentary shot giv_s01.
+
+NARRATION: "A blank C-ninety beside a two-door cassette deck in the den."
+SHOT IDEA: Slow drift past a lamp-lit stereo stack.
+
+HARD REQUIREMENTS (fail any = reject the segment):
+H1. An analog cassette deck is in frame. NOT a CD player.
+H2. Landscape frame. No vertical video.
+
+SOFT PREFERENCES (score 0–2 each, max 6):
+S1. Warm lamp light.
+S2. Slow camera move.
+S3. No people in frame.
+
+PROCEDURE:
+- Review the candidates IN ORDER. Where a range is given, read ONLY that range first.
+- STOP as soon as a candidate passes H1–H2 AND scores ≥ 4/6 with S1 ≥ 1. Do not review the rest.
+- If none passes H1–H2, answer NOT FOUND.
+- Output at most ONE media for this shot.
+
+CANDIDATES:
+1. https://www.youtube.com/watch?v=FIRSTVIDEO1 — showroom tour, 1983 — range: 02:00–02:20 first ("this cassette deck"), then 00:10–00:25; skip 05:00–05:30 (host talks)
+2. https://youtu.be/SECONDVID02 — hi-fi shop walk — range: full (10:00); S2 max 1
+3. https://www.youtube.com/watch?v=FIRSTVIDEO1 — the same video once more — range: full
+4. https://www.dailymotion.com/video/x8abcde — on a site the video steps cannot read — range: full
+5. https://www.youtube.com/shorts/SHORTVIDEO1 — an upright short — range: full
+6. https://www.youtube.com/watch?v=THIRDVIDEO3 — long demo — range: 01:00–03:00 (the demo part), then 12:00–12:20
+RESERVE (only if 1–6 all fail): https://www.youtube.com/watch?v=RESERVEVID1 — another tour — ranges: 0:30–0:45, 1:10–1:20
+
+OUTPUT FORMAT (JSON):
+{"shot_id": "giv_s01", "result": "FOUND" | "NOT FOUND", "chosen": {"url": "...", "in": "mm:ss.s"}}
+```
+'''
+
+
+def test_request_that_brings_its_own_candidates():
+    """A request that lists the videos to look at: nothing is searched, the videos are read in the request's order
+    at the stretches it names, every rule of the request is answered at the final judgement, the request's bar is
+    the stop, and the result says what the request asked back. The skill's own floors stay in force."""
+    try:
+        import yaml
+        from PIL import Image
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    import http.server
+    import io
+    import threading
+    from smflib import given
+
+    # ---- reading the request
+    r = given.parse(REQUEST)
+    c = r['candidates']
+    assert r['shot_id'] == 'giv_s01' and r['want'] == 1, r
+    assert [x['no'] for x in c] == ['1', '2', '3', '4', '5', '6', 'R1'], [x['no'] for x in c]
+    assert not any('TABLEONLY' in x['url'] for x in c), 'the list starts at the last CANDIDATES line, not at the table'
+    assert (c[0]['look'], c[0]['avoid'], c[0]['whole']) == ([[120.0, 140.0], [10.0, 25.0]], [[300.0, 330.0]], False), c[0]
+    assert c[0]['title'] == 'showroom tour, 1983' and c[0]['note'].startswith('showroom tour, 1983 — range: 02:00'), c[0]
+    assert (c[1]['look'], c[1]['whole']) == ([], True) and c[5]['look'] == [[60.0, 180.0], [720.0, 740.0]], (c[1], c[5])
+    assert c[6]['reserve'] and c[6]['look'] == [[30.0, 45.0], [70.0, 80.0]] and not any(x['reserve'] for x in c[:6]), c[6]
+    assert [h['id'] for h in r['hard']] == ['H1', 'H2'] and [(s['id'], s['max']) for s in r['soft']] == [
+        ('S1', 2), ('S2', 2), ('S3', 2)], (r['hard'], r['soft'])
+    assert {k: r['stop'][k] for k in ('bar', 'of', 'needs')} == {'bar': 4, 'of': 6, 'needs': {'S1': 1}}, r['stop']
+    assert r['shot']['dur'] == 5.5 and r['shot']['narration'].startswith('A blank C-ninety') \
+        and r['shot']['truth_class'] == 'representative', r['shot']
+    # other ways of writing it: "not violated" is a point at least, a line without a number gets one, a link alone
+    # is a candidate named in full, and a request without S rules names no bar
+    r2 = given.parse('For shot ab_c1.\nS5. No checkout.\nS6. Clean.\nSTOP when it scores >= 3/4 with S5 not violated.\n'
+                     'https://vimeo.com/111\n- https://vimeo.com/222 0:05-0:15, avoid 0:20 to 0:30\n')
+    assert r2['stop']['bar'] == 3 and r2['stop']['needs'] == {'S5': 1} and r2['shot_id'] == 'ab_c1', r2
+    assert [(x['no'], x['whole'], x['look'], x['avoid']) for x in r2['candidates']] == [
+        ('1', True, [], []), ('2', False, [[5.0, 15.0]], [[20.0, 30.0]])], r2['candidates']
+    assert given.parse('H1. A deck.\n1. https://vimeo.com/111 — x — range: full')['stop'] is None
+    assert given.parse('Find a clip for shot ab_c1.\nH1. A deck.')['candidates'] == []
+    # a line further down that begins with "Candidates" heads no list; "stop before 0:20" on a candidate's line is no
+    # stop rule (its link holds the slash); the word after "shot" is an id only when it looks like one
+    r3 = given.parse('Pick a clip for the second shot two-door deck, shot b7_u1_s2.\nS1. Warm light.\nCANDIDATES:\n'
+                     '1. https://vimeo.com/111 — a demo — range: 0:03–0:19 (stop before 0:20; 1/2 of it is talk)\n'
+                     'Candidates that fail every rule are left out of the answer.\n')
+    assert r3['shot_id'] == 'b7_u1_s2' and len(r3['candidates']) == 1 and r3['stop'] is None, r3
+    assert r3['candidates'][0]['look'] == [[3.0, 19.0]] and not r3['candidates'][0]['whole'], r3['candidates']
+    g = given.state(r, [], [])
+    said, refusal = given.check(g, 'H1=y H2=n, S1=2;S2=0 s3:1')
+    assert refusal is None and said['hard'] == {'H1': True, 'H2': False} and said['failed'] == ['H2'] \
+        and (said['soft_total'], said['soft_max'], said['bar']) == (3, 6, 4), said
+    assert given.check(g, 'H1=y,H2=y,S1=2')[1]['missing'] == ['S2', 'S3']
+    assert given.check(g, 'H1=y', need_all=False)[0]['hard'] == {'H1': True}
+    assert given.reaches(g, given.check(g, 'H1=y,H2=y,S1=0,S2=2,S3=2')[0], True) is False, 'S1 ≥ 1 is part of the stop'
+    assert given.reaches(g, given.check(g, 'H1=y,H2=y,S1=1,S2=2,S3=1')[0], True) is True
+    assert given.reaches(g, given.check(g, 'H1=y,H2=y,S1=2,S2=2,S3=2')[0], False) is False, 'a take that is not accepted'
+
+    # ---- a shot opened with the request
+    close_active()
+    sprite = io.BytesIO()
+    Image.new('RGB', (960, 540), (40, 120, 200)).save(sprite, 'JPEG')
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if not self.path.startswith('/sb/'):
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'image/jpeg')
+            self.send_header('Content-Length', str(len(sprite.getvalue())))
+            self.end_headers()
+            self.wfile.write(sprite.getvalue())
+
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f'http://127.0.0.1:{srv.server_address[1]}'
+        st_dir, fakes, log = TMP / 'state_given', ROOT / 'tests' / 'fakes', TMP / 'fake_calls_given.log'
+        st_dir.mkdir()
+        # three media per shot is the shipped default: the request's "ONE" counts, not the default
+        (st_dir / 'config.local.yml').write_text(yaml.safe_dump({
+            'searxng': {'url': 'http://127.0.0.1:9'}, 'ytdlp': {'pace_s': 0}, 'result': {'min_media': 3},
+            'tools': {'ytdlp': [sys.executable, str(fakes / 'fake_ytdlp.py')],
+                      'ffmpeg': [sys.executable, str(fakes / 'fake_ff.py'), 'ffmpeg'],
+                      'ffprobe': [sys.executable, str(fakes / 'fake_ff.py'), 'ffprobe']}}), encoding='utf-8')
+        env = dict(os.environ, SMF_STATE=str(st_dir), SMF_OUT=str(TMP / 'out_given'), SMF_FAKE_BASE=base, SMF_FAKE_LOG=str(log))
+        req = TMP / 'giv_request.md'
+        req.write_text(REQUEST, encoding='utf-8')
+        empty = TMP / 'giv_empty.md'
+        empty.write_text('Find a clip for shot giv_s01.\nH1. A cassette deck is in frame.\n', encoding='utf-8')
+        sid = 'giv_s01'
+        shot = shot_file(dict(SHOT, shot_id=sid))            # its plan allows pictures too: only the video lane runs
+
+        rc, j = cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id='giv_other')), '--given', req, env=env)
+        assert rc == 1 and j['error'] == 'request_is_for_another_shot' and j['request_shot_id'] == sid, j
+        rc, j = cli('shot.py', 'begin', '--shot', shot, '--given', empty, env=env)
+        assert rc == 1 and j['error'] == 'no_candidates_in_request', j
+        rc, j = cli('shot.py', 'begin', '--shot', shot, '--given', TMP / 'no_such_file.md', env=env)
+        assert rc == 1 and j['error'] == 'request_unreadable', j
+
+        rc, j = cli('shot.py', 'begin', '--shot', shot, '--given', req, env=env)
+        assert rc == 0 and j['lanes'] == ['video'] and j['media_wanted'] == 1, j
+        assert [(x['id'], x['no']) for x in j['candidates']] == [('v01', '1'), ('v02', '2'), ('v03', '6'), ('v04', 'R1')], j['candidates']
+        assert j['candidates'][3]['reserve'] is True and j['candidates'][1]['look_first'] == 'the whole video', j['candidates']
+        assert [(x['no'], x['why']) for x in j['not_taken']] == [('3', 'named_twice'), ('4', 'host_not_allowed'),
+                                                                 ('5', 'vertical_short')], j['not_taken']
+        assert j['clock']['limit_s'] == 360, 'four candidates at 90 s each, above the 300 s of a standard video shot'
+        b = j['brief']['request']
+        assert list(b['hard_rules']) == ['H1', 'H2'] and b['soft_scale'] == '0 to 2 each, 6 at most', b
+        assert b['stop_when'] == 'a take that is accepted, with S ≥ 4 of 6 and S1 ≥ 1', b
+        assert b['judge_with'] == '--rules H1=y|n,H2=y|n,S1=0..2,S2=0..2,S3=0..2' and 'STOP as soon' in b['stop_said'], b
+        assert j['next'].startswith('video_meta.py --cand v01'), j['next']
+
+        # nothing is searched, no candidate is put ahead or dismissed with the rest, and finish asks for the list
+        for lane in ('video', 'image'):
+            rc, j = cli('search.py', '--lane', lane, env=env)
+            assert rc == 1 and j['error'] == 'candidates_were_given' and 'video_meta.py --cand v01' in j['hint'], j
+        rc, j = cli('shot.py', 'shortlist', '--lane', 'video', '--reject-rest', 'OFF_INTENT', env=env)
+        assert rc == 1 and j['error'] == 'candidates_were_given', j
+        rc, j = cli('shot.py', 'finish', env=env)
+        assert rc == 1 and j['error'] == 'work_left' and len(j['todo']) == 1, j
+        assert '4 candidates of the request were not looked at' in j['todo'][0] and 'search.py' not in j['todo'][0], j['todo']
+
+        # candidate 1: the request names two short stretches → straight to the frames of every second
+        rc, j = cli('video_meta.py', env=env)                # no --cand: the next of the request's order
+        v = j['videos'][0]
+        assert rc == 0 and v['id'] == 'v01' and j['search_again_after'] is None, j
+        assert v['request'] == {'no': '1', 'said': c[0]['note'], 'look_first': ['2:00-2:20', '0:10-0:25'],
+                                'leave_out': ['5:00-5:30']}, v['request']
+        assert j['next'].startswith('video_fine.py --cand v01 --window 120-140 --window 10-25  ('), j['next']
+        rc, j = cli('video_fine.py', '--cand', 'v01', '--window', '120-140', '--window', '10-25', env=env)
+        assert rc == 0 and [(x['t0'], x['t1']) for x in j['sections']] == [(117.0, 143.0), (7.0, 28.0)], j
+        scores = ['--stage', 'final', '--nf', .9, '--fi', .85, '--eq', .8, '--tf', .9, '--usable-as', 'representative',
+                  '--source-kind', 'original', '--ai-imagery', 'no']
+        take = ['--cand', 'v01', '--in', 120, '--out', 127, '--obs', 'a silver deck on a shelf, lamp to the left']
+        rc, j = cli('shot.py', 'judge', *take, *scores, env=env)
+        assert rc == 1 and j['error'] == 'rules_unanswered' and j['missing'] == ['H1', 'H2', 'S1', 'S2', 'S3'], j
+        rc, j = cli('shot.py', 'judge', *take, *scores, '--rules', 'H1=y,H2=y,S1=3,S2=1,S3=1', env=env)
+        assert rc == 1 and j['error'] == 'bad_rule_answer' and j['bad'] == ['S1=3 (0 to 2)'], j
+        rc, j = cli('shot.py', 'judge', *take, *scores, '--rules', 'H1=y,H2=y,H9=y,S1=1,S2=1,S3=1', env=env)
+        assert rc == 1 and j['error'] == 'unknown_rule' and j['unknown'] == ['H9'], j
+        assert state_of_in(st_dir, sid)['cands']['v01']['state'] == 'fine', 'a refused judgement changes nothing'
+        rc, j = cli('shot.py', 'judge', *take, *scores, '--rules', 'H1=y,H2=y,S1=1,S2=1,S3=1', env=env)
+        vd = j['verdict']
+        assert rc == 0 and vd['accepted'] and vd['rules']['soft_total'] == 3 and vd['rules']['reaches_bar'] is False, j
+        rc, j = cli('video_clip.py', '--cand', 'v01', env=env)
+        assert rc == 0 and j['stop_lane'] is False and j['media_ready'] == 1, j
+        assert j['next'].startswith("This take is accepted with S 3 of 6, under the request's stop") \
+            and 'video_meta.py --cand v02' in j['next'], j['next']
+
+        # candidate 2: named in full → the coarse sheet first. A failed H rule rejects, whatever the scores
+        rc, j = cli('video_meta.py', '--cand', 'v02', env=env)
+        assert rc == 0 and j['videos'][0]['request']['look_first'] == 'the whole video', j
+        assert j['next'].startswith('video_coarse.py --cand v02  (the request names the whole video)'), j['next']
+        assert cli('video_fine.py', '--cand', 'v02', '--window', '120-140', env=env)[0] == 0
+        rc, j = cli('shot.py', 'judge', '--cand', 'v02', '--in', 120, '--out', 127, '--obs', 'a CD player, no cassette deck',
+                    *scores, '--rules', 'H1=n,H2=y,S1=2,S2=2,S3=2', env=env)
+        vd = j['verdict']
+        assert rc == 0 and not vd['accepted'] and vd['reject_reason'] == 'hard:RULE_H1' and vd['rules']['failed'] == ['H1'], j
+        assert 'video_meta.py --cand v03' in j['next'], j['next']
+
+        # candidate 6: a stretch longer than a fine window → coarse spans; one that lies after the end is named.
+        # Four points reach the bar's number, but S1 ≥ 1 is part of the stop: the shot goes on
+        rc, j = cli('video_meta.py', '--cand', 'v03', env=env)
+        v = j['videos'][0]
+        assert rc == 0 and v['request']['outside_this_video'] == ['12:00-12:20'] and v['request']['no'] == '6', v
+        assert j['next'].startswith('video_coarse.py --cand v03 --spans 60-180  ('), j['next']
+        assert cli('video_coarse.py', '--cand', 'v03', '--spans', '60-180', env=env)[0] == 0
+        assert cli('shot.py', 'judge', '--cand', 'v03', '--stage', 'coarse', '--windows', '100-110', env=env)[0] == 0
+        assert cli('video_fine.py', '--cand', 'v03', env=env)[0] == 0
+        rc, j = cli('shot.py', 'judge', '--cand', 'v03', '--in', 100, '--out', 106.5, '--obs', 'a deck under daylight',
+                    *scores, '--rules', 'H1=y,H2=y,S1=0,S2=2,S3=2', env=env)
+        assert rc == 0 and j['verdict']['accepted'] and j['verdict']['rules']['reaches_bar'] is False, j
+        rc, j = cli('video_clip.py', '--cand', 'v03', env=env)
+        assert rc == 0 and j['stop_lane'] is False and 'video_meta.py --cand v04' in j['next'], j
+
+        # the reserve: lower scores than candidate 6, but it reaches the request's bar → the shot stops on it
+        rc, j = cli('video_meta.py', env=env)
+        v = j['videos'][0]
+        assert rc == 0 and v['id'] == 'v04' and v['request']['reserve'] is True, v
+        assert j['next'].startswith('video_fine.py --cand v04 --window 30-45 --window 70-80  ('), j['next']
+        assert cli('video_fine.py', '--cand', 'v04', '--window', '30-45', env=env)[0] == 0
+        rc, j = cli('shot.py', 'judge', '--cand', 'v04', '--stage', 'final', '--in', 30, '--out', 36, '--nf', .75, '--fi', .8,
+                    '--eq', .7, '--tf', .8, '--usable-as', 'representative', '--source-kind', 'original', '--ai-imagery', 'no',
+                    '--obs', 'a deck beside a lamp, slow pan', '--rules', 'H1=y,H2=y,S1=2,S2=1,S3=1', env=env)
+        assert rc == 0 and j['verdict']['accepted'] and j['verdict']['rules']['reaches_bar'] is True, j
+        rc, j = cli('video_clip.py', '--cand', 'v04', env=env)
+        assert rc == 0 and j['stop_lane'] is True and j['next'] == 'shot.py finish', j
+
+        fin = cli('shot.py', 'finish', env=env)[1]
+        res = fin['result']
+        assert res['status'] == 'video' and res['lanes'] == {'video': 'found', 'image': 'not_allowed'}, res
+        assert res['media']['cand_id'] == 'v04' and [a['cand_id'] for a in res['alternates']] == ['v03', 'v01'], \
+            'the take that reaches the bar, then the accepted ones by their points'
+        assert res['media']['score'] < res['alternates'][0]['score'], 'the request orders its takes, not the total'
+        assert res['search']['video']['rounds_done'] == 0 and res['search']['video']['queries'] == [], res['search']
+        gv = res['given']
+        assert (gv['from'], gv['candidates'], gv['stopped'], gv['bar']) == ('giv_request.md', 4, 'bar_reached', '4/6'), gv
+        assert gv['chosen'] == {'no': 'R1', 'url': 'https://www.youtube.com/watch?v=RESERVEVID1', 'in': '0:30.0',
+                                'out': '0:36.0', 'duration_s': 6.0, 'hard': {'H1': True, 'H2': True},
+                                'soft': {'S1': 2, 'S2': 1, 'S3': 1}, 'score': 4, 'score_of': 6, 'reaches_bar': True,
+                                'what_is_visible': 'a deck beside a lamp, slow pan'}, gv['chosen']
+        rows = gv['reviewed']
+        assert [(x['no'], x['verdict']) for x in rows] == [('1', 'pass'), ('2', 'fail'), ('6', 'pass'), ('R1', 'pass')], rows
+        assert rows[0]['range_read'] == '1:57-2:23 (a frame each second); 0:07-0:28 (a frame each second)', rows[0]
+        assert rows[1]['reason'] == 'hard:RULE_H1' and rows[1]['hard'] == {'H1': False, 'H2': True} \
+            and rows[1]['what_is_visible'] == 'a CD player, no cassette deck', rows[1]
+        assert rows[2]['range_read'].startswith('1:00-3:00 (coarse sheet); 1:37-1:53 (') and rows[2]['score'] == 4, rows[2]
+        assert [x['no'] for x in gv['not_taken']] == ['3', '4', '5'] and 'not_looked_at' not in gv, gv
+        assert fin['answer']['given'] == gv and fin['answer']['media'][0]['cand_id'] == 'v04', fin['answer']
+
+        # ---- the request alone opens the shot (no plan, no shot file); none of its candidates serves: not found,
+        # and nothing is searched after that
+        one = TMP / 'giv_one.md'
+        one.write_text('Select ONE clip (about 5 seconds usable) for shot giv_s02.\nNARRATION: "A tape deck."\n'
+                       'H1. A cassette deck is in frame.\nCANDIDATES:\n'
+                       '1. https://vimeo.com/123456789 — a deck demo — range: 0:10–0:30\n', encoding='utf-8')
+        rc, j = cli('shot.py', 'begin', '--given', one, env=env)
+        assert rc == 0 and j['shot_id'] == 'giv_s02' and j['brief']['narration'] == 'A tape deck.', j
+        assert j['brief']['dur_s'] == 5.0 and j['brief']['request']['judge_with'] == '--rules H1=y|n', j['brief']
+        assert 'stop_when' not in j['brief']['request'] and j['clock']['limit_s'] == 300, j
+        rc, j = cli('video_meta.py', env=env)
+        assert rc == 0 and j['next'].startswith('video_fine.py --cand v01 --window 10-30  ('), j
+        assert cli('video_fine.py', '--cand', 'v01', '--window', '10-30', env=env)[0] == 0
+        rc, j = cli('shot.py', 'judge', '--cand', 'v01', '--stage', 'coarse', '--reject', 'WRONG_SUBJECT', env=env)
+        assert rc == 1 and j['error'] == 'obs_needed', j
+        rc, j = cli('shot.py', 'judge', '--cand', 'v01', '--stage', 'coarse', '--reject', 'WRONG_SUBJECT',
+                    '--obs', 'a CD player on a desk', '--rules', 'H1=n', env=env)
+        assert rc == 0 and j['next'].startswith('Every candidate of the request was looked at: shot.py finish'), j
+        assert cli('search.py', '--lane', 'video', env=env)[1]['error'] == 'candidates_were_given'
+        fin = cli('shot.py', 'finish', env=env)[1]
+        res = fin['result']
+        assert (res['status'], res['reason'], res['stopped_by']) == ('not_found', 'exhausted', 'exhausted'), res
+        assert res['given']['stopped'] == 'list_done' and 'chosen' not in res['given'], res['given']
+        row = res['given']['reviewed'][0]
+        assert (row['verdict'], row['reason'], row['hard']) == ('fail', 'judge:WRONG_SUBJECT', {'H1': False}), row
+        assert row['range_read'] == '0:07-0:33 (a frame each second)', row
+        assert fin['answer']['found'] is False and fin['answer']['given']['stopped'] == 'list_done', fin['answer']
+
+        # a finished shot keeps its result when a request comes for it; --force looks at the request's candidates
+        rc, j = cli('shot.py', 'begin', '--given', one, env=env)
+        assert rc == 0 and j['cached'] and j['request_not_used'] and '--force' in j['hint'], j
+        rc, j = cli('shot.py', 'begin', '--given', one, '--force', env=env)
+        assert rc == 0 and j['resumed'] is False and len(j['candidates']) == 1, j
+        assert cli('shot.py', 'finish', '--force', env=env)[1]['result']['given']['stopped'] == 'incomplete'
+        # a shot that is open and searches by itself is not turned into one of a request without --force
+        three = TMP / 'giv_three.md'
+        three.write_text('For shot giv_s03.\n1. https://vimeo.com/5550001 — a demo\n', encoding='utf-8')
+        assert cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id='giv_s03')), env=env)[0] == 0
+        rc, j = cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id='giv_s03')), '--given', three, env=env)
+        assert rc == 1 and j['error'] == 'shot_open_without_request', j
+        rc, j = cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id='giv_s03')), '--given', three, '--force', env=env)
+        assert rc == 0 and j['candidates'][0]['look_first'] == 'the whole video' and j['media_wanted'] == 1, j
+        assert set(j['brief']['request']) == {'candidates', 'search'}, 'no rules, no stop: the request only names videos'
+        # a request without rules is judged like any other shot: no --rules, and the skill's own stop
+        rc, j = cli('video_meta.py', env=env)
+        assert rc == 0 and j['next'].startswith('video_coarse.py --cand v01  (the request names the whole video)'), j
+        assert cli('video_fine.py', '--cand', 'v01', '--window', '120-140', env=env)[0] == 0
+        rc, j = cli('shot.py', 'judge', '--cand', 'v01', '--in', 120, '--out', 127, '--obs', 'a deck', *scores, env=env)
+        assert rc == 0 and j['verdict']['accepted'] and 'rules' not in j['verdict'], j
+        rc, j = cli('video_clip.py', '--cand', 'v01', env=env)
+        assert rc == 0 and j['stop_lane'] is True, j
+        res = cli('shot.py', 'finish', env=env)[1]['result']
+        assert res['status'] == 'video' and res['given']['stopped'] == 'enough' and 'bar' not in res['given'], res['given']
+    finally:
+        srv.shutdown()
+
+
+def state_of_in(state_dir, sid):
+    return C.read_json(pathlib.Path(state_dir) / 'shots' / C.safe_name(sid) / 'state.json')
+
+
 def test_serpapi_rows_and_scrub():
     """A SerpApi answer becomes rows the video filter reads like an engine's; a key in a URL never survives scrub()."""
     from smflib import serpapi

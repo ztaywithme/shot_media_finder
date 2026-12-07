@@ -24,6 +24,7 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from smflib import common as C          # noqa: E402
+from smflib import given                # noqa: E402
 from smflib import iatext               # noqa: E402
 from smflib import pexels               # noqa: E402
 from smflib import searx                # noqa: E402
@@ -170,6 +171,11 @@ def main():
 
     s = SS.load(args.shot_id)
     cfg, lane, shot = s.cfg, args.lane, s.d['shot']
+    if s.d.get('given'):
+        # the request brought the candidates of this shot (shot.py begin --given): nothing is searched for it
+        s.emit({'ok': False, 'error': 'candidates_were_given',
+                'hint': 'This shot looks only at the candidates of its request; nothing is searched for it and no '
+                        'other lane runs. ' + given.go_on(s)}, SS.EXIT_ERROR)
     if args.inside or args.leaves:
         if lane != SS.IMAGE or not args.inside:
             s.emit({'ok': False, 'error': 'unknown_volume', 'hint': INSIDE_HINT}, SS.EXIT_ERROR)

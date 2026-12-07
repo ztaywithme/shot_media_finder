@@ -17,6 +17,7 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from smflib import common as C          # noqa: E402
 from smflib import ff                   # noqa: E402
+from smflib import given                # noqa: E402
 from smflib import shotstate as SS      # noqa: E402
 from smflib import ytdlp as Y           # noqa: E402
 
@@ -95,6 +96,12 @@ def main():
         st.note = 'clip ready'
         if p['stop_lane']:
             nxt = 'shot.py finish'
+        elif s.d.get('given'):
+            # accepted, and the shot goes on: the take is under the request's bar, or more media are wanted
+            g, r = s.d['given'], vd.get('rules') or {}
+            under = (f"This take is accepted with S {r.get('soft_total')} of {g.get('soft_max')}, under the request's "
+                     f"stop ({given.stop_words(g)}). " if g.get('bar') is not None and not r.get('reaches_bar') else '')
+            nxt = under + given.go_on(s)
         elif p['media_ready'] < p['media_wanted']:
             nxt = (f"{p['media_ready']} of {p['media_wanted']} media are ready: read the next candidate (video_meta.py); when "
                    'the video lane has no candidate or no time left, go to the image lane')

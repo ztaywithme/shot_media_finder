@@ -20,6 +20,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from smflib import common as C          # noqa: E402
+from smflib import given                # noqa: E402
 from smflib import shotstate as SS      # noqa: E402
 from smflib import storyboard as SB     # noqa: E402
 from smflib import ytdlp as Y           # noqa: E402
@@ -84,8 +85,9 @@ def main():
         L = s.d['lanes'][SS.VIDEO]
         ids = args.cand or [cid for cid in L.get('order') or [] if s.d['cands'][cid].get('state') == 'new'][:1]
         if not ids:
-            s.emit({'ok': False, 'error': 'no_unread_video', 'hint': 'search.py --lane video (next round) or go to the image lane.'},
-                   SS.EXIT_ERROR)
+            s.emit({'ok': False, 'error': 'no_unread_video',
+                    'hint': given.go_on(s) if s.d.get('given')
+                    else 'search.py --lane video (next round) or go to the image lane.'}, SS.EXIT_ERROR)
         read = len([c for c in s.cands(SS.VIDEO) if c.get('state') != 'new'])
         channels = {str(x).strip().lower() for x in cfg['blocklist'].get('youtube_channels') or []}
         out = []
@@ -124,6 +126,9 @@ def main():
             c.update(state='rejected', reject_reason=why) if why else c.update(state='meta')
             # stretches of this video that are already the clip of another shot of the plan: a take may not overlap them
             p.update(id=cid, rejected=why, used_in_other_shots=s.used_takes(c['key']) or None)
+            if c.get('given'):
+                # what the request says about this video: its number there, its words, where to look first
+                p['request'] = given.card(c)
             del p['live']
             out.append(p)
         blocked_now = any(o.get('error') == 'source_blocked' for o in out)
@@ -139,11 +144,17 @@ def main():
             'YouTube cannot be used from this machine right now (see detail): read non-YouTube candidates, or go to '
             'the image lane' if blocked_now
             else 'video_meta.py (next video) or search.py --lane video')
+        if s.d.get('given'):
+            # a candidate of a request is looked at where the request says to look first; nothing is searched
+            nxt = (given.first_look(s.cand(ok_ids[0]), cfg) if ok_ids
+                   else 'YouTube cannot be used from this machine right now (see detail): read a candidate on another '
+                        'site if the request names one, or shot.py finish' if blocked_now else given.go_on(s))
         if unread:
             nxt += f". Still unread: video_meta.py --cand {' '.join(unread)}"
         s.emit({'ok': True, 'videos': out, 'videos_read_so_far': read + len(ids) - len(unread), 'unread': unread or None,
                 # when this many were read and nothing is ready, the next search round is due; it is not a limit
-                'search_again_after': s.read_max(), 'youtube_blocked': blocked_now or None, 'next': nxt})
+                'search_again_after': None if s.d.get('given') else s.read_max(),
+                'youtube_blocked': blocked_now or None, 'next': nxt})
 
 
 if __name__ == '__main__':

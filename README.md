@@ -126,6 +126,77 @@ Nếu đưa cả plan, Muse dùng `shot.py plan --plan <file>` để lấy shot 
 
 Kết quả nằm ở `~/workspace/shotfinder-out/<shot_id>/result.json`, cùng thư mục với `clip.mp4` hoặc file ảnh.
 
+## Prompt mang sẵn danh sách ứng viên
+
+Có prompt không nhờ tìm video mà liệt kê sẵn video cần xem cho một shot. Nó có một dòng `CANDIDATES:`, mỗi video một dòng kèm link, và thường có thêm đoạn cần xem (`range: 02:00–02:20 first, then 00:10–00:25`, `range: full`), danh sách dự bị (`RESERVE`), các luật loại `H1.`, `H2.`…, các mục chấm điểm `S1.`, `S2.`…, ngưỡng dừng (`≥ 8/12`) và một mẫu JSON đầu ra riêng. Với shot như vậy skill không tìm kiếm gì: nó chỉ xem các video của prompt (`scripts/smflib/given.py`).
+
+### Giao cho Muse
+
+Tải file prompt lên máy Muse, hoặc dán prompt vào tin nhắn, kèm một dòng:
+
+```text
+Dùng skill shot_media_finder (đọc ~/workspace/custom-skills/shot_media_finder/SKILL.md, mục "A request that brings its own candidates") cho prompt dưới đây. Lưu nguyên văn prompt vào một file rồi mở shot bằng --given. Cuối cùng in nguyên văn mục "answer" của "shot.py finish".
+```
+
+Lệnh mở shot:
+
+```text
+bash run shot.py begin --plan <plan.json> --given <file prompt>
+```
+
+Mã shot được đọc từ prompt. Không có plan trên máy thì bỏ `--plan`: câu dẫn, ý cảnh và số giây ghi trong prompt được dùng làm shot, với `truth_class` là `representative` nếu prompt không nêu. Khi đó skill không biết các shot khác của plan đã lấy đoạn nào.
+
+### Skill đọc gì từ prompt
+
+| Trong prompt | Skill làm |
+|---|---|
+| Các dòng có link sau dòng `CANDIDATES` cuối cùng | Thành ứng viên, theo đúng thứ tự; phần `RESERVE` xếp cuối. Bảng link đứng trước prompt trong cùng file bị bỏ qua. |
+| `range: a–b`, mỗi đoạn dài tới 45 giây | Xem thẳng khung hình từng giây (`video_fine.py --window`), không qua tấm coarse. |
+| `range: full`, không ghi đoạn, hoặc đoạn dài hơn 45 giây | Tấm coarse trước, như nhánh video thường. |
+| `skip a–b` | Ghi lại cho Muse biết (`leave_out`). |
+| `H1.` … | Muse phải trả lời từng luật khi chấm (`--rules H1=y,H2=n,…`). Thiếu một luật thì lệnh bị từ chối; một luật `n` thì take bị loại (`hard:RULE_H2`). |
+| `S1.` … (`score 0–2 each`) | Chấm điểm từng mục. Tổng điểm quyết định việc dừng và thứ hạng, không quyết định nhận hay loại. |
+| `STOP … ≥ 8/12 with S1 ≥ 1` | Ngưỡng dừng của shot, thay cho `scoring.early_stop_score`. "S5 not violated" được hiểu là S5 ≥ 1. |
+| `at most ONE media` | Một media (mặc định của skill là ba). |
+
+Link không dùng được thì không thành ứng viên và được ghi ở `not_taken` kèm lý do: host mà các bước video không đọc được (`host_not_allowed`), video dọc (`vertical_short`), một video ghi hai lần (`named_twice`). Prompt chỉ có danh sách link, không có luật H và S, thì được chấm và dừng như shot thường.
+
+### Skill vẫn giữ
+
+- Sàn điểm: sàn theo `truth_class` và `scoring.min_total` (0,65). Take qua hết các luật H mà dưới sàn vẫn bị loại.
+- Chỉ khung hình được tính. Ghi chú của prompt về một video (tiêu đề, lời nói trong video, giây bắt đầu một cảnh) chỉ cho biết nhìn vào đâu trước.
+- Một video phục vụ tối đa hai shot của plan và các đoạn không chồng nhau, khi shot được mở kèm `--plan`.
+- `search.py` bị từ chối cho shot này. Nhánh ảnh không chạy dù plan cho phép nguồn ảnh; kết quả ghi `lanes.image: not_allowed`.
+
+### Thời gian
+
+Mỗi ứng viên được 90 giây (`time.given.per_candidate_s`). Giới hạn của shot ít nhất bằng giới hạn video của hạng shot (300 hoặc 420 giây) và nhiều nhất 1800 giây (`time.given.limit_max_s`). Con số 90 giây là ước tính từ chi phí các bước trong config, chưa đo trên Muse.
+
+### Kết quả
+
+`answer` như mọi shot, thêm mục `given`:
+
+```json
+{"from": "muse_prompt.md", "candidates": 11, "stopped": "bar_reached", "bar": "8/12",
+ "chosen": {"no": "2", "url": "…", "in": "0:16.0", "out": "0:22.5", "duration_s": 6.5, "hard": {"H1": true}, "soft": {"S1": 2}, "score": 9, "score_of": 12, "reaches_bar": true, "what_is_visible": "…"},
+ "reviewed": [{"no": "1", "url": "…", "range_read": "the whole video (coarse sheet)", "verdict": "fail", "reason": "hard:RULE_H1", "what_is_visible": "…"}],
+ "not_taken": [{"no": "5", "url": "…", "why": "vertical_short"}]}
+```
+
+`stopped` là `bar_reached` (một take được nhận đạt ngưỡng của prompt), `list_done` (đã xem hết danh sách), `time_limit`, `blocked` hoặc `incomplete`. Xem hết danh sách mà không take nào được nhận thì `status` là `not_found` và `reason` là `exhausted`.
+
+### Hai điều đã chốt (07/12/2026)
+
+- Cả danh sách trượt thì skill dừng và báo `not_found`, không tự tìm tiếp. Muốn tìm bằng search của skill thì mở lại shot không có `--given`, thêm `--force`.
+- Đầu ra là `answer` của skill cộng mục `given`, không phải mẫu JSON của prompt.
+
+### Đã kiểm và chưa kiểm
+
+- Bộ đọc prompt đã chạy trên 5 prompt thật của 5 shot trong plan: đọc đủ 67 ứng viên, các dự bị, các đoạn, các luật H và S, ngưỡng 8/12 và điều kiện kèm theo của từng prompt. Các prompt đó không nằm trong repo; bài thử dùng một prompt viết riêng cùng dạng.
+- Cả luồng (mở shot, xem theo đoạn, chấm theo luật, dừng theo ngưỡng, ghi kết quả) mới chạy với yt-dlp và ffmpeg giả trong bài thử. Chưa chạy trên Muse.
+- Khi một take được nhận còn dưới ngưỡng, các lệnh chỉ sang ứng viên kế tiếp, nhưng `shot.py finish` không bị chặn, giống mốc 0,80 của shot thường.
+- Mỗi ứng viên tốn 2 đến 3 lượt gọi YouTube. Danh sách 20 ứng viên có thể tới 40–60 lượt trong một shot; chưa biết IP dùng chung của Muse chịu được mức đó không.
+
 ## Cập nhật
 
 Sửa file, commit, push lên `main`. Trên máy Muse:
@@ -500,6 +571,22 @@ Cả hai điểm đã được sửa ở commit sau đó:
 - **Thumbnail không đến thì hỏi thẳng nơi lưu ảnh.** Với thumbnail của các máy chủ trong `image.thumb_fallback.hosts` (hiện là `api.openverse.org`), khi thumbnail không đến, `image_thumbs.py` hỏi địa chỉ của chính bức ảnh (`img_src`): ảnh nằm ở Wikimedia thì xin cỡ 330 px dưới tên của skill, ảnh ở nơi khác thì tải file (tối đa 4 MB như mọi thumbnail). Câu trả lời có `own_address`: số thumbnail lấy theo cách này và dịch vụ thumbnail đã trả lời gì. Ứng viên hỏng ở cả hai nơi ghi cả hai lý do. Thumbnail của các máy chủ khác không có lần hỏi thứ hai. Đo từ máy Windows (04/12/2026) với 48 thumbnail của Openverse cho bốn truy vấn: 3 cái không đến (`HTTP 424`), cả 3 là ảnh nằm ở Wikimedia, và cả 3 lấy được ở cỡ 330 px từ chính Wikimedia. Trong một lần chạy thật shot 77 từ máy đó, cả 15 thumbnail của Openverse đều đến nên đường dự phòng không phải dùng.
 - **Ảnh của lượt mới nhất được xem trước.** `image_thumbs.py` xếp ảnh chưa xem theo lượt tìm, lượt mới nhất trước. Mọi gợi ý bước tiếp theo của nhánh ảnh (`image_thumbs.py`, `shot.py shortlist`, `image_full.py`, `shot.py judge`) nay liệt kê việc còn làm được theo thứ tự rẻ trước: ảnh đã tải chờ chấm, ảnh dự phòng, ảnh đã tìm thấy mà chưa xem (kèm số lượng, và ghi rõ không cần tìm lại), rồi mới tới lượt tìm mới. Khi không còn lượt tìm nào thì gợi ý không nhắc tới tìm nữa.
 
+Hai thay đổi đó đã chạy trên Muse (04/12/2026, commit `8ad3c63`, 59/59 bài thử qua), năm shot chỉ có nhánh ảnh:
+
+| Shot | Chủ thể | Engine | Host | Điểm | Thời gian | Lượt tìm |
+|---|---|---|---|---|---|---|
+| 77 | Toà án Tối cao | `wikicommons.images` | `upload.wikimedia.org` | 0,932 | 40 / 180 giây | 1 |
+| 8 | Phòng điều trần Quốc hội | `wikicommons.images` | `upload.wikimedia.org` | 0,694 | 46 / 300 giây | 1 |
+| 9 | Tiệm đĩa khoảng năm 1980 | `bing images` | `i.pinimg.com` | 0,82 | 75 / 300 giây | 2 |
+| 64 | Thượng nghị sĩ Mathias | `google cse images` | `senate.gov` | 0,849 | 62 / 180 giây | 2 |
+| 143 | Băng cassette trắng | `flickr` | `live.staticflickr.com` | 0,851 | 40 / 180 giây | 1 |
+
+- **Không thumbnail nào hỏng** trong 10 lần `image_thumbs.py` (`failed: 0` ở mọi lần). 26 thumbnail của Openverse không đến và đều lấy được từ địa chỉ của chính bức ảnh (`own_address`).
+- **Vì sao thumbnail của Openverse hỏng trên Muse:** 23 trong 26 cái đến nơi bị cắt dở (`… bytes of image/jpeg that Pillow cannot read (OSError: image file is truncated …)`), 2 cái Openverse trả `HTTP 424`, 1 cái bị đóng kết nối không trả lời. Đó là chữ `OSError` của lượt chạy trước. Từ máy Windows cùng các thumbnail loại này đến đủ; vì sao qua proxy của Muse chúng bị cắt thì chưa rõ, và với đường dự phòng thì không còn ảnh hưởng tới kết quả.
+- **Ảnh chưa xem được xem trước khi tìm lại.** Ở shot 77 và 143, sau tờ đầu Muse chạy `image_thumbs.py` lần nữa thay vì tìm lượt mới, và ảnh được chọn nằm trong số ảnh chưa xem. Shot 77 xong trong 40 giây với 1 lượt tìm; lần trước là 59 giây với 2 lượt tìm, cho cùng bức ảnh. Ở shot 9 và 64, Muse tìm lượt 2 khi tờ thumbnail cho sai loại ảnh và không còn ảnh nào chưa xem.
+- **Thứ tự lượt mới trước** chưa có dịp thể hiện trên Muse: ở cả hai shot có lượt 2, lúc tìm lượt 2 không còn ảnh nào của lượt 1 chưa xem. Phần này mới được kiểm bằng bài thử.
+- **Shot 8** nhận ảnh 0,694 kèm `SOFT_UPSCALED_432`, khi còn 254 giây, 3 ảnh chưa xem và một lượt tìm chưa dùng.
+
 Chưa kiểm chứng:
 
 - **SearXNG.** Yêu cầu tìm kiếm của SearXNG tới API của Commons đi bằng User-Agent của chính SearXNG, không qua phần này.
@@ -663,7 +750,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 59 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 60 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.
