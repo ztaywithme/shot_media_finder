@@ -126,6 +126,44 @@ Nếu đưa cả plan, Muse dùng `shot.py plan --plan <file>` để lấy shot 
 
 Kết quả nằm ở `~/workspace/shotfinder-out/<shot_id>/result.json`, cùng thư mục với `clip.mp4` hoặc file ảnh.
 
+## Plan mới dùng lại mã shot
+
+Skill lưu trạng thái và kết quả của một shot theo mã shot. Một plan viết lại có thể dùng lại mã của plan trước cho một shot khác: plan ngày 04/12/2026 giữ 133 trong 201 mã của plan ngày 28/11/2026, và cả 133 đều khác chủ thể, ý tưởng shot và gợi ý tìm. Trước bản này, `shot.py begin` trả `cached: true` kèm kết quả của shot cũ, và `shot.py plan` đếm shot đó là đã xong.
+
+### Thế nào là shot khác
+
+Skill so shot trong plan với shot mà trạng thái đang lưu được làm ra cho nó, theo chín trường nói phải tìm gì và ảnh hay clip phải cho thấy gì: `subject`, `shot_idea`, `search_hints`, `allowed_sources`, `hard_constraints`, `must_show`, `doc_query`, `doc_quote` và các vế của `compare` (chủ thể và gợi ý tìm của từng vế).
+
+- Khoảng trắng thừa, thứ tự của `allowed_sources` và trường rỗng không tính.
+- Lời dẫn, độ dài, `tier`, `soft_prefs` và các trường khác đổi thì shot vẫn là shot đó, kết quả được giữ.
+- Shot mở bằng `--given` mà không có plan thì không so: shot đó chỉ là những gì prompt nói.
+- Trạng thái do bản cũ hơn ghi không lưu `compare`, nên trường này không được so với các trạng thái đó.
+
+### Khi shot đã khác
+
+| Lệnh | Việc xảy ra |
+|---|---|
+| `shot.py begin` | Không trả kết quả cũ. Cất `state.json`, `result.json` và thư mục kết quả của shot cũ (nằm trong `out/`) vào `<state>/shots_earlier/<mã>@<ngày-giờ>/`, xoá file làm việc của shot cũ (sheet, thumbnail, file tải về), rồi mở shot như chưa làm |
+| `shot.py begin --force` | Cũng cất chứ không xoá. `--force` trên cùng một shot vẫn xoá như trước |
+| `shot.py plan` | Đếm shot đó là chưa làm: `changed: true` ở dòng của shot, tổng số ở `changed` |
+
+Câu trả lời của `begin` có mục `shot_changed`:
+
+- `fields`: các trường khác nhau.
+- `earlier`: shot cũ đã kết thúc thế nào (`video`, `image`, `not_found`), hoặc `open` nếu còn mở dở.
+- `kept_in`: thư mục đang giữ kết quả cũ.
+
+Hai điều đi kèm:
+
+- Media mà shot cũ đã chọn không còn được tính là "đã dùng ở shot khác của plan".
+- Khi một shot khác đang được làm (`busy`) thì không có gì bị dời.
+
+### Giới hạn
+
+- Shot chỉ đổi độ dài (`dur`) thì không bị tìm lại, kể cả khi clip cũ ngắn hơn độ dài mới.
+- Thư mục `shots_earlier` không tự dọn. Muốn lấy lại chỗ thì xoá tay.
+- Mới chạy trong bài thử ngoại tuyến, chưa chạy trên Muse.
+
 ## Prompt mang sẵn danh sách ứng viên
 
 Có prompt không nhờ tìm video mà liệt kê sẵn video cần xem cho một shot. Nó có một dòng `CANDIDATES:`, mỗi video một dòng kèm link, và thường có thêm đoạn cần xem (`range: 02:00–02:20 first, then 00:10–00:25`, `range: full`), danh sách dự bị (`RESERVE`), các luật loại `H1.`, `H2.`…, các mục chấm điểm `S1.`, `S2.`…, ngưỡng dừng (`≥ 8/12`) và một mẫu JSON đầu ra riêng. Với shot như vậy skill không tìm kiếm gì: nó chỉ xem các video của prompt (`scripts/smflib/given.py`).
@@ -561,7 +599,9 @@ Mỗi shot tới lượt của nhóm `web` tốn 2 lượt tìm (`queries`); k�
 - Key không có trong câu trả lời của lệnh, file trạng thái, cache hay thư mục kết quả.
 - `engine=google_images_light` của SerpApi trả cùng các trường và gần như cùng ảnh (79/99 và 90/94), nhưng không nhanh hơn trong hai lượt thử (8 và 13 giây); skill vẫn dùng `google_images`.
 
-Chưa thử: xoay key với SerpApi thật (máy chỉ có một key; phần này mới chạy với dịch vụ giả trong bài thử), câu chữ thật của SerpApi khi quá giới hạn giờ (skill tìm chữ "hour" hoặc "throughput"), và chưa chạy trên Muse.
+Xoay key với SerpApi thật (08/12/2026, hai key Free Plan trên máy Windows): `accounts` đọc được cả hai tài khoản. Đặt một key giả lên đầu file rồi tìm ảnh một lần: SerpApi từ chối key giả (HTTP 401, "Invalid API key"), key đó bị gác 6 giờ, key kế trả lời (`key: 2/3`, 100 ảnh trong 2,5 giây) và chỉ tài khoản của key đó bị trừ một lượt.
+
+Chưa thử: key hết lượt tháng với SerpApi thật (chưa key nào hết), câu chữ thật của SerpApi khi quá giới hạn giờ (skill tìm chữ "hour" hoặc "throughput"), và chưa chạy trên Muse.
 
 Tắt: đặt `image.google_images.enabled: false` trong `config.local.yml`.
 
@@ -836,7 +876,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 62 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 63 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.

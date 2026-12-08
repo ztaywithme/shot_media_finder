@@ -53,8 +53,8 @@ def plan_shots(plan):
 def read_input(args, req=None):
     """-> (shot, unit context, excluded media, time limit, number of the shot in its plan or None, scope or None).
     A shot of a plan is named by its id or by its number: the shots of a plan count from 1 in the order they stand
-    in the file (beat after beat, unit after unit). `scope` names the shots of the plan and those of the shot's unit:
-    {'plan': [ids], 'unit': [ids]}.
+    in the file (beat after beat, unit after unit). `scope` names the shots of the plan and those of the shot's unit,
+    and holds the plan's shots by their id: {'plan': [ids], 'unit': [ids], 'shots': {id: shot}}.
     `req`: a request that brings its own candidates (given.read). It names the shot when nothing else does, and when
     neither a plan nor a shot file is given, what it says about the shot (line, idea, seconds) is the shot."""
     if req and not args.shot_id and not args.shot_no:
@@ -66,7 +66,8 @@ def read_input(args, req=None):
         for no, (shot, unit) in enumerate(shots, 1):
             if (shot.get('shot_id') == args.shot_id) if args.shot_id else (no == args.shot_no):
                 scope = {'plan': [x.get('shot_id') for x, _u in shots if x.get('shot_id')],
-                         'unit': [x.get('shot_id') for x in unit.get('shots') or [] if x.get('shot_id')]}
+                         'unit': [x.get('shot_id') for x in unit.get('shots') or [] if x.get('shot_id')],
+                         'shots': {x['shot_id']: x for x, _u in shots if x.get('shot_id')}}
                 return shot, unit_context(unit), [], None, no, scope
         C.emit({'ok': False, 'error': 'shot_not_in_plan', 'shot_id': args.shot_id, 'shot_no': args.shot_no,
                 'shots_in_plan': len(shots),
@@ -89,11 +90,16 @@ def used_by_other_shots(scope, own):
     """What the other shots of the plan have already chosen on this machine, read from their results in the state
     folder, so that one stretch of film or one picture does not serve two shots. (Two shots of one unit, ten seconds
     apart in the film, got clips of the same video that shared 1.2 s.)
+    A result that was made for another shot of the same id (SS.changed: the plan was written anew) is not a choice
+    of this plan and is left out.
     → [{'shot_id', 'same_unit', 'kind', 'title', 'url', and 'key', 'in_s', 'out_s' (video) or 'dhash' (picture)}]"""
     out = []
     for sid in scope['plan']:
         path = C.state_dir() / 'shots' / C.safe_name(sid) / 'result.json'
         if sid == own or not path.exists():
+            continue
+        state = C.read_json(path.with_name('state.json'))
+        if state and SS.changed(state, (scope.get('shots') or {}).get(sid) or state.get('shot') or {}):
             continue
         for m in answer(None, C.read_json(path)).get('media') or []:
             key = str(m.get('key') or '')
@@ -247,10 +253,15 @@ def cmd_begin(args):
     used = used_by_other_shots(scope, sid) if scope else None
     sdir = SS.shot_dir(sid)
     old = C.read_json(sdir / 'state.json')
+    # The shot the plan (or the shot file) holds under this id is not the one the state was made for: what was found
+    # for the earlier one is not this shot's answer, and what was read for it is of no use here. Nothing of it is
+    # handed out; it is put aside below and the shot starts anew. A shot that is only what a request says of it
+    # (--given without a plan) is not compared.
+    fields = SS.changed(old, shot) if old and (args.plan or args.shot) else []
     # a request says how many media it wants ("at most ONE media"): one, unless it or the command names another number
     want = req['want'] if req and not args.min_media else wanted_media(args, cfg)
     reopened = None
-    if req and old and not args.force:
+    if req and old and not args.force and not fields:
         if old.get('status') == 'done':
             # its result stands, however it was found; the candidates of this request are looked at only when asked
             C.emit({'ok': True, 'shot_id': sid, 'shot_no': shot_no or old.get('shot_no'), 'cached': True,
@@ -264,7 +275,7 @@ def cmd_begin(args):
             C.emit({'ok': False, 'error': 'shot_open_without_request', 'shot_id': sid,
                     'hint': 'This shot is open and searches by itself. shot.py finish closes it; begin with --given '
                             "FILE --force starts it again from the request's candidates."}, SS.EXIT_ERROR)
-    if old and old.get('status') == 'done' and old.get('lanes_allowed') and not args.force:
+    if old and old.get('status') == 'done' and old.get('lanes_allowed') and not args.force and not fields:
         before = answer(None, old.get('result'))
         if (want > before['wanted'] and before['count'] < want
                 and before.get('stopped_by') not in ('exhausted', 'no_searchable_source')):
@@ -277,11 +288,11 @@ def cmd_begin(args):
             for lane_state_ in old['lanes'].values():
                 lane_state_['no_time'] = False
             reopened = f"finished before for {before['wanted']} media with {before['count']} found; it now looks for {want}"
-    if old and args.force:
+    if old and args.force and not fields:
         shutil.rmtree(sdir, ignore_errors=True)
         SS.clear_active(sid)
         old = None
-    if old and old.get('status') == 'done':
+    if old and old.get('status') == 'done' and not fields:
         C.emit({'ok': True, 'shot_id': sid, 'shot_no': shot_no or old.get('shot_no'), 'cached': True,
                 'result': old.get('result'), 'answer': answer(shot_no or old.get('shot_no'), old.get('result')),
                 'hint': 'This shot was finished before. Use begin --force to search again.'})
@@ -289,6 +300,23 @@ def cmd_begin(args):
     if other and other.get('shot_id') != sid:
         C.emit({'ok': False, 'error': 'busy', 'active_shot': other.get('shot_id'),
                 'hint': 'Another shot is being worked on. Finish it (shot.py finish) before starting this one.'}, SS.EXIT_BUSY)
+    moved = None
+    if old and fields:
+        run = SS.step_at_work(sid)
+        if run:
+            C.emit({'ok': False, 'error': 'step_running', 'shot_id': sid,
+                    'running': {k: run.get(k) for k in ('step', 'lane', 'started')},
+                    'hint': 'A step of the earlier shot of this id is still at work. Wait for it to return, then '
+                            'begin again.'}, SS.EXIT_STEP_RUNNING)
+        kept_in, problem = SS.put_aside(sid)
+        moved = {'fields': fields,
+                 # what the earlier shot of this id had come to: its result's status, or that it was still open
+                 'earlier': (old.get('result') or {}).get('status') if old.get('status') == 'done' else 'open',
+                 'kept_in': str(kept_in), 'not_moved': problem,
+                 'note': 'The plan holds another shot under this id than the one that was worked on before. The '
+                         'earlier result is kept aside and is not this shot\'s answer: the shot starts anew.'}
+        moved = {k: v for k, v in moved.items() if v is not None}
+        old, sdir = None, SS.shot_dir(sid)
     if old:
         s = SS.Shot(sid, old)
         s.tick()
@@ -307,7 +335,7 @@ def cmd_begin(args):
                               'round, the other lane. shot.py finish names what is left.' if reopened
                          else 'Continue from the candidates above; finished steps are cached.')})
     if req:
-        return begin_given(args, cfg, req, shot, ctx, exclude, limit_in, shot_no, used, want)
+        return begin_given(args, cfg, req, shot, ctx, exclude, limit_in, shot_no, used, want, moved)
     lanes = SS.lanes_for(shot, cfg)
     if not lanes:
         result = {'shot_id': sid, 'status': 'skipped', 'reason': 'no_searchable_source',
@@ -319,7 +347,8 @@ def cmd_begin(args):
         d.update(status='done', result=result, shot_no=shot_no)
         C.write_json(sdir / 'state.json', d)
         write_result(sid, result)
-        C.emit({'ok': True, 'shot_id': sid, 'shot_no': shot_no, 'result': result, 'answer': answer(shot_no, result)})
+        C.emit({'ok': True, 'shot_id': sid, 'shot_no': shot_no, 'result': result, 'answer': answer(shot_no, result),
+                **({'shot_changed': moved} if moved else {})})
     limit, cap = shot_limits(shot, lanes, cfg, want, args.time_limit or limit_in)
     d = SS.new_state(shot, ctx, list(exclude) + list(args.exclude or []), lanes, limit, cap)
     d.update(shot_no=shot_no, want=want, used_elsewhere=used or [])
@@ -330,10 +359,12 @@ def cmd_begin(args):
             'brief': brief(d), 'lanes': lanes, 'tier': d['tier'],
             # media the other shots of the plan already have; the scripts keep this shot off them
             'media_of_other_shots': len(used) if used else None,
+            # the id had another shot before (the plan changed): where its result is kept, and in which fields
+            **({'shot_changed': moved} if moved else {}),
             'next': f'search.py --lane {first}'})
 
 
-def begin_given(args, cfg, req, shot, ctx, exclude, limit_in, shot_no, used, want):
+def begin_given(args, cfg, req, shot, ctx, exclude, limit_in, shot_no, used, want, moved=None):
     """Open a shot whose request brings its own candidates. Nothing is searched for it: the videos of the request are
     its candidates, in the request's order, the reserve last. Only the video lane runs, whatever sources the plan
     allows, and the shot has time for every candidate (given.limit_for)."""
@@ -347,6 +378,8 @@ def begin_given(args, cfg, req, shot, ctx, exclude, limit_in, shot_no, used, wan
     limit = given.limit_for(tier, len(rows), cfg, args.time_limit or limit_in)
     d = SS.new_state(shot, ctx, list(exclude) + list(args.exclude or []), [SS.VIDEO], limit, limit)
     d.update(shot_no=shot_no, want=want, used_elsewhere=used or [], given=given.state(req, rows, left))
+    if not args.plan and not args.shot:
+        d['kept'] = []                       # the shot is only what the request says of it: nothing to compare a plan's shot with
     s = SS.Shot(sid, d)
     L = d['lanes'][SS.VIDEO]
     L.update(started=True, order=[s.new_cand(SS.VIDEO, **row) for row in rows])
@@ -357,6 +390,7 @@ def begin_given(args, cfg, req, shot, ctx, exclude, limit_in, shot_no, used, wan
     s.emit({'ok': True, 'resumed': False, 'shot_no': shot_no, 'media_wanted': want, 'brief': brief(d),
             'lanes': [SS.VIDEO], 'tier': d['tier'],
             'media_of_other_shots': len(used) if used else None,
+            **({'shot_changed': moved} if moved else {}),
             # the videos of the request, in its order; `look_first` is where the request says to look
             'candidates': cands, 'not_taken': left or None,
             'note': 'This shot looks only at the candidates of the request: nothing is searched and the image lane '
@@ -401,12 +435,23 @@ def cmd_plan(args):
         sid = shot.get('shot_id')
         lanes = SS.lanes_for(shot, cfg)
         st = C.read_json(SS.shot_dir(sid) / 'state.json') if (C.state_dir() / 'shots' / C.safe_name(sid)).exists() else None
+        # a state that was made for another shot of this id (the plan was written anew) is not this shot's: the shot
+        # is still to do, and shot.py begin keeps the earlier result aside
+        other = bool(st and SS.changed(st, shot))
+        if other:
+            st = None
         res = (st or {}).get('result') or {}
         rows.append({'no': no, 'shot_id': sid, 'tier': 'hero' if shot.get('tier') == 'hero' else 'standard', 'lanes': lanes,
-                     'state': (st or {}).get('status') or 'pending', 'result': res.get('status')})
+                     'state': (st or {}).get('status') or 'pending', 'result': res.get('status'),
+                     **({'changed': True} if other else {})})
     rows.sort(key=lambda r: (r['state'] == 'done', r['tier'] != 'hero'))
     todo = [r for r in rows if r['state'] != 'done']
+    changed = sum(1 for r in rows if r.get('changed'))
     C.emit({'ok': True, 'total': len(rows), 'done': len(rows) - len(todo), 'todo': len(todo),
+            **({'changed': changed,
+                'note': f'Shots of this plan whose id an earlier plan used for another shot: {changed} (`changed`). '
+                        'What was found then is not their answer: they count as not done, and shot.py begin keeps '
+                        'the earlier result aside and starts them anew.'} if changed else {}),
             'next': todo[0]['shot_id'] if todo else None, 'shots': rows if args.all else todo[:40]})
 
 

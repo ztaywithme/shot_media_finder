@@ -189,6 +189,8 @@ In `--obs` write what is actually visible: subjects, readable text, brands and m
 
 `bash run shot.py plan --plan PLAN.json` lists the open shots, hero shots first, and names `next`; each row carries the shot's `no` in the plan. Do one shot at a time with `shot.py begin --plan PLAN.json --shot-id ID`, finish it, then ask `plan` again. Finished shots are never searched twice.
 
+A plan that was written anew can hold another shot under an id that was worked on before. The scripts notice it by themselves: `plan` counts such a shot as not done (`changed`), and `shot.py begin` answers with `shot_changed` (the `fields` in which the shot differs, what the `earlier` one had come to, and `kept_in`, the folder its result and media are kept in) and starts the shot anew. There is nothing for you to do about it: do not add `--force`, do not use the earlier result, go on with `next`, and name `shot_changed` in your report.
+
 ## Updating the skill
 
 - `bash run update.py check` compares the installed commit with the GitHub branch and lists changed files. It changes nothing.

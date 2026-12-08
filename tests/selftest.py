@@ -821,6 +821,147 @@ def test_plan_listing():
     assert cli('shot.py', 'begin', '--plan', pf)[1]['error'] == 'shot_not_in_plan', 'a plan alone names no shot'
 
 
+def test_plan_that_holds_another_shot_under_an_id():
+    """A plan that is written anew can hold another shot under an id of the plan before it (a real plan kept 133 of
+    201 ids, each with another subject). What was found for the earlier shot is not this shot's answer: begin keeps
+    it aside (<state>/shots_earlier/<id>@<time>) and starts the shot anew, plan counts the shot as not done, and the
+    shots of the new plan are not kept off what the earlier plan chose. A shot of which only fields changed that do
+    not say what is searched stays finished."""
+    from smflib import shotstate as SS
+    close_active()
+    pic = dict(SHOT, allowed_sources=['archive_scan', 'commons'])
+    kept = {'kept': list(SS.ASK_KEYS)}
+
+    # ---- what counts as another shot
+    assert SS.changed(dict(kept, shot=pic), dict(pic, narration='Other words.', dur=9, tier='hero', _audit_sig='x',
+                                                 soft_prefs=['warm light'], takeaway='t')) == []
+    assert SS.changed(dict(kept, shot=pic), dict(pic, shot_idea='  Slow drift  past a lamp-lit stereo stack. ', must_show=[],
+                                                 allowed_sources=['commons', 'archive_scan'], doc_query=None)) == [], \
+        'runs of blanks, the order of the sources and empty fields do not make another shot'
+    other = dict(pic, subject=dict(pic['subject'], entity='Shortwave receiver on a workbench'),
+                 search_hints=['shortwave receiver workbench 1960s'])
+    assert SS.changed(dict(kept, shot=pic), other) == ['subject', 'search_hints']
+    assert SS.changed(dict(kept, shot=pic), dict(pic, allowed_sources=['archive_scan'])) == ['allowed_sources']
+    two = {'axis': 'x', 'items': [{'label': 'L', 'subject': 'radio dial', 'search_hints': ['radio dial close-up']},
+                                  {'label': 'R', 'subject': 'shellac record', 'search_hints': ['shellac record label']}]}
+    side = dict(pic, compare=two)
+    assert SS.changed(dict(kept, shot=side), dict(pic, compare=dict(two, axis='y', rows=[], same_framing=True))) == []
+    assert SS.changed(dict(kept, shot=side), dict(pic, compare={'items': two['items'][:1] + [{'subject': 'wax cylinder'}]})) \
+        == ['compare']
+    # a state of a version that did not keep `compare` says nothing about it; a later one without the mark does
+    assert SS.changed({'shot': pic}, side) == [] and SS.changed({'shot': side}, pic) == ['compare']
+    assert SS.changed({'shot': pic}, other) == ['subject', 'search_hints'], 'an old state is compared by what it always kept'
+    # a shot that was only what a request said of it (no plan) is not compared
+    assert SS.changed({'shot': {'shot_id': 'x', 'shot_idea': 'a line'}, 'kept': []}, other) == []
+
+    # ---- the plan before: a and b ended with a picture, c found nothing, d is still open
+    a, b, c, d, e = 'chg_a', 'chg_b', 'chg_c', 'chg_d', 'chg_e'
+
+    def plan_file(name, *shots):
+        f = TMP / f'{name}.json'
+        f.write_text(json.dumps({'beats': [{'units': [{'shots': list(shots)}]}]}), encoding='utf-8')
+        return f
+
+    def picture(sid, n):
+        f = TMP / f'chg_{n}.bin'
+        f.write_bytes(bytes([n]) * (5000 + n))
+        st = state_of(sid)
+        st['cands'] = {'i01': {'cand_id': 'i01', 'lane': 'image', 'state': 'ready', 'file': str(f), 'title': f'picture {n}',
+                               'engine': 'flickr', 'url': f'https://example.org/chg{n}', 'key': f'img:{n:016x}', 'dhash': n,
+                               'verdict': {'accepted': True, 'score': .9, 'usable_as': 'representative'}}}
+        put_state(sid, st)
+
+    def aside(sid):
+        return sorted(x.name for x in (C.state_dir() / 'shots_earlier').glob(f'{sid}@*'))
+
+    before = plan_file('chg_plan1', *[dict(pic, shot_id=i) for i in (a, b, c, d)])
+    for n, sid in enumerate((a, b), 1):
+        assert cli('shot.py', 'begin', '--plan', before, '--shot-id', sid)[0] == 0
+        picture(sid, n)
+        assert cli('shot.py', 'finish')[1]['result']['status'] == 'image'
+    assert cli('shot.py', 'begin', '--plan', before, '--shot-id', c)[0] == 0
+    assert cli('shot.py', 'finish', '--force')[1]['result']['status'] == 'not_found'
+    assert cli('shot.py', 'begin', '--plan', before, '--shot-id', d)[0] == 0
+    assert (C.out_dir() / a / 'image.bin').exists() and state_of(a)['kept'] == list(SS.ASK_KEYS)
+    assert cli('shot.py', 'plan', '--plan', before)[1]['done'] == 3 and not (C.state_dir() / 'shots_earlier').exists()
+
+    # ---- the plan after it: the same ids. a has another subject, b only other words and another length, c another
+    # hard constraint, d another idea; e is new
+    b_now = dict(pic, shot_id=b, narration='The same deck, said in other words.', dur=7.0, target_s=7.0, tier='hero')
+    after = plan_file('chg_plan2', dict(other, shot_id=a), b_now,
+                      dict(pic, shot_id=c, hard_constraints=['Tube-era equipment only']),
+                      dict(pic, shot_id=d, shot_idea='A hand turns the tuning knob.'), dict(pic, shot_id=e))
+    rc, j = cli('shot.py', 'plan', '--plan', after, '--all')
+    rows = {r['shot_id']: r for r in j['shots']}
+    assert rc == 0 and (j['total'], j['done'], j['todo'], j['changed']) == (5, 1, 4, 3) and 'not their answer' in j['note'], j
+    assert rows[a]['state'] == 'pending' and rows[a]['changed'] is True and rows[a]['result'] is None, rows[a]
+    assert rows[d]['state'] == 'pending' and rows[d]['changed'] is True, 'the open shot of the plan before is not this shot'
+    assert rows[b]['state'] == 'done' and rows[b]['result'] == 'image' and 'changed' not in rows[b], rows[b]
+    assert rows[e]['state'] == 'pending' and 'changed' not in rows[e]
+    # the same shot in other words keeps its result
+    rc, j = cli('shot.py', 'begin', '--plan', after, '--shot-id', b)
+    assert rc == 0 and j['cached'] is True and j['answer']['found'] is True and 'shot_changed' not in j, j
+    # another shot is being worked on: nothing is moved
+    rc, j = cli('shot.py', 'begin', '--plan', after, '--shot-id', a)
+    assert rc == SS.EXIT_BUSY and j['error'] == 'busy' and j['active_shot'] == d, j
+    assert state_of(a)['status'] == 'done' and (C.out_dir() / a / 'image.bin').exists() and not aside(a)
+
+    # the open shot: what was read for the earlier one is of no use to this one
+    rc, j = cli('shot.py', 'begin', '--plan', after, '--shot-id', d)
+    ch = j.get('shot_changed') or {}
+    assert rc == 0 and j['resumed'] is False and ch['fields'] == ['shot_idea'] and ch['earlier'] == 'open', j
+    assert j['brief']['shot_idea'] == 'A hand turns the tuning knob.' and j['next'] == 'search.py --lane image', j
+    # the media of the plan's other shots: b's picture, not the one a had for another subject
+    assert j['media_of_other_shots'] == 1 and state_of(d)['used_elsewhere'][0]['shot_id'] == b, j
+    folder = pathlib.Path(ch['kept_in'])
+    assert folder.parent == C.state_dir() / 'shots_earlier' and folder.name in aside(d), ch
+    assert sorted(x.name for x in folder.iterdir()) == ['state.json'], 'an open shot had no result and no out folder'
+    assert C.read_json(folder / 'state.json')['shot']['shot_idea'] == pic['shot_idea']
+    assert cli('shot.py', 'finish', '--force')[0] == 0
+
+    # the finished shot: its result and its media are kept aside, and the shot is searched anew
+    rc, j = cli('shot.py', 'begin', '--plan', after, '--shot-id', a)
+    ch = j.get('shot_changed') or {}
+    assert rc == 0 and j['resumed'] is False and 'cached' not in j, j
+    assert ch['fields'] == ['subject', 'search_hints'] and ch['earlier'] == 'image' and 'not_moved' not in ch, ch
+    assert "not this shot's answer" in ch['note'] and j['brief']['subject'] == 'Shortwave receiver on a workbench', j
+    folder = pathlib.Path(ch['kept_in'])
+    assert sorted(x.name for x in folder.iterdir()) == ['out', 'result.json', 'state.json'], list(folder.iterdir())
+    assert sorted(x.name for x in (folder / 'out').iterdir()) == ['image.bin', 'result.json']
+    assert C.read_json(folder / 'result.json')['media']['title'] == 'picture 1'
+    assert not (C.out_dir() / a).exists(), 'the out folder of the earlier shot is no longer under the id'
+    st = state_of(a)
+    assert st['status'] == 'running' and st['cands'] == {} and st['shot']['subject']['entity'].startswith('Shortwave'), st
+    assert cli('shot.py', 'finish', '--force')[1]['result']['status'] == 'not_found'
+    rc, j = cli('shot.py', 'begin', '--plan', after, '--shot-id', a)
+    assert rc == 0 and j['cached'] is True and 'shot_changed' not in j and len(aside(a)) == 1, 'now it is this shot'
+    rc, j = cli('shot.py', 'plan', '--plan', after)
+    assert (j['done'], j['todo'], j['changed']) == (3, 2, 1) and [r['shot_id'] for r in j['shots']] == [c, e], j
+
+    # --force on a shot that changed keeps the earlier result too (--force on the same shot deletes it, as before)
+    rc, j = cli('shot.py', 'begin', '--plan', after, '--shot-id', c, '--force')
+    ch = j.get('shot_changed') or {}
+    assert rc == 0 and ch['fields'] == ['hard_constraints'] and ch['earlier'] == 'not_found', j
+    assert sorted(x.name for x in pathlib.Path(ch['kept_in']).iterdir()) == ['out', 'result.json', 'state.json']
+    assert cli('shot.py', 'finish', '--force')[0] == 0
+    rc, j = cli('shot.py', 'begin', '--plan', after, '--shot-id', c, '--force')
+    assert rc == 0 and 'shot_changed' not in j and len(aside(c)) == 1, j
+    assert cli('shot.py', 'finish', '--force')[0] == 0
+
+    # the id changes hands a second time: another folder, the first one stays
+    third = plan_file('chg_plan3', dict(pic, shot_id=a))
+    rc, j = cli('shot.py', 'begin', '--plan', third, '--shot-id', a)
+    assert rc == 0 and j['shot_changed']['earlier'] == 'not_found' and len(aside(a)) == 2, (j, aside(a))
+    assert cli('shot.py', 'finish', '--force')[0] == 0
+
+    # a single shot file is compared the same way
+    assert cli('shot.py', 'begin', '--shot', shot_file(dict(pic, shot_id='chg_f')))[0] == 0
+    assert cli('shot.py', 'finish', '--force')[0] == 0
+    rc, j = cli('shot.py', 'begin', '--shot', shot_file(dict(other, shot_id='chg_f')))
+    assert rc == 0 and j['shot_changed']['fields'] == ['subject', 'search_hints'] and j['resumed'] is False, j
+    assert cli('shot.py', 'finish', '--force')[0] == 0
+
+
 def test_several_media_per_shot():
     """A shot can be asked for several media (shot.py begin --min-media N; 1 by default). It stops as soon as that
     many are ready, videos and pictures counted together; else it runs to its limit and returns what it has."""
@@ -1978,6 +2119,7 @@ def test_request_that_brings_its_own_candidates():
                        '1. https://vimeo.com/123456789 — a deck demo — range: 0:10–0:30\n', encoding='utf-8')
         rc, j = cli('shot.py', 'begin', '--given', one, env=env)
         assert rc == 0 and j['shot_id'] == 'giv_s02' and j['brief']['narration'] == 'A tape deck.', j
+        assert state_of_in(st_dir, 'giv_s02')['kept'] == [], 'a shot that is only what its request says is not compared'
         assert j['brief']['dur_s'] == 5.0 and j['brief']['request']['judge_with'] == '--rules H1=y|n', j['brief']
         assert 'stop_when' not in j['brief']['request'] and j['clock']['limit_s'] == 300, j
         rc, j = cli('video_meta.py', env=env)
@@ -2001,6 +2143,9 @@ def test_request_that_brings_its_own_candidates():
         # a finished shot keeps its result when a request comes for it; --force looks at the request's candidates
         rc, j = cli('shot.py', 'begin', '--given', one, env=env)
         assert rc == 0 and j['cached'] and j['request_not_used'] and '--force' in j['hint'], j
+        # nor is it put aside when a shot of a plan comes under its id: there is nothing to compare that one with
+        rc, j = cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id='giv_s02')), '--given', one, env=env)
+        assert rc == 0 and j['cached'] and 'shot_changed' not in j and not (st_dir / 'shots_earlier').exists(), j
         rc, j = cli('shot.py', 'begin', '--given', one, '--force', env=env)
         assert rc == 0 and j['resumed'] is False and len(j['candidates']) == 1, j
         assert cli('shot.py', 'finish', '--force', env=env)[1]['result']['given']['stopped'] == 'incomplete'

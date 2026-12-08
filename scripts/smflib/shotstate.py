@@ -11,6 +11,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import shutil
 import sys
 import time
 
@@ -30,11 +31,89 @@ KEEP_SHOT_KEYS = (
     'narrative_function', 'line_mode', 'evidence_contract',
     'compare')                  # the things a shot shows side by side, each with search hints of its own (search.py)
 
+# What a shot asks for: the fields that say what is searched and what a clip or picture must show. A state and its
+# result belong to the shot they were made for. A plan that is written anew can hold another shot under an id of the
+# plan before it (one real plan kept 133 of 201 ids, every one of them with another subject): what the state folder
+# holds under that id is then not this shot's answer (changed, put_aside).
+ASK_KEYS = ('subject', 'shot_idea', 'search_hints', 'allowed_sources', 'hard_constraints', 'must_show', 'doc_query',
+            'doc_quote', 'compare')
+ASK_KEYS_ALWAYS_KEPT = tuple(k for k in ASK_KEYS if k != 'compare')     # kept of a shot since the first version
+
 
 def shot_dir(sid):
     d = C.state_dir() / 'shots' / C.safe_name(sid)
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def _plain(v):
+    """A value without what does not count when two shots are compared: runs of blanks, empty entries."""
+    if isinstance(v, str):
+        return ' '.join(v.split())
+    if isinstance(v, dict):
+        return {k: x for k, x in ((k, _plain(x)) for k, x in v.items()) if x not in (None, '', [], {})}
+    if isinstance(v, (list, tuple)):
+        return [x for x in (_plain(x) for x in v) if x not in (None, '', [], {})]
+    return v
+
+
+def asks(shot):
+    """What a shot asks for, in a form two shots can be compared by → {field: value}, without the empty fields.
+    Of `compare` only the things shown side by side count (the subject and the search hints of each), and of
+    `allowed_sources` not the order."""
+    out = {}
+    for k in ASK_KEYS:
+        v = shot.get(k)
+        if k == 'compare':
+            items = v.get('items') if isinstance(v, dict) else None
+            v = [{a: it.get(a) for a in ('subject', 'search_hints')} for it in items or [] if isinstance(it, dict)]
+        elif k == 'allowed_sources':
+            v = sorted(str(x) for x in v or [])
+        v = _plain(v)
+        if v not in (None, '', [], {}):
+            out[k] = v
+    return out
+
+
+def changed(d, shot):
+    """The fields in which `shot` asks for something else than the shot the state `d` was made for; [] when it is
+    the same shot. Only the fields the state kept of its shot are compared (`kept`): a state of a version that did
+    not keep `compare` says nothing about it, and one whose shot was only what a request said of it (no plan) says
+    nothing at all."""
+    stored = d.get('shot') or {}
+    known = d['kept'] if 'kept' in d else [k for k in ASK_KEYS if k in ASK_KEYS_ALWAYS_KEPT or k in stored]
+    was, now = asks(stored), asks(shot)
+    return [k for k in ASK_KEYS if k in known and was.get(k) != now.get(k)]
+
+
+def put_aside(sid):
+    """Take what an earlier shot of this id left out of the way → (the folder it is kept in, what could not be
+    moved or None). Kept under <state>/shots_earlier/<id>@<time>/: its state.json and result.json, and as `out` its
+    folder of the out directory (the chosen media and their result.json). Its working files (sheets, thumbnails,
+    downloads) are removed: they were made for another shot."""
+    name = C.safe_name(sid)
+    sdir, out = C.state_dir() / 'shots' / name, C.out_dir() / name
+    stamp, n = time.strftime('%Y%m%d-%H%M%S'), 1
+    dest = C.state_dir() / 'shots_earlier' / f'{name}@{stamp}'
+    while dest.exists():
+        n += 1
+        dest = dest.with_name(f'{name}@{stamp}-{n}')
+    dest.mkdir(parents=True)
+    problem = None
+    for file in ('state.json', 'result.json'):
+        try:
+            if (sdir / file).exists():
+                shutil.copy2(sdir / file, dest / file)
+        except OSError as e:
+            problem = f'{file}: {type(e).__name__}'
+    if out.is_dir():
+        try:
+            shutil.move(str(out), str(dest / 'out'))
+        except OSError as e:               # it stays where it is; finish removes its media files, not its other files
+            problem = f'out folder: {type(e).__name__}'
+    shutil.rmtree(sdir, ignore_errors=True)
+    clear_active(sid)
+    return dest, problem
 
 
 def _active_path():
@@ -91,6 +170,7 @@ def new_state(shot, unit_context, exclude, lanes, limit, cap):
     return {
         'shot_id': shot['shot_id'], 'status': 'running', 'created': time.time(),
         'shot': {k: shot[k] for k in KEEP_SHOT_KEYS if k in shot},
+        'kept': list(ASK_KEYS),            # the fields of what the shot asks for that this state can answer for (changed)
         'unit_context': unit_context or {}, 'exclude_media': list(exclude or []),
         'tier': 'hero' if shot.get('tier') == 'hero' else 'standard',
         'lanes_allowed': lanes, 'limit_s': limit, 'video_cap_s': cap,
@@ -375,6 +455,11 @@ def _step_of(sid):
             run.get('timeout_s') or 0) + 30:
         return run
     return None
+
+
+def step_at_work(sid):
+    """The step that works on the shot right now, else None: asked before the shot's folder is moved (put_aside)."""
+    return _step_of(sid)
 
 
 def release():
