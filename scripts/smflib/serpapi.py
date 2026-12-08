@@ -393,8 +393,9 @@ def images(queries, cfg, left, min_short=0, owed=()):
     `owed`: queries of an earlier round of the shot that got no answer in time (`late` there); they are asked again
     here, and `picked_up` counts those that are answered now. `queries` may be empty then.
     Of an answer the pictures on a host of the blocklist (usable) and those Google states smaller than `min_short`
-    on their short side are left out, and the first `keep` of the rest are taken, in Google's order: `left_out`
-    counts them as `blocklist`, `small` and `beyond_keep`. The second value is None when it is switched off."""
+    on their short side are left out, and so are the thumbnails of videos (image.video_thumbnail_hosts); the first
+    `keep` of the rest are taken, in Google's order: `left_out` counts them as `blocklist`, `video_thumbnail`, `small`
+    and `beyond_keep`. The second value is None when it is switched off."""
     bc = settings(cfg, 'images')
     if not bc.get('enabled', True):
         return [], None
@@ -402,13 +403,17 @@ def images(queries, cfg, left, min_short=0, owed=()):
     if owed and any(q in owed for q, _r in found):
         info['picked_up'] = sum(1 for q, _r in found if q in owed)
     domains = ((cfg or {}).get('blocklist') or {}).get('domains') or []
-    keep, out, left_out = max(1, int(bc['keep'])), [], {'blocklist': 0, 'small': 0, 'beyond_keep': 0}
+    videos = ((cfg or {}).get('image') or {}).get('video_thumbnail_hosts') or []
+    keep, out = max(1, int(bc['keep'])), []
+    left_out = {'blocklist': 0, 'video_thumbnail': 0, 'small': 0, 'beyond_keep': 0}
     for q, given in found:
         mine = []
         for r in given:
             m = re.search(r'(\d+)\s*x\s*(\d+)', str(r.get('resolution') or ''))
             if not usable(r, domains):
                 left_out['blocklist'] += 1
+            elif searx.video_thumbnail(r.get('img_src'), r.get('url'), videos):
+                left_out['video_thumbnail'] += 1     # it would be dropped later anyway: here it does not use up `keep`
             elif m and min_short and min(int(m.group(1)), int(m.group(2))) < int(min_short):
                 left_out['small'] += 1
             elif len(mine) >= keep:

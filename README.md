@@ -162,7 +162,7 @@ Hai điều đi kèm:
 
 - Shot chỉ đổi độ dài (`dur`) thì không bị tìm lại, kể cả khi clip cũ ngắn hơn độ dài mới.
 - Thư mục `shots_earlier` không tự dọn. Muốn lấy lại chỗ thì xoá tay.
-- Trên Muse (08/12/2026) `shot.py plan` với plan mới báo 279 shot, 16 đã xong, 32 `changed`. Việc cất kết quả cũ mới chạy trong bài thử ngoại tuyến: shot được thử trên Muse có cùng nội dung với lần làm trước nên không bị coi là shot khác.
+- Trên Muse (08/12/2026, commit `b3edcd7`) `shot.py plan` với plan mới báo 279 shot, 18 đã xong, 30 `changed`. Shot `b001_u01_s03` được mở lại với `shot_changed` (5 trường khác, shot cũ kết thúc bằng một clip), và thư mục cất giữ có đủ `state.json`, `result.json` và `out` với clip, hai ảnh và `result.json` cũ.
 
 ## Prompt mang sẵn danh sách ứng viên
 
@@ -612,6 +612,29 @@ Chưa thử: key hết lượt tháng với SerpApi thật (chưa key nào hết
 
 Tắt: đặt `image.google_images.enabled: false` trong `config.local.yml`.
 
+## Ảnh do AI tạo và thumbnail của video
+
+Trên Muse (08/12/2026, commit `b3edcd7`), shot hero `b001_u01_s03` nhận ảnh đầu là một ảnh do AI tạo, lấy từ thumbnail của một video YouTube, điểm 0,812. Trong nhận xét, Muse có ghi là thấy một dấu sao nhỏ ở góc dưới phải, tức dấu của công cụ tạo ảnh. Skill không hỏi ảnh có phải ảnh AI không, nên không có gì bị trừ và shot dừng sau một lượt tìm.
+
+### Ba thay đổi
+
+| Thay đổi | Chi tiết |
+|---|---|
+| Chấm ảnh phải trả lời `--ai-imagery yes\|no` | Thiếu, hoặc trả lời khác hai chữ đó, thì `shot.py judge` từ chối (`ai_imagery_unanswered`) và nêu các dấu hiệu cần xem. Lời chấm chỉ nêu mã cứng (`--hard`) thì không cần |
+| Theo `ai_allowed` của plan | `false`: ảnh hay video AI bị loại ở mọi `truth_class`. `true`: được giữ và bị trừ 0,20, kể cả shot `representative`. Plan không ghi thì như trước: loại với `evidence` và `representative`, trừ 0,20 với loại khác. Người chấm thấy trường này ở `brief.ai_allowed` |
+| Thumbnail của video không vào làn ảnh | Ảnh nằm trên một host của `image.video_thumbnail_hosts` (mặc định `ytimg.com`, `youtube.com`, `youtu.be`), hoặc có trang nguồn nằm trên đó, thì bị bỏ. Số lượng nằm ở `dropped.video_thumbnail` của `search.py` và ở `left_out.video_thumbnail` của Google Images. Danh sách rỗng thì tắt |
+
+Với ảnh nói trên: khai `yes` thì điểm còn 0,612, dưới sàn 0,65, ảnh bị loại và shot tìm tiếp.
+
+Trong plan ngày 04/12/2026 có 232 shot cấm AI và 47 shot cho phép. 9 shot `illustrative` cấm AI trước đây chỉ bị trừ điểm khi gặp ảnh AI, nay bị loại. 2 shot `representative` cho phép AI trước đây bị loại, nay được giữ với mức trừ.
+
+### Giới hạn
+
+- Skill không tự nhận ra ảnh AI: câu trả lời là của người chấm. Một ảnh AI không có dấu và trông như thật vẫn có thể lọt.
+- Video chưa bị bắt buộc trả lời `--ai-imagery`; SKILL.md vẫn yêu cầu như trước.
+- Thumbnail đôi khi là một ảnh thật không có ở nơi khác; ảnh đó cũng bị bỏ.
+- Mới chạy trong bài thử ngoại tuyến, chưa chạy trên Muse.
+
 ## Nguồn video stock: Pexels
 
 YouTube có rất ít cảnh B-roll chung. Shot 187 của plan (một chiếc xe chạy xa dần trên đường vắng lúc chạng vạng) xem khung hình 13 video YouTube rồi kết thúc không tìm thấy: toàn cảnh quay từ trong xe, ảnh ghép nhạc, một video dựng bằng trò chơi. Pexels có cảnh quay thật loại đó, khung ngang, kèm link file trực tiếp.
@@ -883,7 +906,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 64 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 65 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.

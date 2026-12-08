@@ -542,7 +542,7 @@ def test_one_stretch_of_film_serves_one_shot_of_a_plan():
         assert rc == 0 and (j['thumbnails'], j['used_in_other_shots']) == (1, 1) and j['candidates'][0]['id'] == 'i11', j
         assert state_of(b)['cands']['i10']['reject_reason'] == f'used_in_shot:{c}'
         full = ['--stage', 'full', '--nf', .9, '--fi', .9, '--eq', .8, '--tf', .9, '--usable-as', 'representative',
-                '--crop169', 'yes', '--obs', 'a den']
+                '--crop169', 'yes', '--ai-imagery', 'no', '--obs', 'a den']
         for cid in ('i01', 'i02'):
             rc, j = cli('shot.py', 'judge', '--cand', cid, *full)
             assert rc == 1 and (j['error'], j['shot_id']) == ('picture_used_in_another_shot', c), (cid, j)
@@ -616,7 +616,7 @@ def test_shot_flow():
                 '--usable-as', 'evidence')
     assert rc == 1 and j['error'] == 'candidate_blocked', 'a picture that failed a measured gate cannot be judged back in'
     rc, j = cli('shot.py', 'judge', '--cand', 'i01', '--stage', 'full', '--nf', .9, '--fi', .9, '--eq', .8, '--tf', .9,
-                '--usable-as', 'representative', '--crop169', 'yes', '--obs', 'a den with a hi-fi rack')
+                '--usable-as', 'representative', '--crop169', 'yes', '--ai-imagery', 'no', '--obs', 'a den with a hi-fi rack')
     assert rc == 0 and j['verdict']['accepted'] and j['stop_lane'] is True, j
 
     rc, j = cli('shot.py', 'finish')
@@ -786,6 +786,95 @@ def test_clock_counts_work_not_downtime():
     used2 = cli('shot.py', 'status')[1]['clock']['used_s']
     assert 29 <= used2 - used <= 33, used2 - used
     cli('shot.py', 'finish', '--force')
+
+
+def test_pictures_made_by_ai_and_thumbnails_of_videos():
+    """The first choice of a real hero shot was a picture made by an AI generator, the thumbnail of a YouTube video:
+    the judge had noted the generator's mark and nothing had asked what it was. Now the judgement of every picture
+    says whether it is AI imagery, the plan's own word (`ai_allowed`) decides what follows from it, and the thumbnail
+    of a video is not offered in the image lane."""
+    from smflib import serpapi
+    close_active()
+    cfg = C.config()
+    img, high = {'lane': 'image'}, dict(nf=0.9, fi=0.9, eq=0.8, tf=0.9)
+    plain = scoring.verdict({'truth_class': 'illustrative'}, img, _j(**high), cfg)['score']
+
+    def made_by_ai(shot):
+        return scoring.verdict(shot, img, _j(ai_imagery=True, **high), cfg)
+    # the plan forbids it: rejected whatever the truth class
+    for need in ('illustrative', 'symbolic', 'representative', 'evidence'):
+        v = made_by_ai({'truth_class': need, 'ai_allowed': False})
+        assert not v['accepted'] and 'AI_IMAGERY_SOURCE' in v['hard_violations'], (need, v)
+    # the plan allows it: it stands with the penalty, for a representative shot too, so that a real picture wins
+    for need in ('illustrative', 'representative'):
+        v = made_by_ai({'truth_class': need, 'ai_allowed': True})
+        assert v['accepted'] and 'AI_IMAGERY_SOURCE' in v['soft_issues'] and abs(plain - v['score'] - 0.20) < 1.1e-3, (need, v)
+    # a plan that does not say is read by the truth class, as before
+    assert not made_by_ai({'truth_class': 'representative'})['accepted'] and made_by_ai({'truth_class': 'illustrative'})['accepted']
+    real = scoring.verdict({'truth_class': 'illustrative', 'ai_allowed': False}, img, _j(ai_imagery=False, **high), cfg)
+    assert real['accepted'] and abs(real['score'] - plain) < 1e-9, "a picture that is not AI imagery is not touched by the plan's word"
+
+    # ---- the judge says it for every picture it scores; the brief carries the plan's word
+    def open_shot(sid, allowed):
+        shot = dict(SHOT, shot_id=sid, truth_class='illustrative', allowed_sources=['stock_photo'], ai_allowed=allowed)
+        rc, j = cli('shot.py', 'begin', '--shot', shot_file(shot))
+        assert rc == 0 and j['brief']['ai_allowed'] is allowed and state_of(sid)['shot']['ai_allowed'] is allowed, j
+        f = TMP / f'{sid}.bin'
+        f.write_bytes(b'x' * 5000)
+        st = state_of(sid)
+        for n in (1, 2, 3):
+            st['cands'][f'i0{n}'] = {'cand_id': f'i0{n}', 'lane': 'image', 'state': 'full', 'file': str(f), 'title': f'Shop {n}',
+                                     'engine': 'bing images', 'url': f'https://example.org/{sid}/{n}.jpg',
+                                     'key': f'img:{n:016x}', 'dhash': n << 20, 'eff_short': 1200}
+        put_state(sid, st)
+
+    score = ['--stage', 'full', '--nf', .9, '--fi', .9, '--eq', .8, '--tf', .9, '--usable-as', 'illustrative', '--obs', 'a hi-fi shop']
+    open_shot('ai_s01', False)
+    rc, j = cli('shot.py', 'judge', '--cand', 'i01', *score)
+    assert rc == 1 and j['error'] == 'ai_imagery_unanswered' and j['ai_allowed'] is False and '--ai-imagery yes' in j['hint'], j
+    assert 'four-pointed star' in j['hint'] and state_of('ai_s01')['cands']['i01']['state'] == 'full', 'nothing is decided yet'
+    rc, j = cli('shot.py', 'judge', '--cand', 'i01', *score, '--ai-imagery', 'maybe')
+    assert rc == 1 and j['error'] == 'ai_imagery_unanswered' and j['said'] == 'maybe', j
+    rc, j = cli('shot.py', 'judge', '--cand', 'i01', *score, '--ai-imagery', 'yes')
+    assert rc == 0 and not j['verdict']['accepted'] and j['verdict']['hard_violations'] == ['AI_IMAGERY_SOURCE'], j
+    rc, j = cli('shot.py', 'judge', '--cand', 'i02', *score, '--ai-imagery', 'no')
+    assert rc == 0 and j['verdict']['accepted'] and j['verdict']['ai_imagery'] is False, j
+    rc, j = cli('shot.py', 'judge', '--cand', 'i03', *score, '--hard', 'WRONG_SUBJECT')
+    assert rc == 0 and not j['verdict']['accepted'], 'a judgement that names a hard code rejects without the answer'
+    fin = cli('shot.py', 'finish', '--force')[1]
+    assert fin['answer']['media'][0]['cand_id'] == 'i02' and fin['answer']['count'] == 1, fin['answer']
+    open_shot('ai_s02', True)
+    rc, j = cli('shot.py', 'judge', '--cand', 'i01', *score, '--ai-imagery', 'yes')
+    assert rc == 0 and j['verdict']['accepted'] and j['verdict']['soft_issues'] == ['AI_IMAGERY_SOURCE'], j
+    assert abs(j['verdict']['score'] - (plain - 0.20)) < 1.1e-3 and j['stop_lane'] is False, 'it stands, and the shot looks on'
+    assert cli('shot.py', 'finish', '--force')[0] == 0
+
+    # ---- the thumbnail of a video is not a picture for a shot
+    hosts = cfg['image']['video_thumbnail_hosts']
+    assert hosts == ['ytimg.com', 'youtube.com', 'youtu.be'], hosts
+    rows = [{'engine': 'bing images', 'title': 'Shop tour', 'resolution': '1280 x 720',
+             'img_src': 'https://i.ytimg.com/vi/AAAAAAAAAAA/maxresdefault.jpg', 'url': 'https://www.youtube.com/watch?v=AAAAAAAAAAA'},
+            {'engine': 'bing images', 'title': 'Shop tour, copied', 'img_src': 'https://example.org/copy.jpg',
+             'url': 'https://youtu.be/BBBBBBBBBBB'},
+            {'engine': 'bing images', 'title': 'A shop', 'img_src': 'https://example.org/shop.jpg', 'url': 'https://example.org/shop'}]
+    kept, _n, dropped = searx.process(rows, 'image', 15, cfg['blocklist'], [], set(), limits={'min_short': 400, 'video_hosts': hosts})
+    assert [c['title'] for c in kept] == ['A shop'] and dropped == {'video_thumbnail': 2}, (kept, dropped)
+    kept, _n, dropped = searx.process(rows, 'image', 15, cfg['blocklist'], [], set(), limits={'min_short': 400, 'video_hosts': []})
+    assert len(kept) == 3 and not dropped, 'an empty list switches it off'
+    kept, _n, dropped = searx.process([{'engine': 'youtube', 'title': 'Shop tour', 'url': 'https://www.youtube.com/watch?v=AAAAAAAAAAA'}],
+                                      'video', 15, cfg['blocklist'], [], set(), allowed_hosts=cfg['video']['allowed_hosts'],
+                                      limits={'video_hosts': hosts})
+    assert len(kept) == 1 and not dropped, 'the video lane is not touched'
+    # of a Google Images answer they are left out before `keep` is counted
+    answer = [{'engine': serpapi.ENGINE_IMAGES, 'engines': [serpapi.ENGINE_IMAGES], 'title': r['title'], 'url': r['url'],
+               'img_src': r['img_src'], 'thumbnail_src': None, 'resolution': '1600 x 1200', 'content': ''} for r in rows]
+    asked = serpapi._round
+    serpapi._round = lambda queries, cfg, left, kind, info, owed=(): ([('hi-fi shop 1980', answer)], dict(info, used=True))
+    try:
+        found, info = serpapi.images(['hi-fi shop 1980'], cfg, lambda: 60, 400)
+    finally:
+        serpapi._round = asked
+    assert info['left_out'] == {'video_thumbnail': 2} and [r['title'] for r in found[0][1]] == ['A shop'], (info, found)
 
 
 def test_plan_listing():
@@ -1059,7 +1148,7 @@ def test_several_media_per_shot():
     third = dict(ready(3, 0)[1], state='full', verdict=None, width=1600, height=1200, eff_short=1200)
     put(sid, [ready(1, .9), ready(2, .7), ('i03', third)], image={'started': True, 'rounds_done': 1, 'rounds_total': 3})
     rc, j = cli('shot.py', 'judge', '--cand', 'i03', '--stage', 'full', '--nf', .9, '--fi', .9, '--eq', .8, '--tf', .9,
-                '--usable-as', 'representative', '--crop169', 'yes', '--obs', 'a den with a hi-fi rack')
+                '--usable-as', 'representative', '--crop169', 'yes', '--ai-imagery', 'no', '--obs', 'a den with a hi-fi rack')
     assert rc == 0 and j['verdict']['accepted'] and (j['media_ready'], j['media_wanted'], j['stop_lane']) == (3, 3, True), j
     assert j['next'] == 'shot.py finish'
     rc, j = cli('shot.py', 'finish')
@@ -1643,7 +1732,11 @@ def test_image_lane_end_to_end():
                         ('Via page', 'g_gone.jpg', 'g_t.jpg', 'google images')]
                 body = json.dumps({'results': [
                     {'engine': eng, 'title': t, 'img_src': f'{base}/img/{full}', 'thumbnail_src': f'{base}/img/{th}',
-                     'url': f'{base}/page/{full[0]}'} for t, full, th, eng in rows],
+                     'url': f'{base}/page/{full[0]}'} for t, full, th, eng in rows] + [
+                    # the thumbnail of a video: never offered, and so never asked for
+                    {'engine': 'bing images', 'title': 'Den tour', 'thumbnail_src': f'{base}/img/a_t.jpg',
+                     'img_src': 'https://i.ytimg.com/vi/AAAAAAAAAAA/maxresdefault.jpg',
+                     'url': 'https://www.youtube.com/watch?v=AAAAAAAAAAA'}],
                     'unresponsive_engines': [['brave.images', 'timeout']]}).encode()
                 ctype = 'application/json'
             elif path == '/page/g':
@@ -1672,6 +1765,7 @@ def test_image_lane_end_to_end():
         assert cli('shot.py', 'begin', '--shot', shot_file(shot), env=env)[0] == 0
         rc, j = cli('search.py', '--lane', 'image', env=env)
         assert rc == 0 and j['new_candidates'] == 7 and j['unresponsive_engines'] == {'brave.images': 'timeout'}, j
+        assert j['dropped'].get('video_thumbnail') == 1, j['dropped']
         assert j['group'] == 'web' and 'engines=google+images%2Cbing+images' in seen_queries[0], seen_queries[:1]
         assert j['kept_per_engine'] == {'google images': 2, 'bing images': 3, 'duckduckgo images': 2}, j
         state = C.read_json(st_dir / 'shots' / sid / 'state.json')
@@ -1700,10 +1794,13 @@ def test_image_lane_end_to_end():
                     '--usable-as', 'evidence', env=env)
         assert rc == 1 and j['error'] == 'candidate_blocked'
         rc, j = cli('shot.py', 'judge', '--cand', ids['Via page'], '--stage', 'full', '--nf', .5, '--fi', .9, '--eq', .8, '--tf', .9,
-                    '--usable-as', 'representative', '--obs', 'wrong room', env=env)
+                    '--usable-as', 'representative', '--ai-imagery', 'no', '--obs', 'wrong room', env=env)
         assert rc == 0 and not j['verdict']['accepted'] and not j['stop_lane']
-        rc, j = cli('shot.py', 'judge', '--cand', ids['A den'], '--stage', 'full', '--nf', .9, '--fi', .85, '--eq', .8, '--tf', .9,
-                    '--usable-as', 'representative', '--crop169', 'yes', '--obs', 'den with a stereo rack', env=env)
+        den = ['--cand', ids['A den'], '--stage', 'full', '--nf', .9, '--fi', .85, '--eq', .8, '--tf', .9,
+               '--usable-as', 'representative', '--crop169', 'yes', '--obs', 'den with a stereo rack']
+        rc, j = cli('shot.py', 'judge', *den, env=env)
+        assert rc == 1 and j['error'] == 'ai_imagery_unanswered', 'a picture is not scored before the judge said whether it is AI imagery'
+        rc, j = cli('shot.py', 'judge', *den, '--ai-imagery', 'no', env=env)
         assert rc == 0 and j['verdict']['accepted'] and j['stop_lane'], j
         done = cli('shot.py', 'finish', env=env)[1]
         r = done['result']
@@ -3456,7 +3553,7 @@ def test_thumbnail_from_the_pictures_own_address_and_latest_round_first():
         assert rc == 0, j
         if j['passed']:                                  # a picture was read and judged unfit
             rc, j = cli('shot.py', 'judge', '--cand', 'i01', '--stage', 'full', '--nf', .2, '--fi', .5, '--eq', .5, '--tf', .5,
-                        '--usable-as', 'representative', '--obs', 'another kind of shop', env=env)
+                        '--usable-as', 'representative', '--ai-imagery', 'no', '--obs', 'another kind of shop', env=env)
             assert rc == 0 and not j['verdict']['accepted'], j
         hint = j['next']
         assert 'reserve: shot.py shortlist --lane image --keep i02' in hint and 'not laid out yet: 1 (' in hint, hint

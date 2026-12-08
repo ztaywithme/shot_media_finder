@@ -225,6 +225,12 @@ image:
   # four shots was Openverse's). The pictures behind 20 of its results were on Flickr (17) and Wikimedia (3).
   thumb_fallback:
     hosts: [api.openverse.org]
+  # A picture on one of these hosts, or whose page is on one, is the thumbnail of a video and is not offered in the
+  # image lane (`dropped.video_thumbnail`, and `left_out.video_thumbnail` of a Google Images answer). A thumbnail is
+  # made to draw a click: 1280 px at most, often lettered over, and often made by an AI generator. The first choice
+  # of a real hero shot was one: a generated shop scene with the generator's mark in its corner. Of 399 pictures of
+  # four Google Images answers 12 were thumbnails of YouTube videos. An empty list switches this off.
+  video_thumbnail_hosts: [ytimg.com, youtube.com, youtu.be]
   groups:
     web:
       engines: [google images, bing images, duckduckgo images, brave.images, google cse images]

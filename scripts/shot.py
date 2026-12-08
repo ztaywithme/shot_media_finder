@@ -191,6 +191,9 @@ def brief(d):
          # the plan's word on the period: only `required` makes another period a hard violation (WRONG_ERA)
          'era_level': era_level(s), 'truth_class': s.get('truth_class') or 'representative',
          'narrative_function': s.get('narrative_function'), 'dur_s': s.get('dur') or s.get('target_s'),
+         # the plan's word on AI imagery: false rejects a picture or footage made by a generator, true lets it stand
+         # with a penalty (scoring.verdict)
+         'ai_allowed': s.get('ai_allowed'),
          'framing': s.get('framing'), 'motion_intent': s.get('motion_intent'),
          'hard_constraints': s.get('hard_constraints'), 'must_not': idn.get('must_not'),
          # must_show_any: the forms the must-show may take; one of them is enough
@@ -587,6 +590,12 @@ def yes(v):
     return None if v is None else str(v).strip().lower() in ('yes', 'y', 'true', '1')
 
 
+def yes_or_no(v):
+    """True for yes, False for no, None for anything else: an answer that must be one of the two."""
+    word = str(v if v is not None else '').strip().lower()
+    return True if word in ('yes', 'y', 'true', '1') else False if word in ('no', 'n', 'false', '0') else None
+
+
 def judge_input(args):
     return {'scores': {'narrative_fidelity': args.nf, 'factual_integrity': args.fi, 'editorial_quality': args.eq,
                        'technical_feasibility': args.tf},
@@ -712,6 +721,21 @@ def cmd_judge(args):
         s.emit({'ok': False, 'error': 'wrong_stage', 'hint': 'full is an image stage; videos use coarse then final.'}, SS.EXIT_ERROR)
     if c.get('state') not in ('full', 'ready', 'rejected') or not c.get('file'):
         s.emit({'ok': False, 'error': 'no_full_image', 'hint': f'Run image_full.py --cand {c["cand_id"]} first.'}, SS.EXIT_ERROR)
+    # Was the picture made by an AI image generator? The judge says so for every picture it scores. (A hero shot of
+    # a real plan got a generated picture as its first choice, 0.812: the judge had written "small sparkle mark at
+    # lower right edge", the mark of the generator, and nothing had asked what it was. Said, the picture would have
+    # stood at 0.612, under the floor.) A judgement that names a hard code rejects without it.
+    ai = yes_or_no(args.ai_imagery)
+    if ai is None and not scoring.codes(args.hard):
+        s.emit({'ok': False, 'error': 'ai_imagery_unanswered', 'cand': c['cand_id'], 'said': args.ai_imagery,
+                'ai_allowed': shot.get('ai_allowed'),
+                'hint': 'Say whether this picture was made by an AI image generator: add --ai-imagery yes or '
+                        '--ai-imagery no. Look at the full picture before you answer: a generator\'s mark in a corner '
+                        '(a small four-pointed star, a strip of coloured squares, the words "AI generated"), a page or '
+                        'title that says so, a scene that is staged too cleanly, lettering or dials that fall apart '
+                        'when read. A picture you cannot tell of is answered with no and a word on it in --obs.'},
+               SS.EXIT_ERROR)
+    j['ai_imagery'] = ai
     other = s.used_picture(c.get('dhash'), [c.get('url'), c.get('img_src')], int(cfg['image']['thumb_dup_hamming']))
     if other:                                        # one picture does not serve two shots of a plan
         c.update(state='rejected', reject_reason=f'used_in_shot:{other}')

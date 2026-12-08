@@ -69,7 +69,11 @@ def verdict(shot, cand, j, cfg):
         total -= float(scf['compilation_penalty'])
         soft.append('SECONDHAND_COMPILATION')
     if j.get('ai_imagery'):
-        if need in ('evidence', 'representative'):
+        # The plan's own word comes first: `ai_allowed: false` rejects whatever the shot's truth class, `true` lets
+        # the picture or the footage stand with a penalty, so that a real one wins where both are found. A plan that
+        # does not say is read by the truth class, as before: evidence and representative shots take none.
+        allowed = shot.get('ai_allowed')
+        if allowed is False or (allowed is not True and need in ('evidence', 'representative')):
             hard.append('AI_IMAGERY_SOURCE')
         else:
             total -= float(scf['ai_imagery_penalty'])

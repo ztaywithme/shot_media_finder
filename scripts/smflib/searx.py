@@ -105,11 +105,20 @@ def excluded(key, url, exclude):
     return False
 
 
+def video_thumbnail(src, page, hosts):
+    """Is this picture the thumbnail of a video? It is when the picture, or the page it stands on, is on one of
+    `hosts` (image.video_thumbnail_hosts: YouTube's picture host and its watch pages). A thumbnail is what an
+    uploader made to draw a click: small, often lettered over, and often made by an AI generator."""
+    return bool(hosts) and (host_in(host_of(src), hosts) or host_in(host_of(page), hosts))
+
+
 def process(results, lane, per_engine, blocklist, exclude, seen, allowed_hosts=None, shot_dur=None, limits=None,
             caps=None):
     """Raw SearXNG results → (kept candidates, kept per engine, dropped per reason). `seen` is updated in place.
     The engine cap is applied after the blocklist and the duplicate filter, so junk does not use up an engine's quota.
-    `caps`: {engine: its own cap}, for an engine that may give more than `per_engine`."""
+    `caps`: {engine: its own cap}, for an engine that may give more than `per_engine`.
+    `limits['video_hosts']` (image lane): a picture on one of these hosts, or whose page is on one, is the thumbnail
+    of a video and is left out (`video_thumbnail`)."""
     limits, caps = limits or {}, caps or {}
     from . import wikimedia
     no_wikimedia = wikimedia.agent() is None         # no contact is set: nothing on its servers is offered
@@ -149,6 +158,9 @@ def process(results, lane, per_engine, blocklist, exclude, seen, allowed_hosts=N
             continue
         if host_in(host, domains) or host_in(host_of(page), domains):
             dropped['blocklist_domain'] += 1
+            continue
+        if lane != 'video' and video_thumbnail(media_url, page, limits.get('video_hosts')):
+            dropped['video_thumbnail'] += 1
             continue
         if author.strip().lower() in channels:
             dropped['blocklist_channel'] += 1

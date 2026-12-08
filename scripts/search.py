@@ -392,7 +392,9 @@ def main():
 
         seen = set(s.d.get('seen_keys') or [])
         limits = ({'max_duration_s': cfg['video']['max_duration_s']} if lane == SS.VIDEO
-                  else {'min_short': cfg['image']['min_short']})
+                  else {'min_short': cfg['image']['min_short'],
+                        # the thumbnail of a video is not a picture for a shot (searx.video_thumbnail)
+                        'video_hosts': cfg['image'].get('video_thumbnail_hosts') or []})
         # Pexels' pages are allowed only in a round that asked Pexels itself: its clips are files, not player pages
         hosts = list(cfg['video']['allowed_hosts']) + ([pexels.HOST] if stock_found else [])
         # of a Google Images answer `keep` pictures a query are taken, more than of a SearXNG engine

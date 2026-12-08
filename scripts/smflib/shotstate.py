@@ -29,7 +29,8 @@ KEEP_SHOT_KEYS = (
     'motion_intent', 'truth_class', 'connection', 'allowed_sources', 'hard_constraints', 'soft_prefs', 'search_hints',
     'doc_query', 'doc_quote', 'identity', 'forbidden_literals', 'must_show', 'wish', 'dur', 'target_s', 'tier',
     'narrative_function', 'line_mode', 'evidence_contract',
-    'compare')                  # the things a shot shows side by side, each with search hints of its own (search.py)
+    'compare',                  # the things a shot shows side by side, each with search hints of its own (search.py)
+    'ai_allowed')               # the plan's word on pictures and footage made by an AI generator (scoring.verdict)
 
 # What a shot asks for: the fields that say what is searched and what a clip or picture must show. A state and its
 # result belong to the shot they were made for. A plan that is written anew can hold another shot under an id of the
