@@ -107,6 +107,7 @@ def preflight(cfg):
         checks['youtube_cooldown_why'] = block.get('why') or 'ip'
     from smflib import pexels, serpapi, wikimedia, ytcookies, ytproxy
     checks['youtube_backup'] = serpapi.state_word(cfg)       # the stand-in for the `youtube` engine; files only
+    checks['google_images'] = serpapi.state_word(cfg, 'images')   # Google Images through SerpApi; the same keys
     checks['stock_pexels'] = pexels.state_word(cfg)          # stock footage for `stock_video` shots; files only
     checks['wikimedia'] = wikimedia.state_word(cfg)          # asked by name, or not at all; the config only
     checks['youtube_cookies'] = ytcookies.state_word(cfg)    # account cookies in <state>/youtube_cookies/; counts only
@@ -847,10 +848,13 @@ def main():
     report = {'ok': not problems, 'checks': checks, 'problems': problems}
     backup = None
     if args.mode == 'full':
-        # the stand-in for the `youtube` engine does not need SearXNG: it is probed even when SearXNG is down
+        # the stand-in for the `youtube` engine does not need SearXNG: it is probed even when SearXNG is down.
+        # The same call asks every key's account and, for the image lane, Google Images (`images`).
         from smflib import serpapi
-        backup = report['youtube_backup'] = serpapi.doctor(cfg, cfg['doctor']['test_video_query'])
+        backup = report['youtube_backup'] = serpapi.doctor(cfg, cfg['doctor']['test_video_query'],
+                                                           cfg['doctor'].get('test_image_query'))
         checks['youtube_backup'] = serpapi.state_word(cfg)
+        checks['google_images'] = serpapi.state_word(cfg, 'images')
         # Wikimedia: one thumbnail asked by name (its robot policy; smflib/wikimedia.py)
         from smflib import wikimedia
         wm = report['wikimedia'] = wikimedia.doctor(cfg)
@@ -892,16 +896,28 @@ def main():
             checks['youtube_proxies'] = ytproxy.state_word(cfg)
     if args.mode == 'full' and checks.get('searxng'):
         notes, lanes = list(report.get('notes') or []), {'image': True, 'video': True}
-        if backup.get('enabled') and not backup.get('key'):
-            notes.append('no SerpApi key in <state>/serpapi_key.txt: when the `youtube` engine gives nothing, nothing '
-                         'stands in for it')
+        if not backup.get('key'):
+            if backup.get('enabled') or checks.get('google_images') != 'off':
+                notes.append('no SerpApi key in <state>/serpapi_key.txt: when the `youtube` engine gives nothing, '
+                             'nothing stands in for it, and Google Images is not asked in the image lane')
         elif backup.get('ok') is False:
-            notes.append(f"the SerpApi stand-in for the `youtube` engine does not work here: {backup.get('error')}"
-                         + (f" ({backup['detail']})" if backup.get('detail') else ''))
+            notes.append(f"SerpApi does not work here: {backup.get('error')}"
+                         + (f" ({backup['detail']})" if backup.get('detail') else '')
+                         + '; nothing stands in for the `youtube` engine and Google Images is not asked')
         google = backup.get('google') or {}
         if google.get('ok') is False:
             notes.append(f"the SerpApi stand-in for `google videos` does not work here: {google.get('error')}"
                          + (f" ({google['detail']})" if google.get('detail') else ''))
+        pictures = backup.get('images') or {}
+        if pictures.get('ok') is False:
+            notes.append(f"Google Images through SerpApi does not work here: {pictures.get('error')}"
+                         + (f" ({pictures['detail']})" if pictures.get('detail') else ''))
+        # several keys: the ones that cannot be used now, by their place in the file (never the key)
+        for a in backup.get('accounts') or []:
+            if a.get('error') or a.get('set_aside'):
+                notes.append(f"SerpApi key {a['key']} of {backup.get('keys')} is not used now: "
+                             + (f"{a['error']}" + (f" ({a['detail']})" if a.get('detail') else '') if a.get('error')
+                                else f"set aside ({a['set_aside']})"))
         px = report.get('youtube_proxies') or {}
         if px.get('how') == 'direct':
             notes.append(f"{px['direct']} of the {px['probed']} proxies probed answer from this machine: yt-dlp goes "

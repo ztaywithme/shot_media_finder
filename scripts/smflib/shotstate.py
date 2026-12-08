@@ -27,7 +27,8 @@ KEEP_SHOT_KEYS = (
     'shot_id', 'narration', 'line_meaning', 'takeaway', 'subject', 'shot_idea', 'framing', 'composition',
     'motion_intent', 'truth_class', 'connection', 'allowed_sources', 'hard_constraints', 'soft_prefs', 'search_hints',
     'doc_query', 'doc_quote', 'identity', 'forbidden_literals', 'must_show', 'wish', 'dur', 'target_s', 'tier',
-    'narrative_function', 'line_mode', 'evidence_contract')
+    'narrative_function', 'line_mode', 'evidence_contract',
+    'compare')                  # the things a shot shows side by side, each with search hints of its own (search.py)
 
 
 def shot_dir(sid):

@@ -105,10 +105,12 @@ def excluded(key, url, exclude):
     return False
 
 
-def process(results, lane, per_engine, blocklist, exclude, seen, allowed_hosts=None, shot_dur=None, limits=None):
+def process(results, lane, per_engine, blocklist, exclude, seen, allowed_hosts=None, shot_dur=None, limits=None,
+            caps=None):
     """Raw SearXNG results → (kept candidates, kept per engine, dropped per reason). `seen` is updated in place.
-    The engine cap is applied after the blocklist and the duplicate filter, so junk does not use up an engine's quota."""
-    limits = limits or {}
+    The engine cap is applied after the blocklist and the duplicate filter, so junk does not use up an engine's quota.
+    `caps`: {engine: its own cap}, for an engine that may give more than `per_engine`."""
+    limits, caps = limits or {}, caps or {}
     from . import wikimedia
     no_wikimedia = wikimedia.agent() is None         # no contact is set: nothing on its servers is offered
     domains = blocklist.get('domains') or []
@@ -184,7 +186,7 @@ def process(results, lane, per_engine, blocklist, exclude, seen, allowed_hosts=N
                 thumb = 'https:' + thumb
             cand.update(img_src=media_url, thumbnail_src=thumb if thumb.startswith('http') else None,
                         declared_w=w, declared_h=h, content=str(r.get('content') or '')[:240])
-        if count[eng] >= per_engine:
+        if count[eng] >= int(caps.get(eng, per_engine)):
             dropped['engine_cap'] += 1
             continue
         count[eng] += 1

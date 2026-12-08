@@ -881,6 +881,8 @@ def cmd_finish(args):
                           **({'google_backup': L['google_backup']} if L.get('google_backup') else {}),
                           # stock footage (Pexels), per round, for a shot whose plan allows `stock_video`
                           **({'stock': L['stock']} if L.get('stock') else {}),
+                          # Google Images through SerpApi, per image round of the engine groups it is asked in
+                          **({'google_images': L['google_images']} if L.get('google_images') else {}),
                           # the rounds SearXNG gave no answer in, and whether it was started then
                           **({'searxng': L['searxng']} if L.get('searxng') else {})}
                    for lane, L in d['lanes'].items()},

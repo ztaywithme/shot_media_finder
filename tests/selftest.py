@@ -43,7 +43,9 @@ os.environ['SMF_NO_WIKIMEDIA'] = '1'
 # Nor is YouTube asked which player script is current (smflib/ytplayer.py): that address is a closed port too.
 (C.state_dir() / 'config.local.yml').write_text('searxng:\n  url: "http://127.0.0.1:9"\nresult:\n  min_media: 1\n'
                                                 'video:\n  youtube_backup:\n    url: "http://127.0.0.1:9"\n'
+                                                '  google_backup:\n    url: "http://127.0.0.1:9"\n'
                                                 '  stock:\n    pexels:\n      url: "http://127.0.0.1:9"\n'
+                                                'image:\n  google_images:\n    url: "http://127.0.0.1:9"\n'
                                                 'ytdlp:\n  player:\n    base_url: "http://127.0.0.1:9"\n',
                                                 encoding='utf-8')
 
@@ -2175,7 +2177,10 @@ def test_youtube_backup_through_serpapi():
         b = j['youtube_backup']
         assert rc == 0 and b == {'used': False, 'why': 'youtube: timeout', 'reason': 'quota',
                                  'detail': 'Your account has run out of searches.', 'paused_min': 360}, j
-        assert len(asked) == 4 and C.read_json(st_dir / 'serpapi_block.json')['why'] == 'quota'
+        # the key is set aside under a short hash of it; with no other key, that pauses the service
+        block = C.read_json(st_dir / 'serpapi_block.json')
+        assert len(asked) == 4 and [e['why'] for e in block['keys'].values()] == ['quota'] and 'until' not in block, block
+        assert key not in (st_dir / 'serpapi_block.json').read_text(encoding='utf-8')
         mode['serp'] = 'ok'
         rc, j = search('bk_s06', 'car stereo 1983 footage', 'graphic equalizer sliders')
         b = j['youtube_backup']
@@ -2346,6 +2351,312 @@ def test_google_backup_through_serpapi():
             assert serpapi.settings(cfg, 'google')['for_engine'] == 'google videos' and serpapi.settings(cfg)['for_engine'] == 'youtube'
         finally:
             os.environ.pop('SERPAPI_API_KEY', None)
+    finally:
+        srv.shutdown()
+
+
+def test_image_rows_and_side_by_side_queries():
+    """A Google Images answer becomes rows the image filter reads like an engine's, with a cap of its own; a shot of
+    several things side by side asks for each of them before it asks twice for the first."""
+    import search as S
+    from smflib import serpapi
+    data = {'images_results': [
+        {'position': 1, 'title': 'Dolby deck close-up', 'source': 'Hi-Fi Museum', 'link': 'https://hifi.example.org/deck',
+         'original': 'https://hifi.example.org/img/deck.jpg', 'original_width': '1600', 'original_height': 1200,
+         'thumbnail': 'https://encrypted-tbn0.gstatic.com/images?q=tbn:AAA'},
+        {'position': 2, 'title': 'a listing', 'source': 'eBay', 'link': 'https://www.ebay.com/itm/1',
+         'original': 'https://i.ebayimg.com/images/g/x/s-l1200.jpg', 'original_width': 1200, 'original_height': 900},
+        {'position': 3, 'title': 'a post', 'link': 'https://www.facebook.com/groups/1/posts/2', 'original_width': 900,
+         'original': 'https://lookaside.fbsbx.com/lookaside/crawler/media/?media_id=1', 'original_height': 900},
+        {'position': 4, 'title': 'tiny', 'link': 'https://small.example.org/p', 'original': 'https://small.example.org/t.jpg',
+         'original_width': 300, 'original_height': 225, 'thumbnail': 'data:image/jpeg;base64,AAAA'},
+        {'position': 5, 'title': 'no size', 'link': 'https://nosize.example.org/p', 'original': 'https://nosize.example.org/n.jpg'},
+        {'position': 6, 'title': 'no picture address', 'link': 'https://x.example.org/p'}]}
+    r = serpapi.image_rows(data)
+    assert [x['title'] for x in r] == ['Dolby deck close-up', 'a listing', 'a post', 'tiny', 'no size'], r
+    assert r[0] == {'engine': 'serpapi.images', 'engines': ['serpapi.images'], 'url': 'https://hifi.example.org/deck',
+                    'img_src': 'https://hifi.example.org/img/deck.jpg', 'resolution': '1600 x 1200',
+                    'thumbnail_src': 'https://encrypted-tbn0.gstatic.com/images?q=tbn:AAA',
+                    'title': 'Dolby deck close-up', 'source': 'Hi-Fi Museum', 'content': ''}, r[0]
+    assert r[3]['thumbnail_src'] is None and r[4]['resolution'] is None and serpapi.image_rows({'error': 'x'}) == []
+    bl = C.config()['blocklist']
+    # a marketplace's listing and a social network's crawler link stand on hosts of the blocklist
+    assert [serpapi.usable(x, bl['domains']) for x in r] == [True, False, False, True, True]
+    kept, count, dropped = searx.process(r, 'image', 1, bl, None, set(), limits={'min_short': 400}, caps={'serpapi.images': 5})
+    assert [c['title'] for c in kept] == ['Dolby deck close-up', 'no size'] and count == {'serpapi.images': 2}, kept
+    assert dropped == {'blocklist_domain': 2, 'declared_too_small': 1}, dropped
+    assert kept[0]['declared_w'] == 1600 and kept[0]['author'] == 'Hi-Fi Museum', kept[0]
+    assert kept[0]['page_url'] == 'https://hifi.example.org/deck' and kept[0]['thumbnail_src'].startswith('https://encrypted-tbn0')
+    # without a cap of its own the engine is held to the lane's
+    kept, _count, dropped = searx.process(r, 'image', 1, bl, None, set(), limits={'min_short': 400})
+    assert len(kept) == 1 and dropped.get('engine_cap') == 1, dropped
+    # which engine groups of the image lane it is asked in
+    assert serpapi.images_wanted({}, 'web') and not serpapi.images_wanted({}, 'archive')
+    assert serpapi.images_wanted({'image': {'google_images': {'groups': ['web', 'backup']}}}, 'backup')
+    assert not serpapi.images_wanted({'image': {'google_images': {'enabled': False}}}, 'web')
+
+    # a shot of two things: its own hints ask twice for the first one; each thing's first hint goes first
+    two = dict(SHOT, subject={'entity': 'Radio dial and shellac record'},
+               search_hints=['tube radio dial close-up 1950s', 'tube radio tuning knob vintage', 'shellac record sleeve 1950s'],
+               compare={'axis': 'list', 'items': [
+                   {'subject': 'tuning dial of a tube radio', 'search_hints': ['tube radio dial glass 1950s',
+                                                                               'tuning knob of a vintage tube set']},
+                   {'subject': 'shellac record in its sleeve', 'search_hints': ['shellac record paper sleeve 1950s video',
+                                                                                '78 rpm record sleeve vintage']}]})
+    assert S.build_queries(two, 'image', 3) == ['tube radio dial glass 1950s', 'shellac record paper sleeve 1950s',
+                                               'tuning knob of a vintage tube set'], S.build_queries(two, 'image', 3)
+    assert S.item_queries(two)[3] == '78 rpm record sleeve vintage'
+    # an item without hints of its own is asked by its subject; four items take turns
+    four = dict(two, compare={'items': [{'subject': 'Mayor Ana Lind press portrait, 1980s', 'search_hints': ['Ana Lind 1980s portrait']},
+                                        {'subject': 'Judge Omar Reyes press portrait'}, {'subject': ''},
+                                        {'subject': 'Dr. Ines Koh', 'search_hints': ['Ines Koh physician 1985', 'Ines Koh portrait']}]})
+    assert S.item_queries(four) == ['Ana Lind 1980s portrait', 'Judge Omar Reyes press portrait', 'Ines Koh physician 1985',
+                                    'Ines Koh portrait'], S.item_queries(four)
+    # the video lane, and a shot of one thing, ask as they did
+    assert S.build_queries(two, 'video', 3) == two['search_hints']
+    one = dict(two, compare={'items': two['compare']['items'][:1]})
+    assert S.item_queries(one) == [] and S.item_queries(SHOT) == []
+    assert S.build_queries(one, 'image', 3) == two['search_hints'][:2] + ['Radio dial and shellac record']
+
+def test_google_images_and_keys_in_turn():
+    """The image lane's `web` round also asks Google Images through SerpApi (a fake one here), with the first key
+    that is not set aside. A key that is out of searches, over its hour or refused is set aside and the next one
+    answers the same request, for the video stand-ins as well. No key ever leaves its file."""
+    try:
+        import yaml
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    import hashlib
+    import http.server
+    import threading
+    import urllib.parse
+    from smflib import serpapi
+    keys = ['KEYONE' + 'a1' * 20, 'KEYTWO' + 'b2' * 20, 'KEYTHREE' + 'c3' * 20]
+    how = {k: 'ok' for k in keys}                # ok | spent | hour | bad
+    left = dict(zip(keys, (0, 120, 250)))        # what each account says it has left
+    asked = []                                   # (place of the key, engine, query) of every search the fake SerpApi got
+    slow = set()                                 # queries whose answer takes longer than a round waits, the first time
+
+    def tag(q):
+        return hashlib.md5(q.encode()).hexdigest()[:6]
+
+    def picture(q, n, host, w=1600, h=1200):
+        return {'position': n, 'title': f'{q} picture {n}', 'source': host, 'link': f'https://{host}/page/{tag(q)}{n}',
+                'original': f'https://{host}/img/{tag(q)}{n}.jpg', 'original_width': w, 'original_height': h,
+                'thumbnail': f'https://encrypted-tbn0.gstatic.com/images?q=tbn:{tag(q)}{n}'}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def answer(self, code, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            try:
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:                      # the one who asked has stopped waiting
+                pass
+
+        def do_GET(self):
+            u = urllib.parse.urlsplit(self.path)
+            p = urllib.parse.parse_qs(u.query)
+            if u.path == '/search':                                  # SearXNG: one result a query
+                q = p['q'][0]
+                if 'youtube' in p.get('engines', [''])[0].split(','):
+                    return self.answer(200, {'results': [{'engine': 'google videos', 'title': f'{q} tour', 'length': '8:00',
+                                                          'url': f'https://www.youtube.com/watch?v=G{tag(q)}0000'}],
+                                             'unresponsive_engines': [['youtube', 'timeout']]})
+                return self.answer(200, {'results': [{'engine': 'bing images', 'url': f'https://museum.example.org/{tag(q)}',
+                                                      'img_src': f'https://museum.example.org/{tag(q)}.jpg',
+                                                      'title': f'{q} at the museum', 'resolution': '1200 x 900'}],
+                                         'unresponsive_engines': []})
+            if u.path in ('/search.json', '/account.json'):          # SerpApi
+                k = (p.get('api_key') or [''])[0]
+                if u.path == '/search.json' and k in keys:
+                    asked.append((keys.index(k) + 1, p['engine'][0], (p.get('q') or p.get('search_query'))[0]))
+                if k not in keys or how[k] == 'bad':
+                    return self.answer(401, {'error': 'Invalid API key. Your API key should be here: https://serpapi.com/manage-api-key'})
+                if u.path == '/account.json':
+                    return self.answer(200, {'plan_name': 'Free Plan', 'searches_per_month': 250, 'total_searches_left': left[k],
+                                             'account_rate_limit_per_hour': 50, 'this_hour_searches': 50 if how[k] == 'hour' else 3})
+                if how[k] == 'spent':
+                    return self.answer(429, {'error': 'Your account has run out of searches.'})
+                if how[k] == 'hour':     # the service's own words are not known here; the script looks for "hour" or "throughput"
+                    return self.answer(429, {'error': 'You are over the hourly throughput limit of your plan.'})
+                if p['engine'] == ['youtube']:
+                    q = p['search_query'][0]
+                    return self.answer(200, {'video_results': [{'title': f'{q} period film', 'length': '10:00', 'video_id': 'x',
+                                                                'link': f'https://www.youtube.com/watch?v=S{tag(q)}0000'}]})
+                q = p['q'][0]
+                if q in slow:            # still being worked on; asked again later, the service has the answer
+                    slow.discard(q)
+                    time.sleep(6)
+                return self.answer(200, {'search_metadata': {'status': 'Success'}, 'images_results': [
+                    picture(q, 1, 'hifi.example.org'), picture(q, 2, 'www.ebay.com'),
+                    dict(picture(q, 3, 'www.facebook.com'), original=f'https://lookaside.fbsbx.com/lookaside/crawler/media/?media_id={tag(q)}'),
+                    picture(q, 4, 'small.example.org', 320, 240), picture(q, 5, 'decks.example.org'),
+                    picture(q, 6, 'tapes.example.org'), picture(q, 7, 'more.example.org')]})
+            self.send_error(404)
+
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f'http://127.0.0.1:{srv.server_address[1]}'
+        st_dir = TMP / 'state_gimages'
+        st_dir.mkdir()
+        (st_dir / 'config.local.yml').write_text(yaml.safe_dump({
+            'searxng': {'url': base, 'query_gap_s': 0}, 'result': {'min_media': 1},
+            # the archive round asks no service of its own here (archive.org is never reached from a test)
+            'image': {'google_images': {'url': base, 'keep': 3, 'timeout_s': 4},
+                      'groups': {'archive': {'engines': ['flickr'], 'api': []}}},
+            'video': {'youtube_backup': {'url': base}, 'google_backup': {'url': base}}}), encoding='utf-8')
+        env = dict(os.environ, SMF_STATE=str(st_dir), SMF_OUT=str(TMP / 'out_gimages'))
+        keyfile, blockfile = st_dir / 'serpapi_key.txt', st_dir / 'serpapi_block.json'
+        # one key a line; a comment, an empty line and a key written twice change nothing
+        keyfile.write_text(f'# the keys of this machine\n{keys[0]}  # first\n\n{keys[1]}\n{keys[0]}\n{keys[2]}\n', encoding='utf-8')
+
+        def search(sid, *hints, sources=('product_photo',), **more):
+            (st_dir / 'active.json').unlink(missing_ok=True)
+            rc, j = cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid, allowed_sources=list(sources),
+                                                                     search_hints=list(hints), **more)), env=env)
+            lane = 'video' if 'youtube_real' in sources else 'image'
+            assert rc == 0 and j['lanes'] == [lane], j
+            return cli('search.py', '--lane', lane, env=env)
+
+        def hidden(*texts):
+            return not any(k in t for k in keys for t in texts)
+
+        # every key is fine: the round's first two queries go to Google Images with the first key. Of the seven
+        # pictures of an answer two stand on blocked hosts, one is too small, and three of the other four are taken
+        rc, j = search('gi_s01', 'dolby deck faceplate 1973', 'chrome cassette 1974', 'this one stays with searxng')
+        g = j.get('google_images')
+        assert rc == 0 and g == {'used': True, 'searches': 2, 'results': 14, 'key': '1/3', 'kept': 6,
+                                 'left_out': {'blocklist': 4, 'small': 2, 'beyond_keep': 2}}, j
+        assert j['group'] == 'web' and j['engines'][-1] == 'serpapi.images' and j['next'] == 'image_thumbs.py', j
+        assert j['kept_per_engine'] == {'bing images': 3, 'serpapi.images': 6} and j['dropped'] == {}, j
+        assert sorted(asked) == [(1, 'google_images', 'chrome cassette 1974'), (1, 'google_images', 'dolby deck faceplate 1973')], asked
+        state_text = (st_dir / 'shots' / 'gi_s01' / 'state.json').read_text(encoding='utf-8')
+        assert hidden(json.dumps(j), state_text), 'a key stays in its file'
+        mine = [c for c in json.loads(state_text)['cands'].values() if c.get('engine') == 'serpapi.images']
+        assert len(mine) == 6 and all(c['declared_w'] == 1600 and c['thumbnail_src'].startswith('https://encrypted-tbn0')
+                                      and c['img_src'].endswith('.jpg') and '/page/' in c['page_url'] for c in mine), mine
+        assert sorted({c['author'] for c in mine}) == ['decks.example.org', 'hifi.example.org', 'tapes.example.org'], mine
+        r = cli('shot.py', 'finish', '--force', env=env)[1]['result']
+        assert r['search']['image']['google_images'] == [{'round': 1, 'used': True, 'searches': 2, 'kept': 6, 'key': '1/3'}], r['search']
+
+        # the same questions for another shot: answered from the cache, nothing is paid twice
+        rc, j = search('gi_s02', 'dolby deck faceplate 1973', 'chrome cassette 1974')
+        g = j['google_images']
+        assert rc == 0 and g['used'] and g['searches'] == 0 and g['cached'] == 2 and g['kept'] == 6 and 'key' not in g, j
+        assert len(asked) == 2
+
+        # the first key's account is out of searches: it is set aside, and the second key answers the same requests
+        how[keys[0]] = 'spent'
+        rc, j = search('gi_s03', 'cassette deck vu meters 1975', 'tape head closeup 1976')
+        g = j['google_images']
+        assert rc == 0 and g['used'] and g['searches'] == 2 and g['key'] == '2/3' and g['kept'] == 6 and 'reason' not in g, j
+        assert sorted(a[0] for a in asked[2:]) == [1, 1, 2, 2], asked
+        block = C.read_json(blockfile)
+        assert [e['why'] for e in block['keys'].values()] == ['quota'] and 'until' not in block, block
+        assert all(len(m) == 10 for m in block['keys']) and hidden(blockfile.read_text(encoding='utf-8'), json.dumps(j))
+        # while it is set aside it is not asked at all
+        rc, j = search('gi_s04', 'record shop counter 1978', 'hi-fi showroom 1979')
+        assert rc == 0 and j['google_images']['key'] == '2/3' and [a[0] for a in asked[6:]] == [2, 2], (j, asked)
+
+        # the second key is over its hour: set aside for an hour, the third one answers
+        how[keys[1]] = 'hour'
+        rc, j = search('gi_s05', 'reel to reel recorder 1972', 'turntable tonearm 1974')
+        assert rc == 0 and j['google_images']['key'] == '3/3' and sorted(a[0] for a in asked[8:]) == [2, 2, 3, 3], (j, asked)
+        waits = sorted(round((e['until'] - time.time()) / 60) for e in C.read_json(blockfile)['keys'].values())
+        assert waits[0] in (59, 60) and waits[1] in (359, 360), waits
+
+        # the third key is refused: no key is left. The round goes on with what SearXNG gave and says why
+        how[keys[2]] = 'bad'
+        rc, j = search('gi_s06', 'boombox on a stoop 1984', 'walkman belt clip 1982')
+        g = j['google_images']
+        assert rc == 0 and g['used'] is False and g['reason'] == 'bad_key' and g['paused_min'] in (59, 60) and 'key' not in g, j
+        assert j['new_candidates'] == 3 and 'serpapi.images' not in j['engines'] and hidden(json.dumps(j)), j
+        assert sorted(a[0] for a in asked[12:]) == [3, 3], asked
+        # until the first of them is due again nothing is sent
+        rc, j = search('gi_s07', 'car stereo dashboard 1983', 'graphic equalizer 1981')
+        g = j['google_images']
+        assert rc == 0 and g['used'] is False and g['reason'] == 'quota' and g['paused_min'] in (59, 60), j
+        assert set(g) == {'used', 'reason', 'paused_min'} and len(asked) == 14, (j, len(asked))
+
+        # the video stand-in takes the keys in the same turn: the first is still spent, the second answers
+        blockfile.unlink()
+        how.update({keys[1]: 'ok', keys[2]: 'ok'})
+        rc, j = search('gi_s08', 'den stereo system 1980', 'walnut hi-fi rack 1979', sources=('youtube_real',))
+        b = j.get('youtube_backup')
+        assert rc == 0 and b == {'used': True, 'why': 'youtube: timeout', 'searches': 2, 'results': 2, 'kept': 2, 'key': '2/3'}, j
+        assert sorted((a[0], a[1]) for a in asked[14:]) == [(1, 'youtube'), (1, 'youtube'), (2, 'youtube'), (2, 'youtube')], asked
+        assert 'google_images' not in j
+
+        # a shot of two things side by side, opened from its file: the first hint of each thing is asked first, so
+        # the two queries that go to Google Images ask for both things
+        rc, j = search('gi_s10', 'dolby badge closeup 1973', 'dolby switch on a deck 1974', compare={'items': [
+            {'subject': 'Dolby badge', 'search_hints': ['dolby logo on a faceplate 1973', 'dolby nr switch 1974']},
+            {'subject': 'chrome cassette', 'search_hints': ['chromium dioxide cassette 1972', 'crolyn tape box 1971']}]})
+        assert rc == 0 and j['queries'] == ['dolby logo on a faceplate 1973', 'chromium dioxide cassette 1972', 'dolby nr switch 1974'], j
+        assert sorted(asked[18:]) == [(2, 'google_images', 'chromium dioxide cassette 1972'),
+                                      (2, 'google_images', 'dolby logo on a faceplate 1973')], asked[18:]
+
+        # An answer that does not come in time is not lost. The query is named in `late` and the service is not
+        # paused; the shot's next image round, of whichever engine group, asks it again by itself, and the service
+        # has the answer by then. After that nothing is owed.
+        slow.add('walkman on a park bench 1983')
+        rc, j = search('gi_s11', 'walkman on a park bench 1983', 'headphones foam pads 1982')
+        g = j['google_images']
+        assert rc == 0 and g['used'] and g['late'] == ['walkman on a park bench 1983'] and g['searches'] == 2, j
+        assert g['kept'] == 3 and 'reason' not in g and 'until' not in (C.read_json(blockfile) or {}), (j, C.read_json(blockfile))
+        n = len(asked)
+        rc, j = cli('search.py', '--lane', 'image', env=env)
+        g = j.get('google_images') or {}
+        assert rc == 0 and j['group'] == 'archive' and g.get('used') and g['picked_up'] == 1 and g['kept'] == 3, j
+        assert 'late' not in g and [a[1:] for a in asked[n:]] == [('google_images', 'walkman on a park bench 1983')], (j, asked[n:])
+        rc, j = cli('search.py', '--lane', 'image', env=env)
+        assert rc == 0 and j['group'] == 'backup' and 'google_images' not in j and len(asked) == n + 1, j
+        r = cli('shot.py', 'finish', '--force', env=env)[1]['result']
+        assert [(x['round'], x.get('late'), x.get('picked_up')) for x in r['search']['image']['google_images']] ==             [(1, ['walkman on a park bench 1983'], None), (2, None, 1)], r['search']
+
+        # no key on this machine: the round goes on as it always did, and says so
+        keyfile.unlink()
+        rc, j = search('gi_s09', 'cassette single rack 1988', 'tape duplication plant 1981')
+        assert rc == 0 and j['google_images'] == {'used': False, 'reason': 'no_key'} and j['new_candidates'] == 3, j
+
+        # doctor, in this process: every key's account by its place, a key that was set aside although its account
+        # can search is taken back, and one live search of Google Images
+        cfg = json.loads(json.dumps(C.config()))
+        cfg['video']['youtube_backup']['url'] = cfg['video']['google_backup']['url'] = base
+        cfg['image']['google_images'] = dict(cfg['image'].get('google_images') or {}, url=base)
+        os.environ['SERPAPI_API_KEY'] = ', '.join(keys)
+        try:
+            assert serpapi.keys() == keys and serpapi.state_word(cfg) == 'ready (3 of 3 keys)'
+            serpapi.set_aside(keys[1], 'quota', 'left over from yesterday', 600)
+            assert serpapi.state_word(cfg, 'images') == 'ready (2 of 3 keys)' and serpapi.key() == keys[0]
+            d = serpapi.doctor(cfg, 'diner footage', 'diner 1965')
+            assert d['ok'] and d['keys'] == 3 and [a['key'] for a in d['accounts']] == [1, 2, 3], d
+            assert [a['searches_left'] for a in d['accounts']] == [0, 120, 250] and not any('set_aside' in a for a in d['accounts']), d
+            assert d['images'] == {'ok': True, 'query': 'diner 1965', 'results': 7, 'seconds': d['images']['seconds'], 'usable': 5,
+                                   'with_size': 7, 'first': 'diner 1965 picture 1', 'groups': ['web']}, d
+            # the live search found the first key spent: it is set aside now, the second one is back in use
+            assert serpapi.aside(keys[0])[0] == 'quota' and serpapi.aside(keys[1]) is None and serpapi.key() == keys[1]
+            assert serpapi.state_word(cfg) == 'ready (2 of 3 keys)'
+            assert hidden(json.dumps(d), serpapi.block_file().read_text(encoding='utf-8'))
+            cfg['image']['google_images']['enabled'] = False
+            assert serpapi.state_word(cfg, 'images') == 'off' and 'images' not in serpapi.doctor(cfg, 'diner footage', 'diner 1965')
+            # every key refused: said once, by the first key's answer
+            how.update({k: 'bad' for k in keys})
+            d = serpapi.doctor(cfg, 'diner footage', 'diner 1965')
+            assert d['ok'] is False and d['error'] == 'bad_key' and [a.get('error') for a in d['accounts']] == ['bad_key'] * 3, d
+            assert hidden(json.dumps(d))
+        finally:
+            os.environ.pop('SERPAPI_API_KEY', None)
+            serpapi.block_file().unlink(missing_ok=True)
+        assert serpapi.keys() == [] and serpapi.state_word(cfg) == 'no key'
     finally:
         srv.shutdown()
 

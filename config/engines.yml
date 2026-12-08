@@ -138,7 +138,8 @@ video:
       api: [archive_org]
   # Stand-in for the `youtube` engine. When that engine gives no result for any query of its round (it does not
   # answer, it is suspended, its answer is empty, or SearXNG itself is down), the round's queries go to YouTube's own
-  # search through serpapi.com. It needs a key in <state>/serpapi_key.txt; without one nothing changes.
+  # search through serpapi.com. It needs a key in <state>/serpapi_key.txt; without one nothing changes. Several
+  # keys, one a line, are used in the order they are written (see image.google_images below).
   # One query is one paid search (the free plan has 250 a month). Answers are kept for searxng.cache_ttl_s.
   # Both rounds ask the `youtube` engine, so a shot can spend `queries` searches twice while that engine is silent.
   youtube_backup:
@@ -235,6 +236,39 @@ image:
   order_default: [web, archive, backup]
   order_archive_first: [archive, web, backup]
   archive_first_sources: [archive_scan, commons, document_page]
+  # Google Images through serpapi.com, asked next to the engines of the groups named in `groups` (the `web` group:
+  # round 1 of most shots, round 2 of a shot whose sources put the archives first). The round's first `queries`
+  # queries go there while SearXNG is asked; the pictures are candidates like any other (engine `serpapi.images`).
+  # Why: an answer has about 100 pictures, each with its page and the size Google states, so a picture that is too
+  # small is left out before anything is fetched. Measured on 2026-12-07 with the four hints of one shot (a Dolby
+  # badge next to a chrome cassette): 399 pictures; the two best of the cassette stood at places 13 and 19.
+  # The keys are the lines of <state>/serpapi_key.txt, the same as for video.youtube_backup: one a line, used in the
+  # order they are written. A key that is out of searches, over its hour or refused is set aside (cooldown_s; an
+  # hour for the hourly limit) and the next one is used; without a key nothing changes.
+  # One query is one paid search of the key's account (the free plan has 250 a month): a shot spends `queries`
+  # searches in each round of a group named here. Answers are kept for searxng.cache_ttl_s.
+  google_images:
+    enabled: true
+    url: "https://serpapi.com"
+    groups: [web]                      # engine groups of the image lane it is asked in
+    queries: 2                         # searches spent per round at most (the round's first queries)
+    # Pictures taken of one answer, in Google's order. Before they are counted, the pictures on a host of
+    # config/blocklist.yml (marketplaces, social networks, stock agencies: most of an answer) and those Google
+    # states smaller than image.min_short are left out; the answer says how many in `left_out`.
+    keep: 30
+    # How long a round waits for an answer. Most searches took 4.5 to 24 s, one took the service 41 s. A query
+    # whose answer did not come in time is named in `late`; the service keeps the answer for an hour and hands it
+    # out again at once and at no cost (measured), so the shot's next image round asks that query again by itself
+    # (`picked_up`), for pickup_s after it was first asked.
+    timeout_s: 30
+    pickup_s: 3000
+    cooldown_s: 21600                  # a key that is out of searches or refused is set aside for this long
+    retry_s: 300                       # after a network or server error the service is left alone for this long
+    # `engine: google_images_light` here asks SerpApi's lighter engine instead: the same fields and nearly the same
+    # pictures (79 of 99 and 90 of 94 in two searches), but no faster in those two (8 and 13 s).
+    params:
+      gl: us
+      hl: en
   # Document shots (a bill, a report, an advertisement, a newspaper page): scanned pages on archive.org, found by the
   # words printed on them. Asked in every round, next to the engines.
   text_search:

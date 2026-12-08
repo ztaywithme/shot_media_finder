@@ -64,6 +64,20 @@ def entity_query(subj):
     return ' '.join(words)
 
 
+def item_queries(shot):
+    """A shot that shows several things side by side names each of them in compare.items, with search hints of its
+    own. → those hints in turns: the first of every item, then the second of every item, and so on (an item without
+    hints gives its subject as a query). [] for a shot with fewer than two items."""
+    items = [i for i in ((shot.get('compare') or {}).get('items') or []) if isinstance(i, dict)]
+    if len(items) < 2:
+        return []
+    per = []
+    for i in items:
+        own = [str(h).strip() for h in i.get('search_hints') or [] if str(h).strip()]
+        per.append(own or [q for q in [entity_query({'entity': i.get('subject')})] if q])
+    return interleave(per)
+
+
 def build_queries(shot, lane, n):
     subj = shot.get('subject') or {}
     hints = [str(h).strip() for h in shot.get('search_hints') or [] if str(h).strip()]
@@ -71,8 +85,13 @@ def build_queries(shot, lane, n):
     if lane == SS.VIDEO:
         qs = hints[:n] or ([entity_query(subj) + ' footage'] if entity else [])
     else:
-        qs = [re.sub(r'\s+', ' ', VIDEO_WORDS.sub('', h)).strip() for h in hints[:max(1, n - 1)]]
-        if entity:
+        # A shot of several things side by side: the first hint of each of them comes first. The shot's own hints
+        # may all be about the first thing (a shot of a Dolby badge next to a chrome cassette had two hints for the
+        # badge first), and then a round's queries, and the first ones that go to Google Images, never ask for the
+        # other. The subject as a whole is no query for such a shot: it names all of the things at once.
+        mine = item_queries(shot)
+        qs = [re.sub(r'\s+', ' ', VIDEO_WORDS.sub('', h)).strip() for h in (mine + hints if mine else hints[:max(1, n - 1)])]
+        if entity and not mine:
             qs.append(entity_query(subj))
     out = []
     for q in qs:
@@ -292,9 +311,22 @@ def main():
                     unresponsive[str(name)] = str(why)
             return failed
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        # Google Images through SerpApi (image.google_images, keys in <state>/serpapi_key.txt): in the rounds of the
+        # engine groups it names, the round's first queries go there as well, while SearXNG is asked. Its pictures
+        # are candidates like any other (engine `serpapi.images`).
+        # A query Google Images did not answer in time (`late`) is asked again in the shot's next image round,
+        # whichever group that round asks: the service has the answer by then and hands it out at no cost.
+        images_found, images_info = [], None
+        im = serpapi.settings(cfg, 'images')
+        owed = ([o for o in L.get('images_owed') or [] if time.time() - float(o.get('at') or 0) < float(im['pickup_s'])]
+                if lane == SS.IMAGE and im.get('enabled', True) else [])
+        mine = lane == SS.IMAGE and serpapi.images_wanted(cfg, g['name'])
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:     # no request waits for another to end
             text_futs = [ex.submit(ask_text, q) for q in text_queries]
             api_futs = [ex.submit(ask_api, q) for q in queries] if g['api'] else []
+            images_fut = (ex.submit(serpapi.images, queries if mine else [], cfg, lambda: st.left(3),
+                                    int(cfg['image']['min_short']), [o['q'] for o in owed])
+                          if mine or owed else None)
             failed = ask_searxng()
             # SearXNG is not running (nothing listens on its port): it is started the way doctor.py preflight starts
             # it, and the round's queries are asked again. In a run of five shots it went down between two of them;
@@ -315,6 +347,9 @@ def main():
             for f in api_futs:
                 per_query.append(f.result())
             per_query = [f.result() for f in text_futs] + per_query      # scanned pages are read first
+            if images_fut:
+                images_found, images_info = images_fut.result()
+                per_query += [rows for rows in (take(r, q) for q, r in images_found) if rows]
 
         # The `youtube` engine gave nothing in this round (it does not answer, it is suspended, its answer is empty,
         # or SearXNG itself is down): YouTube's own search through SerpApi stands in for it, with the same queries.
@@ -360,10 +395,13 @@ def main():
                   else {'min_short': cfg['image']['min_short']})
         # Pexels' pages are allowed only in a round that asked Pexels itself: its clips are files, not player pages
         hosts = list(cfg['video']['allowed_hosts']) + ([pexels.HOST] if stock_found else [])
+        # of a Google Images answer `keep` pictures a query are taken, more than of a SearXNG engine
+        caps = ({serpapi.ENGINE_IMAGES: int(serpapi.settings(cfg, 'images')['keep']) * len(images_found)}
+                if images_found else None)
         kept, count, dropped = searx.process(
             interleave(per_query), lane, int(lc['per_engine']), cfg['blocklist'], s.d.get('exclude_media'), seen,
             allowed_hosts=hosts if lane == SS.VIDEO else None,
-            shot_dur=(shot.get('dur') or shot.get('target_s')) if lane == SS.VIDEO else None, limits=limits)
+            shot_dur=(shot.get('dur') or shot.get('target_s')) if lane == SS.VIDEO else None, limits=limits, caps=caps)
         if lane == SS.VIDEO:
             # a video that already serves as many shots of the plan as one source may is not offered again
             offered = kept
@@ -411,6 +449,17 @@ def main():
             L.setdefault('stock', []).append({'round': rnd, **{k: stock_info[k] for k in
                                                               ('source', 'used', 'reason', 'searches', 'cached', 'retried',
                                                                'kept') if k in stock_info}})
+        if images_info:
+            if images_info.get('used'):
+                images_info['kept'] = count.get(serpapi.ENGINE_IMAGES, 0)
+            # what is still owed: the queries that are late now, with the time they were first asked
+            first = {o['q']: o['at'] for o in owed}
+            answered_now = {q for q, _r in images_found}
+            waiting = list(images_info.get('late') or []) + [o['q'] for o in owed if o['q'] not in answered_now]
+            L['images_owed'] = [{'q': q, 'at': first.get(q, time.time())} for q in dict.fromkeys(waiting)]
+            L.setdefault('google_images', []).append({'round': rnd, **{k: images_info[k] for k in
+                                                                      ('used', 'reason', 'searches', 'cached', 'kept', 'key',
+                                                                       'late', 'picked_up') if k in images_info}})
         # a round SearXNG gave no answer in (and what the starting of it came to): the result says so
         searxng_note = revived or ({'was': 'no answer'} if g['engines'] and not answered and errors else None)
         if searxng_note:
@@ -423,6 +472,7 @@ def main():
                'engines': (g['engines'] + g['api'] + ([iatext.ENGINE] if text_queries else [])
                            + ([serpapi.ENGINE] if backup and backup.get('used') else [])
                            + ([serpapi.ENGINE_GOOGLE] if google_backup and google_backup.get('used') else [])
+                           + ([serpapi.ENGINE_IMAGES] if images_info and images_info.get('used') else [])
                            + ([pexels.ENGINE] if stock_info and stock_info.get('used') else [])),
                'queries': queries,
                'new_candidates': len(ids),
@@ -452,6 +502,13 @@ def main():
             # a shot whose plan allows `stock_video`: what Pexels' video search gave this round (`used`, `searches`,
             # `kept`), or why it gave nothing (`reason`: no_key, rate_limit, bad_key, unreachable, …)
             out['stock'] = stock_info
+        if images_info:
+            # an image round of an engine group Google Images is asked in (image.google_images): what it gave
+            # (`used`, `searches`, `results`, `kept`; `left_out`: pictures of the answers that were not taken, by
+            # reason; `key`: with several keys, the place of the one that answered), or why it gave nothing
+            # (`reason`: no_key, quota, bad_key, unreachable, no_time, late, …). `late`: queries whose answer did
+            # not come in time; the next image round of the shot asks them again (`picked_up` there), at no cost
+            out['google_images'] = images_info
         if searxng_note:
             # SearXNG gave this round no answer. `was: not running` → it was started here (`started`), and when that
             # worked the round's queries were asked again; `was: no answer` → it runs but did not answer in time

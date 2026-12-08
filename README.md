@@ -221,7 +221,7 @@ Các file sau nằm trong `~/workspace/shotfinder-state/`, không bao giờ nằ
 | `config.local.yml` | Ghi đè bất kỳ khóa nào của `config/*.yml`, ví dụ giới hạn thời gian, đường dẫn ffmpeg, hoặc `ytdlp.ca_certs` (`system` / `certifi`) khi muốn ép yt-dlp dùng một kho chứng chỉ |
 | `proxies.txt` | Mỗi dòng một proxy (`socks5://user:pass@host:port`). Chỉ dùng cho yt-dlp khi YouTube từ chối địa chỉ của máy; được dò trước khi dùng (xem mục Proxy bên dưới) |
 | `youtube_cookies/*.txt` | Cookie YouTube dạng Netscape, mỗi tài khoản một file, dùng luân phiên khi YouTube từ chối máy (xem mục bên dưới). File `cookies.txt` đơn lẻ của bản cũ vẫn được tính là một cookie |
-| `serpapi_key.txt` | Một dòng: key của serpapi.com. Dùng làm dự phòng khi engine `youtube` của SearXNG không cho kết quả (xem mục bên dưới) |
+| `serpapi_key.txt` | Key của serpapi.com, mỗi dòng một key (một hoặc nhiều). Dùng làm dự phòng khi engine `youtube` của SearXNG không cho kết quả và để hỏi Google Images ở làn ảnh (xem các mục bên dưới) |
 
 ## Khi YouTube chặn IP của máy
 
@@ -449,7 +449,7 @@ Máy không có file này thì skill chạy như trước. Key không vào repo,
 - Mỗi lượt tìm video gửi tối đa 2 truy vấn (`video.youtube_backup.queries`), mỗi truy vấn là một lượt tính tiền; gói miễn phí có 250 lượt mỗi tháng. Kết quả được lưu 24 giờ như các truy vấn khác, kể cả kết quả rỗng, nên tìm lại một shot trong thời gian đó không tốn lượt.
 - Truy vấn gửi kèm bộ lọc "chỉ video" của YouTube (`sp: EgIQAQ==`). Không có bộ lọc này, trang kết quả lẫn playlist, Shorts và kênh, và thứ hạng kém hẳn.
 - Kết quả thành ứng viên của engine `serpapi`, có sẵn thời lượng và tên kênh, đi qua đúng các bộ lọc của mọi engine (blocklist, trùng, quá ngắn, quá dài, tối đa 8 ứng viên mỗi engine).
-- Hết lượt hoặc key bị từ chối thì skill ghi nhận và thôi gọi trong 6 giờ (lỗi mạng: 5 phút); shot chạy tiếp với các engine còn lại.
+- Hết lượt hoặc key bị từ chối thì key đó bị gác lại 6 giờ (quá giới hạn giờ: 1 giờ) và key kế trong file được dùng; hết key dùng được thì skill thôi gọi cho tới khi key đầu tiên hết hạn gác. Lỗi mạng: thôi gọi 5 phút. Shot chạy tiếp với các engine còn lại. Chi tiết về nhiều key ở mục "Ảnh từ Google Images: SerpApi".
 - SerpApi chỉ thay phần tìm. Tải video vẫn do yt-dlp: nếu YouTube chặn IP của máy thì phần đó vẫn bị chặn.
 
 Báo cáo:
@@ -478,6 +478,92 @@ Thay cho `google videos`, `search.py` hỏi Google qua SerpApi, dùng chung key 
 Đã thử trên máy Windows với SerpApi thật và SearXNG tại chỗ, shot 181 của plan thật: lượt một không gọi SerpApi; lượt hai gửi 2 truy vấn, nhận 11 kết quả, giữ 8 ứng viên có thời lượng và tên kênh, cả 8 đều là video Muse chưa từng có cho shot đó; key không có trong kết quả hay file trạng thái. Chưa chạy trên Muse.
 
 Tắt: đặt `video.google_backup.enabled: false` trong `config.local.yml`.
+
+## Ảnh từ Google Images: SerpApi
+
+Ở làn ảnh, trong lượt tìm của nhóm engine `web`, `search.py` gửi thêm 2 truy vấn đầu của lượt tới Google Images qua serpapi.com (`engine=google_images`), cùng lúc với SearXNG. Muse không phải làm gì thêm. Kết quả thành ứng viên của engine `serpapi.images` và đi tiếp đúng các bước của mọi ảnh: bảng thumbnail, xem, tải ảnh gốc, chấm.
+
+Nhóm `web` là lượt một của phần lớn shot, và là lượt hai của shot có nguồn `archive_scan`, `commons` hoặc `document_page` (các shot đó hỏi kho lưu trữ trước).
+
+### Vì sao
+
+Đo ngày 07/12/2026 với bốn `search_hints` của shot `b002_u01_s03` (huy hiệu Dolby cạnh băng CrO2), cùng truy vấn gửi cho SerpApi và Tavily:
+
+| | SerpApi Google Images | Tavily (`include_images`) |
+|---|---|---|
+| Ảnh mỗi lượt tìm | khoảng 100 | luôn 5 |
+| Kèm theo ảnh | trang nguồn, kích thước, ảnh thu nhỏ | tên và mô tả do AI viết; không có kích thước, không có trang nguồn |
+| Bốn lượt tìm | 399 ảnh | 20 ảnh, cả 20 đều có trong câu trả lời của SerpApi, 17 ảnh ở vị trí 1–5 |
+
+Hai ảnh băng CrO2 tốt nhất hôm đó nằm ở vị trí 13 và 19 của Google, nên một câu trả lời được giữ sâu hơn 15 kết quả của một engine SearXNG.
+
+### Lọc trước khi thành ứng viên
+
+Theo thứ tự của Google, mỗi truy vấn giữ 30 ảnh (`image.google_images.keep`), sau khi bỏ:
+
+- ảnh nằm trên host của `config/blocklist.yml` (chợ mua bán, mạng xã hội, kho ảnh trả phí): 198 trong 399 ảnh hôm đo, gồm eBay, Etsy, Reddit, Facebook, Instagram;
+- ảnh mà Google ghi cạnh ngắn dưới `image.min_short` (400): 50 trong 399.
+
+Lọc trước rồi mới đếm 30, nếu không thì 30 ảnh đầu chỉ còn khoảng một nửa dùng được. `search.py` báo số ảnh bị bỏ ở `google_images.left_out` (`blocklist`, `small`, `beyond_keep`).
+
+### Nhiều key
+
+`serpapi_key.txt` mỗi dòng một key; phần sau dấu `#` là ghi chú. Key được dùng theo thứ tự trong file: mỗi yêu cầu đi bằng key đầu tiên chưa bị gác lại.
+
+| Key trả lời | Skill làm gì |
+|---|---|
+| Hết lượt tháng | Gác key đó 6 giờ (`cooldown_s`), gửi lại đúng yêu cầu bằng key kế |
+| Quá giới hạn giờ | Gác key đó 1 giờ, dùng key kế |
+| Key bị từ chối | Gác 6 giờ, dùng key kế |
+| Mọi key đều đang bị gác | Không gọi SerpApi cho tới khi key đầu tiên hết hạn gác; làn ảnh chạy tiếp với các engine khác |
+
+- Áp dụng cho cả ba chỗ skill gọi SerpApi: dự phòng `youtube`, dự phòng `google videos`, và Google Images.
+- SerpApi không tính lượt tìm lỗi, nên chuyển key không tốn thêm.
+- Câu trả lời của lệnh chỉ ghi vị trí của key (`key: "2/3"`), và chỉ khi máy có từ hai key trở lên. `serpapi_block.json` ghi dấu băm ngắn của key, không ghi key.
+- `doctor.py full` hỏi tài khoản của từng key (miễn phí) và liệt kê ở `youtube_backup.accounts`: gói, số lượt còn, giới hạn giờ. Key đang bị gác mà tài khoản còn lượt thì được dùng lại ngay.
+- Pexels không đổi: gặp giới hạn tần suất thì nghỉ, không đổi key.
+
+Điều khoản: trang điều khoản và trang FAQ của SerpApi (đọc ngày 07/12/2026) không có điều nào cấm dùng nhiều key hay nhiều tài khoản. SerpApi giữ quyền chấm dứt dịch vụ theo đánh giá của họ, và tài khoản mới phải xác minh email và số điện thoại. Dùng nhiều tài khoản miễn phí của cùng một người là rủi ro của chủ tài khoản.
+
+### Câu trả lời đến chậm
+
+Mỗi lượt chờ tối đa 30 giây (`timeout_s`). Phần lớn lượt tìm mất 4,5–24 giây, nhưng có lượt SerpApi mất 41 giây: lượt đó vẫn bị tính tiền mà skill đã thôi chờ. SerpApi giữ câu trả lời một giờ và trả lại ngay, không tính thêm lượt (đã đo). Vì vậy:
+
+- truy vấn chưa kịp có câu trả lời được ghi ở `google_images.late`, và SerpApi không bị cho nghỉ vì chuyện đó;
+- lượt tìm ảnh kế tiếp của shot, dù thuộc nhóm engine nào, tự hỏi lại truy vấn đó và báo `picked_up`; chỉ trong 50 phút kể từ lần hỏi đầu (`pickup_s`).
+
+### Truy vấn cho shot nhiều vế
+
+Shot đặt nhiều thứ cạnh nhau ghi từng thứ trong `compare.items`, mỗi thứ có `search_hints` riêng. Với shot như vậy, truy vấn của lượt tìm ảnh là gợi ý đầu của từng vế, lần lượt, rồi tới gợi ý thứ hai của từng vế. Trước đây skill không đọc `compare.items`: shot `b002_u01_s03` có hai gợi ý đầu đều về Dolby, nên băng CrO2 chỉ được hỏi bằng câu ghép tên chủ thể. Thay đổi này áp dụng cho mọi engine của làn ảnh; làn video và shot một vế không đổi.
+
+Mỗi lượt có 3 truy vấn và Google Images nhận 2 truy vấn đầu, nên shot bốn vế chỉ hỏi được ba vế mỗi lượt (hai vế qua Google Images); vế còn lại do Muse nêu trong `--queries` của lượt sau. Trong bản plan 201 shot trên máy Windows có 8 shot từ hai vế trở lên.
+
+### Hạn mức
+
+Mỗi shot tới lượt của nhóm `web` tốn 2 lượt tìm (`queries`); kết quả được lưu 24 giờ nên tìm lại trong thời gian đó không tốn. Hạn mức dùng chung với hai chỗ dự phòng của làn video; với K key miễn phí là 250 × K lượt mỗi tháng.
+
+### Báo cáo
+
+| Ở đâu | Nội dung |
+|---|---|
+| `search.py`, mục `google_images` | `used`, `searches`, `results` (số ảnh SerpApi trả), `left_out`, `kept` (số ứng viên giữ lại), `key`, `late`, `picked_up`. Khi `used` là `false`: `reason` là `no_key`, `quota`, `bad_key`, `unreachable`, `no_time` hoặc `late` |
+| Kết quả của shot, `search.image.google_images` | Từng lượt tìm ảnh đã hỏi Google Images |
+| `doctor.py preflight`, `checks.google_images` | `ready`, `ready (2 of 3 keys)`, `no key`, `off`, hoặc đang tạm ngưng và còn bao nhiêu phút |
+| `doctor.py full`, mục `youtube_backup.images` | Một lượt tìm ảnh thử thật, tốn 1 lượt mỗi lần chạy: số ảnh, số ảnh không nằm trong danh sách chặn (`usable`), số ảnh có kích thước |
+
+### Đã thử và chưa thử
+
+Đã thử trên máy Windows với SerpApi thật và SearXNG tại chỗ, shot `b002_u01_s03` theo bản JSON mới (bản trong file plan trên máy là bản cũ, chưa có `compare.items`):
+
+- Truy vấn của cả hai lượt là gợi ý đầu của vế Dolby, gợi ý đầu của vế CrO2, rồi gợi ý thứ hai của vế Dolby.
+- Lượt hai (nhóm `web`) gửi 2 lượt tìm. Lần chạy đầu: một lượt trả 100 ảnh, giữ 30; lượt kia SerpApi mất 41 giây nên bị bỏ ở giây 30 dù đã bị tính. Hỏi lại vài phút sau thì có ngay và số lượt còn lại không đổi. Đó là lý do có phần "Câu trả lời đến chậm".
+- Chạy lại sau khi sửa: 200 ảnh, bỏ 98 vì danh sách chặn và 23 vì nhỏ, giữ 57 ứng viên bên cạnh 54 ứng viên của các engine SearXNG; 24 thumbnail đầu đều tải được.
+- Key không có trong câu trả lời của lệnh, file trạng thái, cache hay thư mục kết quả.
+- `engine=google_images_light` của SerpApi trả cùng các trường và gần như cùng ảnh (79/99 và 90/94), nhưng không nhanh hơn trong hai lượt thử (8 và 13 giây); skill vẫn dùng `google_images`.
+
+Chưa thử: xoay key với SerpApi thật (máy chỉ có một key; phần này mới chạy với dịch vụ giả trong bài thử), câu chữ thật của SerpApi khi quá giới hạn giờ (skill tìm chữ "hour" hoặc "throughput"), và chưa chạy trên Muse.
+
+Tắt: đặt `image.google_images.enabled: false` trong `config.local.yml`.
 
 ## Nguồn video stock: Pexels
 
@@ -750,7 +836,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 60 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 62 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.
