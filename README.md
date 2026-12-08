@@ -162,7 +162,7 @@ Hai điều đi kèm:
 
 - Shot chỉ đổi độ dài (`dur`) thì không bị tìm lại, kể cả khi clip cũ ngắn hơn độ dài mới.
 - Thư mục `shots_earlier` không tự dọn. Muốn lấy lại chỗ thì xoá tay.
-- Mới chạy trong bài thử ngoại tuyến, chưa chạy trên Muse.
+- Trên Muse (08/12/2026) `shot.py plan` với plan mới báo 279 shot, 16 đã xong, 32 `changed`. Việc cất kết quả cũ mới chạy trong bài thử ngoại tuyến: shot được thử trên Muse có cùng nội dung với lần làm trước nên không bị coi là shot khác.
 
 ## Prompt mang sẵn danh sách ứng viên
 
@@ -601,7 +601,14 @@ Mỗi shot tới lượt của nhóm `web` tốn 2 lượt tìm (`queries`); k�
 
 Xoay key với SerpApi thật (08/12/2026, hai key Free Plan trên máy Windows): `accounts` đọc được cả hai tài khoản. Đặt một key giả lên đầu file rồi tìm ảnh một lần: SerpApi từ chối key giả (HTTP 401, "Invalid API key"), key đó bị gác 6 giờ, key kế trả lời (`key: 2/3`, 100 ảnh trong 2,5 giây) và chỉ tài khoản của key đó bị trừ một lượt.
 
-Chưa thử: key hết lượt tháng với SerpApi thật (chưa key nào hết), câu chữ thật của SerpApi khi quá giới hạn giờ (skill tìm chữ "hour" hoặc "throughput"), và chưa chạy trên Muse.
+Trên Muse (08/12/2026, commit `86f67cf`, 63/63 bài thử, hai key Free Plan), shot `b002_u01_s03` của plan mới, 3 media:
+
+- `doctor.py full`: Google Images trả 100 ảnh trong 19,7 giây, 76 ảnh dùng được.
+- Lượt một (nhóm `archive`) cho 12 ứng viên. Lượt hai (nhóm `web`) cho 95 ứng viên mới: SerpApi gửi 2 lượt tìm bằng key `1/2`, nhận 200 ảnh, bỏ 75 vì danh sách chặn, 21 vì nhỏ và 44 vì vượt mức giữ, giữ 58.
+- 105 thumbnail được bày trong 5 lần, 1 thumbnail hỏng: địa chỉ trang của nó có ký tự ngoài Latin-1 và được gửi nguyên trong `Referer` (`UnicodeEncodeError`). Đã sửa: địa chỉ và `Referer` được mã hoá phần trăm trước khi gửi (`common.wire_url`).
+- Kết quả đủ 3 ảnh: hai ảnh của `duckduckgo images` (0,90 và 0,883) và một ảnh của `serpapi.images` (0,873). `image_full.py` tải được 3 trong 4 ảnh gốc của `serpapi.images`; ảnh còn lại bị host trả HTTP 503.
+
+Chưa thử: key hết lượt tháng với SerpApi thật (chưa key nào hết) và câu chữ thật của SerpApi khi quá giới hạn giờ (skill tìm chữ "hour" hoặc "throughput").
 
 Tắt: đặt `image.google_images.enabled: false` trong `config.local.yml`.
 
@@ -876,7 +883,7 @@ Cần PyYAML, Pillow và numpy. Không cần mạng, SearXNG hay ffmpeg.
 
 Đã chạy trên Windows với Python 3.13:
 
-- 63 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
+- 64 bài thử trong `tests/selftest.py`, gồm cả hai nhánh chạy từ đầu đến cuối: nhánh ảnh với một máy chủ SearXNG giả, nhánh video với yt-dlp và ffmpeg giả.
 - Dự phòng SerpApi với dịch vụ thật: shot 85 của plan thật, SearXNG tắt. Lượt tìm gửi 2 truy vấn, nhận 40 video, giữ 8 ứng viên có đủ thời lượng và tên kênh; yt-dlp đọc được metadata của ứng viên đầu. Key không có trong đầu ra, file trạng thái hay cache. Trên Muse (commit `4fe26fc`), `doctor.py full` gọi được serpapi.com qua proxy của máy ảo: 20 kết quả trong 0,8 giây. Chưa có shot nào trên Muse cần đến dự phòng.
 - Lỗi client sập trong yt-dlp mới chỉ được tái hiện bằng yt-dlp giả. Trên máy Windows, yt-dlp 2026.11.23 nhận được trang nhúng bình thường nên không sập; đường đi của lỗi được xác định bằng cách đọc mã nguồn bản đó.
 - Trạng thái trên Muse ngày 02/12/2026 (commit `172987d`): YouTube từ chối IP của máy ảo (HTTP 429 và bot check), không đọc được siêu dữ liệu ổn định và không tải được đoạn nào. Mục `routes` của `doctor.py video` chưa chạy được lần nào trên Muse, vì bước đọc siêu dữ liệu đã bị từ chối trước.

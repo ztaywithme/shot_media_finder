@@ -81,7 +81,12 @@ def changed(d, shot):
     not keep `compare` says nothing about it, and one whose shot was only what a request said of it (no plan) says
     nothing at all."""
     stored = d.get('shot') or {}
-    known = d['kept'] if 'kept' in d else [k for k in ASK_KEYS if k in ASK_KEYS_ALWAYS_KEPT or k in stored]
+    if 'kept' in d:
+        known = d['kept']
+    elif d.get('given') and not stored.get('subject'):
+        known = []                         # a state of before `kept`, made from a request alone: its shot has no subject
+    else:
+        known = [k for k in ASK_KEYS if k in ASK_KEYS_ALWAYS_KEPT or k in stored]
     was, now = asks(stored), asks(shot)
     return [k for k in ASK_KEYS if k in known and was.get(k) != now.get(k)]
 

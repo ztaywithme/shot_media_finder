@@ -853,6 +853,9 @@ def test_plan_that_holds_another_shot_under_an_id():
     assert SS.changed({'shot': pic}, other) == ['subject', 'search_hints'], 'an old state is compared by what it always kept'
     # a shot that was only what a request said of it (no plan) is not compared
     assert SS.changed({'shot': {'shot_id': 'x', 'shot_idea': 'a line'}, 'kept': []}, other) == []
+    # nor is such a state of the version before, which did not mark it; a request's shot that came from a plan is
+    assert SS.changed({'shot': {'shot_id': 'x', 'shot_idea': 'a line'}, 'given': {'bar': None}}, other) == []
+    assert SS.changed({'shot': pic, 'given': {'bar': None}}, other) == ['subject', 'search_hints']
 
     # ---- the plan before: a and b ended with a picture, c found nothing, d is still open
     a, b, c, d, e = 'chg_a', 'chg_b', 'chg_c', 'chg_d', 'chg_e'
@@ -3158,6 +3161,76 @@ def test_commands_do_not_write_over_each_other():
     # looking at a state (tick=False) takes no lock
     assert SS.load(sid, tick=False).sid == sid and not lock.exists()
     assert cli('shot.py', 'finish', '--force')[0] == 0
+
+
+def test_addresses_that_are_not_plain_ascii():
+    """Search engines hand out addresses as people wrote them: a page named in Cyrillic or Japanese, a file name with
+    a blank. They go out percent-encoded, in the request line and in `Referer`. (In a real shot a thumbnail was lost
+    with "UnicodeEncodeError: 'latin-1' codec can't encode characters": the address of its page was sent as it was.)"""
+    try:
+        from PIL import Image  # noqa: F401
+    except ImportError as e:
+        return f'SKIP: {e.name} not installed'
+    import http.server
+    import threading
+    close_active()
+    plain = 'https://example.org/a/b.jpg?x=1&y=%20z#top'
+    assert C.wire_url(plain) == plain and C.wire_url('') == ''
+    assert C.wire_url('https://example.org/магазин/дека 1.jpg') \
+        == 'https://example.org/%D0%BC%D0%B0%D0%B3%D0%B0%D0%B7%D0%B8%D0%BD/%D0%B4%D0%B5%D0%BA%D0%B0%201.jpg'
+    assert C.wire_url('https://example.org/p?q=カセット&n=%E3%82%AB') == 'https://example.org/p?q=%E3%82%AB%E3%82%BB%E3%83%83%E3%83%88&n=%E3%82%AB', \
+        'what is escaped already is not escaped again'
+    assert C.wire_url('http://bücher.example:8080/straße') == 'http://xn--bcher-kva.example:8080/stra%C3%9Fe'
+    assert C.wire_url(' https://example.org/a b ') == 'https://example.org/a%20b'
+    heads = C.wire_headers({'Referer': 'https://example.org/кассета', 'Accept': '*/*', 'X-Note': 'déjà — vu'})
+    assert heads == {'Referer': 'https://example.org/%D0%BA%D0%B0%D1%81%D1%81%D0%B5%D1%82%D0%B0', 'Accept': '*/*',
+                     'X-Note': 'déjà  vu'}, heads
+    for value in heads.values():
+        value.encode('latin-1')
+
+    pic, other, seen = _jpeg(_blocks(320, 240, 33)), _jpeg(_blocks(320, 240, 34)), []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            seen.append((self.path, self.headers.get('Referer')))
+            body = other if self.path.endswith('2.jpg') else pic      # two pictures: the same one twice is one candidate
+            self.send_response(200)
+            self.send_header('Content-Type', 'image/jpeg')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f'http://127.0.0.1:{srv.server_address[1]}'
+        page = 'https://example.org/магазин/кассетная-дека-1976'
+        raw, _final, ctype = C.http_get(f'{base}/фото/дека 1.jpg?вид=спереди', timeout=5, headers={'Referer': page})
+        assert raw == pic and ctype == 'image/jpeg'
+        path, referer = seen[-1]
+        assert path == '/%D1%84%D0%BE%D1%82%D0%BE/%D0%B4%D0%B5%D0%BA%D0%B0%201.jpg?%D0%B2%D0%B8%D0%B4=%D1%81%D0%BF%D0%B5%D1%80%D0%B5%D0%B4%D0%B8', path
+        assert referer == C.wire_url(page) and referer.isascii(), referer
+
+        # the thumbnail step: a candidate whose page is named in another script
+        sid = 'wire_s01'
+        assert cli('shot.py', 'begin', '--shot', shot_file(dict(SHOT, shot_id=sid, allowed_sources=['press_photo'])))[0] == 0
+        st = state_of(sid)
+        for n, (thumb, page_url) in enumerate(((f'{base}/t1.jpg', page), (f'{base}/миниатюра 2.jpg', 'https://example.org/カセットデッキ/2')), 1):
+            st['cands'][f'i{n:02d}'] = {
+                'cand_id': f'i{n:02d}', 'lane': 'image', 'state': 'new', 'key': f'img:w{n}', 'title': f'Deck {n}',
+                'url': f'https://example.org/full{n}.jpg', 'img_src': f'https://example.org/full{n}.jpg',
+                'page_url': page_url, 'thumbnail_src': thumb, 'host': 'example.org', 'engine': 'bing images', 'round': 1}
+        put_state(sid, st)
+        rc, j = cli('image_thumbs.py')
+        assert rc == 0 and (j['thumbnails'], j['failed']) == (2, 0) and not j.get('failed_why'), j
+        assert all(r and r.isascii() for _p, r in seen[-2:]), seen[-2:]
+        assert state_of(sid)['cands']['i02']['page_url'] == 'https://example.org/カセットデッキ/2', 'what is kept stays as it came'
+        assert cli('shot.py', 'finish', '--force')[0] == 0
+    finally:
+        srv.shutdown()
 
 
 def test_thumbnails_say_why_and_leave_a_refusing_host_alone():

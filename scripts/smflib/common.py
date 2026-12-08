@@ -228,10 +228,52 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+_WIRE_SAFE = "%/:=&?~#+!$,;'@()*[]"       # what an address may hold as it is; '%' so that an escape is not escaped again
+
+
+def wire_url(url):
+    """An address as it can be sent: characters outside ASCII and blanks are percent-encoded (UTF-8), a host name
+    with such characters is written in its IDNA form. An address that is plain already comes back as it is.
+    Search engines hand out addresses as people wrote them (a shop page named in Cyrillic or Japanese, a file name
+    with a blank): http.client refuses them, in the request line and in a header (UnicodeEncodeError, InvalidURL).
+    In a real shot a thumbnail was lost because the address of its page, sent as `Referer`, was such a one."""
+    url = str(url or '').strip()
+    if url.isascii() and not any(ch.isspace() for ch in url):
+        return url
+
+    def enc(part):
+        return urllib.parse.quote(part, safe=_WIRE_SAFE)
+    try:
+        p = urllib.parse.urlsplit(url)
+        netloc = p.netloc
+        if p.hostname and not netloc.isascii():
+            who = (p.username or '') + (':' + p.password if p.password else '')
+            netloc = ((enc(who) + '@') if who else '') + p.hostname.encode('idna').decode('ascii') \
+                + (f':{p.port}' if p.port else '')
+        return urllib.parse.urlunsplit((p.scheme, netloc, enc(p.path), enc(p.query), enc(p.fragment)))
+    except (ValueError, UnicodeError):
+        return enc(url)
+
+
+def wire_headers(headers):
+    """Header values as they can be sent (http.client writes them in Latin-1): the address in `Referer` as wire_url
+    writes it, any other value without the characters that cannot be sent."""
+    out = {}
+    for name, value in (headers or {}).items():
+        value = str(value)
+        if name.lower() == 'referer':
+            value = wire_url(value)
+        elif not value.isascii():
+            value = value.encode('latin-1', 'ignore').decode('latin-1')
+        out[name] = value
+    return out
+
+
 def fetch(url, timeout, max_bytes, headers):
     """One GET with exactly these headers → (bytes, final_url, content_type). An answer sent gzip-compressed is
-    unpacked; neither form is read beyond max_bytes."""
-    req = urllib.request.Request(url, headers=headers)
+    unpacked; neither form is read beyond max_bytes. The address and the header values go out in their wire form
+    (wire_url, wire_headers)."""
+    req = urllib.request.Request(wire_url(url), headers=wire_headers(headers))
     with urllib.request.build_opener(_Redirects).open(req, timeout=max(1.0, float(timeout))) as r:
         data = r.read(max_bytes + 1)
         if len(data) <= max_bytes and (r.headers.get('Content-Encoding') or '').lower() == 'gzip':
